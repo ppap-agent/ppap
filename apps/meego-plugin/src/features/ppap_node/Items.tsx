@@ -1,4 +1,4 @@
-import { IconAlertTriangle, IconArrowUp } from '@douyinfe/semi-icons';
+import { IconArrowUp } from '@douyinfe/semi-icons';
 import { Button, Spin, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { request } from '../../hosted/client';
@@ -107,7 +107,7 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
     return () => { live = false; };
   }, [round, retries, onRefused, hasFixes, checksRevision]);
 
-  const outside = !summary.evidence_limited && !summary.checking_materials ? summary.unaudited_fields : undefined;
+  const outside = !behind && !summary.evidence_limited && !summary.checking_materials ? summary.unaudited_fields : undefined;
   const data = typeof read === 'string' ? null : read;
   const refreshing = !!data && (behind === 'changing' || data.checksRevision !== checksRevision);
   const { groups = [], checks_state, checks, check_groups } = data?.items ?? {};
@@ -144,10 +144,11 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
     {(round || !!outside?.length) && <div className="ppap-items-area" ref={area}
       style={refreshing ? { minHeight: height.current, alignContent: 'start' } : undefined}>
       {!!outside?.length && <section className="ppap-excluded" aria-label="未纳入审核的附件">
-        <h3><IconAlertTriangle />未纳入审核的附件</h3>
+        <h3>未纳入审核的附件</h3>
         <ul className="ppap-outside">
           {outside.map(({ name, count }, index) => <li key={index}><span>{name}</span><span className="ppap-count">{count} 份</span></li>)}
         </ul>
+        <span>{summary.block?.code === 'audit_fields_unavailable' ? '这些附件不影响送审。' : '不影响送审，无需删除。'}</span>
       </section>}
       {round && read === 'reading' && <div role="status" aria-label="读取审核明细"><Spin size="small" /></div>}
       {read === 'failed' && <div className="ppap-items-failed" role="alert">

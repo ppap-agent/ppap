@@ -7,6 +7,8 @@ import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 
+from product.customers import RegisteredCustomer, input_type
+from product.feishu_usage import AUDIT_COST_PER_FILE
 from product.files import FileVersion
 from product.opinion_sheet import Row, Sheet, _clean, checks_title, inert, render_checks
 
@@ -117,7 +119,7 @@ def identify_originals(materials: list[dict], versions: Mapping[str, FileVersion
             file["display_name"] = label if len(matches) == 1 else f"{label} · {when}{field}第 {position} 份"
 
 
-def attachment_entries(files: Sequence[Mapping], accepted: Sequence[Mapping] | None) -> list[dict]:
+def attachment_entries(files: Sequence[Mapping], accepted: Sequence[Mapping] | None, standard: RegisteredCustomer) -> list[dict]:
     """Keep the viewer's order and field names, but match submitted labels by native identity."""
     labels = {}
     for submitted in accepted or ():
@@ -128,6 +130,8 @@ def attachment_entries(files: Sequence[Mapping], accepted: Sequence[Mapping] | N
     entries = []
     for file in visible:
         entry = {key: file[key] for key in ("name", "field_name", "reference")}
+        entry["purpose"] = input_type(standard, file["type_code"])["name"]
+        entry["max_points"] = 0 if file["reference"] else AUDIT_COST_PER_FILE
         if "display_name" in file:
             entry["display_name"] = labels.get((file["field_key"], file["uid"])) or file["display_name"]
         entries.append(entry)

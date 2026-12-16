@@ -49,7 +49,7 @@ MATERIAL_KEYS = ("field_key", "field_name", "uid", "name", "type_code", "referen
 REASONS = {
     "meego_space_not_configured": "请联系空间管理员为这类工作项配置 PPAP 审核。",
     "no_bound_fields": "空间管理员还没有选定从哪些栏读文件，请联系空间管理员。",
-    "audit_fields_unavailable": "审核所需的附件栏当前不可用，请联系空间管理员核对附件栏映射。",
+    "audit_fields_unavailable": "暂时无法读取部分送审附件栏，请联系空间管理员。无需删除已有附件。",
     "submission_changed": "送审范围或资料已变更。本次未提交，请刷新后重试。",
     "submission_not_accepted": "上次提交未受理，未计点。",
     "meego_evidence_unavailable": "当前账号无法核对这份意见所依据的全部资料。",

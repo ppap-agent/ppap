@@ -133,14 +133,25 @@ test("each cross-reference keeps its own target and number", () => {
   ]);
 });
 
-test('an unreadable selection offers refresh without a submission or an old result', () => {
-  const block = { code: 'audit_fields_unavailable', message: '暂时无法读取。' };
-  const output = view(summary({
-    can_submit: false, block, materials: { changed: null, count: 0 },
+test('out-of-scope attachments do not block submission or change the quote', () => {
+  const ready = summary({ audit_points: 1500 });
+  const withOtherFiles = view({ ...ready, unaudited_fields: [{ name: '其他证明', count: 7 }] });
+  assert.ok(withOtherFiles.action?.primary);
+  assert.equal(withOtherFiles.charge, view(ready).charge);
+  assert.match(withOtherFiles.text, /审核\s*3\s*份/);
+});
+
+test('an unreadable selection shows only the supplied guidance and offers refresh even after an unknown receipt', () => {
+  const blocked = summary({
+    can_submit: false, block: { code: 'audit_fields_unavailable', message: '暂时无法读取。请联系管理员。' },
+    unaudited_fields: [{ name: '其他证明', count: 7 }], audit_points: 1500,
     round, audit_conclusion: '符合', items_round: round.id,
-  }));
-  assert.equal(output.text, block.message);
-  assert.ok(output.action?.reload);
-  assert.equal(output.tag, null);
-  assert.equal(output.showItems, false);
+  });
+  for (const unconfirmed of [false, true]) {
+    const output = view(blocked, { unconfirmed });
+    assert.equal(output.text, blocked.block.message);
+    assert.ok(output.action?.reload);
+    assert.equal(output.tag, null);
+    assert.equal(output.showItems, false);
+  }
 });

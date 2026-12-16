@@ -15,7 +15,14 @@ export type Round = {
   settled?: boolean;
 };
 
-export type SavedFile = { field_name: string; name: string; display_name?: string; reference: boolean };
+export type SavedFile = {
+  field_name: string;
+  name: string;
+  display_name?: string;
+  reference: boolean;
+  purpose?: string;
+  max_points?: number;
+};
 export type Summary = {
   report_available?: boolean;
   report_pending?: boolean;
@@ -139,7 +146,6 @@ function auditStatus(summary: Summary): View {
   const preparing = submission?.state === 'preparing' || code === 'submission_preparing';
   const quiet = (text: string, extra: Partial<View> = {}) => line(text, { tone: 'muted', ...extra });
 
-  if (code === 'audit_fields_unavailable') return line(block?.message || '暂时读不到飞书项目，请稍后刷新。', { tone: 'warning', action: again });
   if (ended && (filesChanged(summary) || submission?.state === 'blocked')) return quiet('工作项已结束。');
   if (submission?.state === 'blocked' && !code) {
     return line(submission.reason || '这次审核未开始。', { tone: 'danger', action: start });
@@ -192,6 +198,9 @@ function auditStatus(summary: Summary): View {
 
 export function view(summary: Summary, { unconfirmed = false } = {}): View {
   // The host may have replaced a file while a previous conclusion or receipt is still on screen.
+  if (summary.block?.code === 'audit_fields_unavailable') {
+    return line(summary.block.message || '暂时读不到飞书项目，请稍后刷新。', { tone: 'warning', action: again });
+  }
   if (summary.block?.code === 'unsupported_attachment_format') {
     return line(summary.block.message || '附件格式不支持，请核对原件。');
   }
@@ -201,13 +210,10 @@ export function view(summary: Summary, { unconfirmed = false } = {}): View {
       })
     : auditStatus(summary);
   if (shown.action && !shown.action.reload) {
-    const outside = !summary.evidence_limited && !summary.checking_materials
-      ? summary.unaudited_fields?.reduce((total, field) => total + field.count, 0) : 0;
     const cost = summary.audit_points;
     const charge = cost == null ? undefined : `受理时最多扣除企业余额 ${cost.toLocaleString('zh-CN')} 点。`;
     return describe({ ...shown, charge }, { text: shown.text, emphasis: 'note' },
-      { text: submissionScope(summary.materials), emphasis: 'scope' },
-      { text: outside ? `${outside} 份附件未纳入审核。` : '', emphasis: 'scope' });
+      { text: submissionScope(summary.materials), emphasis: 'scope' });
   }
   return shown;
 }

@@ -16,8 +16,7 @@ from typing import Literal
 import psycopg
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
-from product.customers import find
-from product.feishu_usage import AUDIT_COST_PER_FILE
+from product.customers import find, input_type
 from product.identity import Principal, Session
 from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item
@@ -422,20 +421,22 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             message = format_problem if code == "unsupported_attachment_format" else submissions.reason_for(code) if code else None
             request_basis = [ref, seen.user_key, basis, (seen.settings or {}).get("revision"), (latest or {}).get("id"), (submission or {}).get("request_id")]
             frozen = latest.pop("materials") if latest else None
+            submitted = accepted["materials"] if accepted and not (limited or voided or facts["changed"]) else None
+            entries = attachment_entries(files, submitted, standard) if standard else []
             result = {
                 "standard": standard.name if standard else None,
                 "watch_field_keys": listed["watch_field_keys"],
                 "report_available": False,
                 "work_item": {"ended": listed["ended"]},
                 "materials": {
-                    "entries": attachment_entries(files, accepted["materials"] if accepted and not (limited or voided or facts["changed"]) else None),
+                    "entries": entries,
                     "count": count,
                     "references": len(files) - count,
                     "changed": None if limited else facts["changed"],
                 },
                 "submission": submission,
                 "submission_basis": hashlib.sha256(json.dumps(request_basis, separators=(",", ":")).encode()).hexdigest(),
-                "audit_points": count * AUDIT_COST_PER_FILE,
+                "audit_points": sum(entry["max_points"] for entry in entries),
                 "can_submit": code is None,
                 "block": {"code": code, "message": message} if code else None,
                 "evidence_limited": limited,
@@ -504,6 +505,29 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return None
         return {"scope": "package", "task_id": row[0], "round_id": round_id, "result_attempt": row[1], "report_id": row[2]}, row[3]
 
+    def admin_guidance(seen: Seen, result: dict) -> None:
+        block = result["block"] or {}
+        unavailable = block.get("code") == "audit_fields_unavailable"
+        blocked = result.get("submission") or {}
+        needed = blocked.get("required_points")
+        show_shortfall = needed and store.settings.usage_charge_enabled and store.settings.feishu_ai_item_id.strip()
+        if not (unavailable or show_shortfall):
+            return
+        try:
+            seen.client.administered_space(seen.user_key, seen.item.project_key)
+        except MeegoError:
+            return
+        if unavailable and seen.settings and (standard := find(seen.settings["customer"])):
+            present = seen.listed["bound_field_keys"]
+            missing = [f"「{input_type(standard, row['type_code'])['name']}」" for row in seen.settings["type_fields"] if not row["reference"] and row["field_key"] not in present]
+            block["message"] = f"无法读取{'、'.join(missing)}对应的送审附件栏。请核对工作项表单是否已升级、附件栏映射和查看权限。无需删除已有附件。"
+        if show_shortfall:
+            remaining = store.ppap_points(seen.principal.tenant_id)["remaining"]
+            if remaining is not None:
+                short = needed - remaining
+                next_step = f"按上次范围还差 {short:,} 点，请补足后重新提交。" if short > 0 else "按上次范围点数已足够，请核对后重新提交。"
+                blocked["reason"] = f"上次需 {needed:,} 点，企业点数不足。未开始审核，未扣点。{next_step}"
+
     @app.get(item_base + "/summary", include_in_schema=False)
     def meego_summary(project_key: str, work_item_type_key: str, work_item_id: str, request: Request) -> JSONResponse:
         seen = read_item(request, project_key, work_item_type_key, work_item_id)
@@ -511,21 +535,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return seen
         emit("meego_item_read", read="summary", work_item=seen.item.object_ref())
         result, _ = audit_state(seen)
-        blocked = result.get("submission") or {}
-        needed = blocked.get("required_points")
-        if needed and store.settings.usage_charge_enabled and store.settings.feishu_ai_item_id.strip():
-            # Only a current administrator can infer the enterprise balance from a precise shortfall.
-            try:
-                seen.client.administered_space(seen.user_key, project_key)
-            except MeegoError:
-                pass
-            else:
-                remaining = store.ppap_points(seen.principal.tenant_id)["remaining"]
-                if remaining is None:
-                    return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
-                short = needed - remaining
-                next_step = f"按上次范围还差 {short:,} 点，请补足后重新提交。" if short > 0 else "按上次范围点数已足够，请核对后重新提交。"
-                blocked["reason"] = f"上次需 {needed:,} 点，企业点数不足。未开始审核，未扣点。{next_step}"
+        admin_guidance(seen, result)
         return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
 
     @app.get(item_base + "/items", include_in_schema=False)

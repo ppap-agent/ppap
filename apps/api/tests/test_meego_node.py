@@ -82,12 +82,15 @@ def test_same_named_node_attachments_match_the_opinion_even_after_reordering(aut
 
 @pytest.mark.parametrize("size", ["", "2048"])
 def test_identical_attachment_and_field_names_use_the_same_field_keys_as_configuration(size):
+    from product.customers import find
     from product.files import FileVersion
     from product.meego_feedback import attachment_entries, identify_originals
 
     fields = {"field_plan": "T11", "field_material": "T04"}
     files = [{"name": "原件.xlsx", "size": size, "uid": f"private-{code}", "field_name": "资料", "field_key": key, "type_code": code, "reference": False} for key, code in fields.items()]
-    visible = attachment_entries(files, None)
+    standard = find("uaes")
+    visible = attachment_entries(files, None, standard)
+    assert [entry["purpose"] for entry in visible] == ["控制计划（CP）", "材料、产品及分供方清单"]
     frozen = [dict(file) for file in files]
     versions = {file["uid"]: FileVersion(file["type_code"], "file", "tenant", file["name"], "", 2048, "object", "ready") for file in files}
     identify_originals(frozen, versions)
@@ -95,7 +98,7 @@ def test_identical_attachment_and_field_names_use_the_same_field_keys_as_configu
         labels = [entry["display_name"] for entry in entries]
         assert len(set(labels)) == 2
         assert all(key in label and "private-" not in label for key, label in zip(fields, labels, strict=True))
-    after = attachment_entries(files[::-1], frozen)
+    after = attachment_entries(files[::-1], frozen, standard)
     assert [entry["display_name"] for entry in after] == [file["display_name"] for file in frozen[::-1]]
 
 

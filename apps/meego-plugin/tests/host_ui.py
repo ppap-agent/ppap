@@ -1371,30 +1371,33 @@ def test_a_submit_ppap_answers_it_could_not_take_says_ppaps_sentence_not_a_doubt
         page.close()
 
 
-UNREADABLE = "暂时读不到送审资料。"
-
-
-def test_unreadable_audit_fields_only_offer_a_refresh(browser, dist):
-    page = host_page(browser, 1280)
+@pytest.mark.parametrize(("entry", "width", "guidance"), [("control", 1280, "请联系空间管理员。"), ("tab", 375, "请核对「测量系统分析」的附件栏及查看权限。")])
+def test_unreadable_audit_fields_only_offer_a_refresh(browser, dist, entry, width, guidance):
+    page = host_page(browser, width)
     try:
         case = Host(page, dist)
-        case.fresh_audit()
+        case.fresh_audit(unaudited_fields=[{"name": "其他证明", "count": 2}])
         normal = case.summary
         # PPAP could not read all the attachments.
-        case.summary = normal | {"can_submit": False, "block": {"code": "audit_fields_unavailable", "message": UNREADABLE}}
-        case.open()
+        case.summary = normal | {"can_submit": False, "block": {"code": "audit_fields_unavailable", "message": guidance}}
+        case.open(entry)
         card = control(page)
-        expect(audit_summary(card)).to_have_text(UNREADABLE)
+        expect(audit_summary(card)).to_have_text(guidance)
         expect(card).not_to_contain_text("将审核")
         expect(actions(card)).to_have_text(["刷新"])
         reads = case.count("GET", ITEM + "/summary")
-        # Still not readable: the same sentence, read again once per click.
+        outside = card.get_by_role("region", name="未纳入审核的附件")
+        expect(outside).to_contain_text("其他证明")
+        expect(outside).to_contain_text("不影响送审")
         card.get_by_role("button", name="刷新").click()
         eventually(page, lambda: case.count("GET", ITEM + "/summary") == reads + 1)
-        expect(audit_summary(card)).to_have_text(UNREADABLE)
+        expect(audit_summary(card)).to_have_text(guidance)
         case.summary = normal
-        card.get_by_role("button", name="刷新").click()
-        expect(audit_summary(card)).to_have_text("将审核 3 份文件。")
+        card.get_by_role("button", name="刷新").press("Enter")
+        expect(outside).to_contain_text("其他证明")
+        expect(outside).to_contain_text("无需删除")
+        case.fits()
+        expect(audit_summary(card)).to_contain_text("3 份文件")
         expect(actions(card)).to_have_text(["发起审核"])
         assert not case.posts
         case.checked()
@@ -1821,8 +1824,8 @@ def test_native_node_discloses_saved_inputs_and_the_charge_for_audited_files_onl
                 "count": 1,
                 "references": 1,
                 "entries": [
-                    {"field_name": "过程控制", "name": "控制计划.xlsx", "reference": False},
-                    {"field_name": "技术图纸", "name": "A100-v1.2-主轴技术参数和要求.pdf", "reference": True},
+                    {"field_name": "过程控制", "name": "方案.xlsx", "reference": False, "purpose": "控制计划", "max_points": 500},
+                    {"field_name": "技术图纸", "name": "A100-v1.2-主轴技术参数和要求.pdf", "reference": True, "purpose": "零件图纸与气泡图", "max_points": 0},
                 ],
             },
             watch_field_keys=["audit", "drawing"],
@@ -1833,8 +1836,12 @@ def test_native_node_discloses_saved_inputs_and_the_charge_for_audited_files_onl
         expect(card.get_by_text(re.compile(r"最多.*500\s*点"))).to_be_visible()
         expect(audit_summary(card)).to_contain_text("联合汽车电子")
         files = card.get_by_role("listitem")
-        expect(files.filter(has_text="控制计划.xlsx").get_by_text("过程控制")).to_be_visible()
-        expect(files.filter(has_text="主轴技术参数").get_by_text("仅比对")).to_be_visible()
+        paid = files.filter(has_text="方案.xlsx")
+        reference = files.filter(has_text="主轴技术参数")
+        for value in ("过程控制", "控制计划", "500 点"):
+            expect(paid.get_by_text(value)).to_be_visible()
+        for value in ("技术图纸", "零件图纸与气泡图", "仅比对", re.compile(r"(?<!\d)0\s*点")):
+            expect(reference.get_by_text(value)).to_be_visible()
         case.fits()
         assert not case.posts
         submit_button(card).click()
@@ -1857,9 +1864,14 @@ def test_saved_file_labels_and_position_survive_a_same_basis_refresh(browser, di
         files.get_by_role("button", name=re.compile("继续查看")).click()
         current = files.get_by_role("listitem").first.inner_text()
         assert entries[0]["display_name"] not in current
+        advance = files.get_by_role("button", name=re.compile("Next|下一页"))
+        advance.focus()
         with page.expect_response("**/summary"):
             change_field(page, "field_trace")
         expect(files.get_by_role("listitem").first).to_have_text(current, use_inner_text=True)
+        expect(advance).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(files.get_by_role("listitem").first).not_to_have_text(current, use_inner_text=True)
         assert not case.posts
         case.checked()
     finally:

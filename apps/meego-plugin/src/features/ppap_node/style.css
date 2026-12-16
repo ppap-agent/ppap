@@ -90,18 +90,19 @@
   color: var(--semi-color-text-1);
 }
 .ppap-scope-files {
-  --file-row: minmax(0, 3fr) minmax(0, 2fr);
+  --file-row: minmax(0, 3fr) repeat(2, minmax(0, 2fr));
   --file-gutter: 16px;
 }
 .ppap-control .ppap-scope-files { --file-gutter: 12px; }
-.ppap-scope-files:has(.ppap-file-use) { --file-row: minmax(0, 3fr) minmax(0, 2fr) 3rem; }
+.ppap-scope-files[aria-busy="true"] > * { visibility: hidden; }
 .ppap-file-columns, .ppap-scope-files > ul > li {
   display: grid;
-  grid-template-columns: var(--file-row);
+  grid-template-columns: var(--file-row) var(--file-limit, );
   align-items: center;
   gap: 4px clamp(12px, 2cqi, 24px);
   padding: 12px var(--file-gutter);
 }
+.ppap-scope-files:has(.ppap-file-limit) { --file-limit: 5rem; }
 .ppap-file-columns {
   font-size: 13px;
   color: var(--semi-color-text-1);
@@ -114,11 +115,24 @@
   background: var(--semi-color-bg-0);
 }
 .ppap-control .ppap-scope-files > ul > li { padding-block: 9px; }
-.ppap-file-origin, .ppap-file-use { color: var(--semi-color-text-1); }
-.ppap-origin-label { display: none; }
+.ppap-file-origin, .ppap-file-use { display: flex; align-items: baseline; gap: 8px; }
+.ppap-file-origin, .ppap-file-role, .ppap-file-label { color: var(--semi-color-text-1); }
+.ppap-file-role { flex: none; }
+.ppap-file-limit { text-align: end; }
+.ppap-file-label { position: absolute; clip-path: inset(50%); overflow: hidden; width: 1px; height: 1px; }
 .ppap-original { display: flex; align-items: flex-start; gap: 10px; }
 .ppap-original .semi-icon { flex: none; font-size: 20px; margin-top: 1px; }
 
+@container audit (width < 42rem) {
+  .ppap-scope-files { --file-row: minmax(0, 1fr); --file-gutter: 12px; }
+  .ppap-scope-files:has(.ppap-file-limit) { --file-limit: auto; }
+  .ppap-file-columns { display: none; }
+  .ppap-original, .ppap-file-origin { grid-column: 1 / -1; }
+  .ppap-file-origin, .ppap-file-use { padding-inline-start: 30px; }
+  .ppap-file-origin, .ppap-file-use, .ppap-file-limit { font-size: 13px; align-self: start; }
+  .ppap-file-label { position: static; clip-path: none; overflow: visible; width: auto; height: auto; }
+  :is(.ppap-file-origin, .ppap-file-use) > :first-child { flex: 0 0 3em; }
+}
 @container audit (width < 36rem) {
   .ppap-actions { flex-basis: 100%; }
   .ppap-actions .ppap-cost { flex-basis: 100%; }
@@ -127,11 +141,5 @@
   .ppap-node .ppap-symbol { align-self: flex-start; font-size: 28px; }
   .ppap-message { column-gap: 10px; }
   .ppap-message .ppap-decision { font-size: 14px; }
-  .ppap-scope-files { --file-row: minmax(0, 1fr); --file-gutter: 12px; }
-  .ppap-scope-files:has(.ppap-file-use) { --file-row: minmax(0, 1fr) 3rem; }
-  .ppap-file-columns > :nth-child(2) { display: none; }
-  .ppap-file-origin { grid-column: 1; padding-inline-start: 30px; font-size: 13px; }
-  .ppap-origin-label { display: inline; }
-  .ppap-file-use { grid-column: 2; grid-row: 1; align-self: start; }
 }
 .ppap-mobile .semi-button { min-height: 44px; }

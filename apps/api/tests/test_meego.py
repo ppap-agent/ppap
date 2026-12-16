@@ -2268,6 +2268,38 @@ def test_enterprise_answer_before_delivery_does_not_change_frozen_checks_or_pack
         assert later["checks"] == original["checks"] and later["conclusion"] == original["conclusion"]
 
 
+def test_only_the_current_space_admin_sees_which_audit_purposes_are_unavailable(auth_store_factory, monkeypatch):
+    with FormSpace(auth_store_factory, monkeypatch) as space:
+        hidden = {"field_photo", "field_drawing"}
+        next(field for field in space.host.definitions if field["field_key"] == "field_photo")["field_name"] = "生产件原件栏"
+        space.host.hidden = {space.supplier_key: hidden, space.admin_key: hidden}
+        supplier = space.summary()
+        assert supplier["block"]["code"] == "audit_fields_unavailable"
+        message = supplier["block"]["message"]
+        assert "空间管理员" in message and "无需删除" in message and "样品照片" not in message
+
+        admin = space.summary(who=space.admin_key, headers=space.admin)
+        guidance = admin["block"]["message"]
+        assert "生产件样品照片" in guidance and "零件图纸" not in guidance and "控制计划" not in guidance
+        assert all(term in guidance for term in ("表单", "映射", "查看权限"))
+        for shown in (supplier, admin):
+            assert not shown["can_submit"] and shown["unaudited_fields"] == [{"name": "会议纪要", "count": 2}]
+            response = json.dumps(shown, ensure_ascii=False)
+            assert all(value not in response for value in (*hidden, "IMG_0001.png", "photo-1", "A-100.xlsx", "生产件原件栏"))
+
+        space.host.hidden[space.admin_key] = hidden | {"field_files"}
+        missing = space.summary(who=space.admin_key, headers=space.admin)["block"]["message"]
+        assert "控制计划（CP）" in missing and "生产件样品照片" in missing and "零件图纸" not in missing
+        space.unreachable.add("/projects/detail")
+        unavailable = space.summary(who=space.admin_key, headers=space.admin)
+        assert unavailable["block"] == supplier["block"]
+        space.host.attachments["field_other"].clear()
+        assert space.summary()["block"] == supplier["block"]
+        space.host.hidden[space.supplier_key] = {"field_drawing"}
+        assert space.summary()["can_submit"]
+        assert not space.downloaded and space.charged() == (0, [])
+
+
 def test_each_file_is_audited_as_the_type_of_the_field_it_sits_in_and_unbound_fields_are_not_read_or_charged(auth_store_factory, monkeypatch):
     """S1: the space said which field holds what. A file is audited as its field's type whatever it is called, a file
     only compared against joins the batch without a charge or items of its own, and fields nobody bound are left alone."""
@@ -2281,13 +2313,15 @@ def test_each_file_is_audited_as_the_type_of_the_field_it_sits_in_and_unbound_fi
                 "references": 1,
                 "changed": False,
                 "entries": [
-                    {"name": "供应商资料-终版.xlsx", "field_name": "控制计划", "reference": False},
-                    {"name": "IMG_0001.png", "field_name": "样品照片", "reference": False},
-                    {"name": "A-100.xlsx", "field_name": "图纸", "reference": True},
+                    {"name": "供应商资料-终版.xlsx", "field_name": "控制计划", "reference": False, "purpose": "控制计划（CP）", "max_points": 500},
+                    {"name": "IMG_0001.png", "field_name": "样品照片", "reference": False, "purpose": "生产件样品照片", "max_points": 500},
+                    {"name": "A-100.xlsx", "field_name": "图纸", "reference": True, "purpose": "零件图纸与气泡图", "max_points": 0},
                 ],
             },
             None,
         )
+        assert shown["audit_points"] == sum(entry["max_points"] for entry in shown["materials"]["entries"])
+        assert shown["can_submit"] and shown["unaudited_fields"] == [{"name": "会议纪要", "count": 2}]
 
         space.submit_round()
         # Only the bound fields' files were fetched.

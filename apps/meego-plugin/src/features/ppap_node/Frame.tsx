@@ -45,22 +45,23 @@ export function Head({ shown, standard, behind, targets, children }: {
   const { tag, phrases, tone } = shown;
   return <div className="ppap-submit" id="ppap-summary" tabIndex={-1}>
     <div className="ppap-status" role="status" aria-label="审核摘要">
-      <StatusIcon shown={shown} behind={!!behind} />
-      <div className="ppap-message">
-        {behind === 'changing' && <span className="ppap-note"><Spin size="small" />正在更新资料…</span>}
-        {behind === 'failed' && <span className="ppap-warning">暂未刷新，显示的是上次读取的内容。</span>}
-        {tag && <h2>{tag.text}</h2>}
-        {phrases?.map(({ text, emphasis, target }, index) =>
-          target && targets[target] && !behind
-          ? <a className="ppap-decision" key={target} href={`#ppap-${target}`}>{text}</a>
-          : <span key={index} className={emphasis === 'note' ? `ppap-note ppap-${tone}` : `ppap-${emphasis}`}>
-            {tag && shown.spinning && emphasis === 'note' && <Spin size="small" />}
-            {Array.isArray(text) ? text.map(fact => <span key={fact}>{fact}</span>) : text}
-            {emphasis === 'meta' && standard && <span>{standard}</span>}
-          </span>
-        ) ?? <span className={`ppap-primary-text ppap-${tone}`}>{shown.text}</span>}
-        {!tag && standard && <span className="ppap-meta">{standard}</span>}
-      </div>
+      {behind === 'changing' ? <><Spin size="small" /><span className="ppap-note">正在更新资料…</span></> : <>
+        <StatusIcon shown={shown} behind={!!behind} />
+        <div className="ppap-message">
+          {behind === 'failed' && <span className="ppap-warning">暂未刷新，显示的是上次读取的内容。</span>}
+          {tag && <h2>{tag.text}</h2>}
+          {phrases?.map(({ text, emphasis, target }, index) =>
+            target && targets[target] && !behind
+            ? <a className="ppap-decision" key={target} href={`#ppap-${target}`}>{text}</a>
+            : <span key={index} className={emphasis === 'note' ? `ppap-note ppap-${tone}` : `ppap-${emphasis}`}>
+              {tag && shown.spinning && emphasis === 'note' && <Spin size="small" />}
+              {Array.isArray(text) ? text.map(fact => <span key={fact}>{fact}</span>) : text}
+              {emphasis === 'meta' && standard && <span>{standard}</span>}
+            </span>
+          ) ?? <span className={`ppap-primary-text ppap-${tone}`}>{shown.text}</span>}
+          {!tag && standard && <span className="ppap-meta">{standard}</span>}
+        </div>
+      </>}
     </div>
     <div className="ppap-actions">{children}</div>
   </div>;

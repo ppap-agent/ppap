@@ -1,6 +1,6 @@
 import { IconDownloadStroked, IconExcel, IconFile, IconPdf, IconWord } from '@douyinfe/semi-icons';
 import { Button, Pagination } from '@douyinfe/semi-ui';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { toast } from '../../shared/feedback';
 import { request } from '../../hosted/client';
 import { evidenceUnavailable, lostAccess, refused, say } from '../../shared/ppap';
@@ -19,6 +19,18 @@ const PAGE_SIZE = 8;
 export function SavedFiles({ entries, refreshing }: { entries: SavedFile[]; refreshing: boolean }) {
   const [page, setPage] = useState(1);
   const list = useRef<HTMLElement>(null);
+  const resume = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const region = list.current;
+    const active = document.activeElement;
+    if (refreshing && document.hasFocus() && active instanceof HTMLElement && region?.contains(active)) {
+      resume.current = active;
+      region.focus({ preventScroll: true });
+    } else if (!refreshing) {
+      if (active === region && document.hasFocus()) resume.current?.focus({ preventScroll: true });
+      resume.current = null;
+    }
+  }, [refreshing]);
   const current = Math.min(page, Math.ceil(entries.length / PAGE_SIZE));
   const start = (current - 1) * PAGE_SIZE;
   const end = Math.min(start + PAGE_SIZE, entries.length);
@@ -29,21 +41,27 @@ export function SavedFiles({ entries, refreshing }: { entries: SavedFile[]; refr
   }
   const references = entries.filter(file => file.reference).length;
   const label = references === entries.length ? '仅比对文件' : references ? '送审与比对文件' : '送审文件';
-  const mixed = references > 0 && references < entries.length;
-  return <section ref={list} tabIndex={-1} className="ppap-scope-files" aria-label="已保存的资料"
-    style={refreshing ? { visibility: 'hidden' } : undefined}>
+  const priced = entries.some(file => file.max_points != null);
+  return <section ref={list} tabIndex={-1} className="ppap-scope-files" aria-label="已保存的资料" aria-busy={refreshing}>
     {entries.length > PAGE_SIZE && <div className="ppap-file-pages">
       <span aria-live="polite">第 {start + 1}{end > start + 1 && `–${end}`} 份，共 {entries.length} 份</span>
       <Pagination size="small" total={entries.length} currentPage={current} pageSize={PAGE_SIZE}
         hoverShowPageSelect={false} onPageChange={turn} />
     </div>}
     <div className="ppap-file-columns" aria-hidden="true">
-      <span>{label}</span><span>来源附件栏</span>{mixed && <span>用途</span>}
+      <span>{label}</span><span>来源附件栏</span><span>资料用途</span>
+      {priced && <span className="ppap-file-limit">用点上限</span>}
     </div>
-    <ul aria-label={label}>{entries.slice(start, end).map(({ name, display_name, reference, field_name }, i) => <li key={i}>
+    <ul aria-label={label}>{entries.slice(start, end).map(({ name, display_name, reference, field_name, purpose, max_points }, i) => <li key={i}>
       <span className="ppap-original"><FileIcon name={name} /><span>{display_name || name}</span></span>
-      <span className="ppap-file-origin"><span className="ppap-origin-label">附件栏 </span><span>{field_name}</span></span>
-      {mixed && <span className="ppap-file-use">{reference ? '仅比对' : '送审'}</span>}
+      <span className="ppap-file-origin"><span className="ppap-file-label">附件栏 </span><span>{field_name}</span></span>
+      <span className="ppap-file-use">
+        <span className={reference || !purpose ? 'ppap-file-role' : 'ppap-file-label'}>{reference ? '仅比对' : '送审'}</span>
+        {purpose && <span>{purpose}</span>}
+      </span>
+      {priced && <span className="ppap-file-limit">
+        <span className="ppap-file-label">上限 </span>{max_points == null ? '待确认' : `${max_points.toLocaleString('zh-CN')} 点`}
+      </span>}
     </li>)}</ul>
     {end < entries.length && <Button theme="borderless" block onClick={() => turn(current + 1)}>
       继续查看后 {Math.min(PAGE_SIZE, entries.length - end)} 份资料

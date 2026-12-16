@@ -52,18 +52,14 @@
 .ppap-items-area .ppap-excluded {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 20px;
+  gap: 4px 16px;
   align-items: baseline;
-  padding: 10px 12px;
-  border-radius: var(--semi-border-radius-medium, 6px);
-  background: var(--semi-color-warning-light-default);
+  font-size: 13px;
+  color: var(--semi-color-text-1);
 }
 .ppap-items-area .ppap-excluded h3 {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--semi-color-warning-active);
-  font-size: 14px;
+  font-size: inherit;
+  line-height: inherit;
   font-weight: 500;
 }
 .ppap-outside { display: flex; flex-wrap: wrap; gap: 4px 20px; min-width: 0; }
