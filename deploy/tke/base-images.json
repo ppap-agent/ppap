@@ -8,7 +8,7 @@
     "image": "icoastline.tencentcloudcr.com/ppap-feishu/current-deps@sha256:4403204653038fb284a47d2b6ea12176c23d86a7a1d4c66e1fe1106d03aa3ad9"
   },
   "deep-base": {
-    "inputs": "b4d16542cbc9cd9834104a292ff5c0bdda9c4aa6d9db649f80e9b9aa927a26c8",
-    "image": "icoastline.tencentcloudcr.com/ppap-feishu/current-deep-base@sha256:709f24381404bc841327b1617a69140c0f48263a62fef62c0628160db3b655fe"
+    "inputs": "abdd0abfa27da7a39ba003b4b1350251c4e8f569cf1d19bfefa99ca02a869e0c",
+    "image": "icoastline.tencentcloudcr.com/ppap-feishu/current-deep-base@sha256:68988fc1d4faf59b2035eab54d2fb30899f639f8103358ce4264d893cee6ffe3"
   }
 }
