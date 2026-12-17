@@ -3,8 +3,16 @@
   grid-template-columns: minmax(0, 1fr);
   gap: 8px;
 }
-/* The embedded host sizes its frame to the content. Keep very long records in one reading pane. */
-.ppap-scroll { max-block-size: 38rem; overflow: auto; overflow-anchor: none; }
+/* Keep links and their targets in one scroll area. The host can resize its iframe after a jump. */
+.ppap-scroll {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  gap: inherit;
+  max-block-size: 38rem;
+  overflow: auto;
+  overflow-anchor: none;
+}
 .ppap-items-area { gap: 20px; }
 .ppap-items-area h3 { font-size: 16px; line-height: 24px; font-weight: 600; margin: 0; }
 .ppap-control .ppap-items-area h3 { font-size: 14px; line-height: 22px; }

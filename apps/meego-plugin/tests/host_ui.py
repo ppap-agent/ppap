@@ -2234,12 +2234,18 @@ def test_categorized_checks_on_an_incomplete_round_remain_readable_without_downl
     page = host_page(browser, width)
     try:
         case = Host(page, dist)
+        originals = [{"field_name": "送审原件", "name": f"资料-{i}.xlsx", "reference": False, "purpose": "控制计划", "max_points": 500} for i in range(17)]
+        drawing = {"field_name": "技术图纸", "name": "零件图纸.pdf", "reference": True, "purpose": "零件图纸与气泡图", "max_points": 0}
         case.summary.update(
             round=completed_round(outcome="incomplete", missing_items=1),
+            materials={"count": 17, "references": 1, "entries": [*originals, drawing]},
+            audited_count=17,
+            reference_count=1,
+            charged_points=8500,
             audit_conclusion=None,
             block=None,
             can_submit=True,
-            audit_points=1500,
+            audit_points=8500,
             pending=620,
             customer_pending=619,
             technical_pending=1,

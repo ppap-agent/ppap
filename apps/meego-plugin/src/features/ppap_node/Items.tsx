@@ -192,7 +192,6 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
   const hasOpinions = groups.length > 0;
   const { ref: area, minHeight, remember } = useReadingPosition(refreshing, read);
   const long = large(groups.concat(structured));
-  const embedded = (task || at === 'tab') && (task ? 0 : summary.pending ?? 0) + (summary.round?.supplier_items ?? 0) > 30;
   const indexed = !files && long && groups.length + structured.length > 1;
   const links = fileLinks(groups, structured);
   const directory = indexed ? '#ppap-contents' : files && links.size ? '#ppap-sources' : undefined;
@@ -200,13 +199,12 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
     directory={directory} showSource={files && setPage} />;
   const back = (long || (hasChecks && hasOpinions)) &&
     <a href="#ppap-summary">返回摘要</a>;
-  return <>
+  const content = <>
     <Head shown={task ? { ...shown, ratings: undefined } : shown} standard={summary.standard} behind={behind} targets={destinations(groups, structured, hasChecks)}>
       {children}
     </Head>
     {files && <SavedFiles {...files} links={links} page={page} setPage={setPage} />}
-    {(round || !!outside?.length) && <div className={embedded ? 'ppap-scroll' : undefined}>
-      <div className="ppap-items-area" ref={area} onFocus={event => remember(event.target)}
+    {(round || !!outside?.length) && <div className="ppap-items-area" ref={area} onFocus={event => remember(event.target)}
         style={refreshing ? { minHeight, alignContent: 'start' } : undefined}>
         {!!outside?.length && <section className="ppap-excluded" aria-label="未纳入审核的附件">
           <h3>未纳入审核的附件</h3>
@@ -251,9 +249,9 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
           {directory && <a href={directory}>返回文件目录</a>}
           {back}
         </div>}
-      </div>
     </div>}
   </>;
+  return round && (task || at === 'tab') ? <div className="ppap-scroll">{content}</div> : content;
 }
 
 export function AuditDetails(props: Details) {
