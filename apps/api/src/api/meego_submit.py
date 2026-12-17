@@ -66,7 +66,7 @@ def materials_unchanged(client: MeegoClient, user_key: str, materials: Sequence[
         if not listed["audit_fields_available"]:
             raise ValueError("audit_fields_unavailable")
         customer = find(chosen["customer"])
-        if not customer or unsupported_attachments(customer.key, listed["files"]):
+        if not customer or listed.get("missing_reference") or unsupported_attachments(customer.key, listed["files"]):
             raise ValueError("meego_material_changed")
         held = {f"{target}/{file['uid']}" for file in listed["files"]}
         if not source_refs <= held or material_selection(materials) != material_selection(listed["files"]):
@@ -111,8 +111,12 @@ def not_auditable_reason(file: Mapping, reasons: str) -> str:
     return f"{in_field(file)}不能审核：{detail}。这次没有开始审核，也没有计点。"
 
 
+def optional_reference(file: Mapping) -> bool:
+    return file["reference"] and not file.get("required")
+
+
 def conflicting_fields(first: Mapping, second: Mapping) -> bool:
-    return first["field_key"] != second["field_key"] and not (first["reference"] and second["reference"])
+    return first["field_key"] != second["field_key"] and not (optional_reference(first) and optional_reference(second))
 
 
 def two_fields_reason(first: Mapping, second: Mapping) -> str:
@@ -191,7 +195,7 @@ class SubmissionPreparer:
 
         def current_settings() -> dict:
             contract = row["contract"]
-            if not contract or submissions.space_settings(self.store, space, item.work_item_type_key, contract["scope"].get("template_id", "")) != contract:
+            if not contract or submissions.space_settings(self.store, space, item.work_item_type_key, contract["scope"].get("template_id", ""), contract["scope"].get("node_id")) != contract:
                 raise ValueError("submission_changed")
             return contract
 
@@ -209,6 +213,8 @@ class SubmissionPreparer:
             self._end(sid, "work_item_ended")
         if not listed["audit_fields_available"]:
             self._end(sid, "audit_fields_unavailable")
+        if listed.get("missing_reference"):
+            self._end(sid, "meego_material_changed", listed["missing_reference"])
         if not listed["bound_field_keys"]:
             self._end(sid, "no_bound_fields")
         if row["materials"] is None or material_selection(row["materials"]) != material_selection(listed["files"]):
@@ -248,17 +254,16 @@ class SubmissionPreparer:
                     lambda file=file: (client.download(user_key, item, file["uid"]), file["content_type"] or "application/octet-stream"),
                 )
             except MeegoError as exc:
-                # What is only compared against never fails the submission: too large it is left out at once, not
-                # fetched it is left out once trying again has not helped.
+                # A required original must be readable before acceptance, even when it costs no points.
                 gave_up = exc.code not in NO_ACCESS and int(claimed.get("failures") or 0) >= RETRIES
-                if file["reference"] and (exc.code == "file_too_large" or gave_up):
+                if optional_reference(file) and (exc.code == "file_too_large" or gave_up):
                     leave_out(file)
                     continue
                 if exc.code != "file_too_large":
                     raise
                 self._end(sid, "attachment_unreadable", f"{in_field(file)}超过大小上限，这次没有开始审核，请处理后重新提交。")
             except ValueError:
-                if file["reference"]:
+                if optional_reference(file):
                     leave_out(file)
                     continue
                 self._end(sid, "attachment_unreadable", f"{in_field(file)}暂时读不到，这次没有开始审核，请检查附件后重新提交。")
@@ -290,7 +295,7 @@ class SubmissionPreparer:
             reasons = "、".join(str(text) for text in result.get("reasons") or [] if text)
             entry = {"file_version_id": version.id, "validation_id": check["id"], "selection": "selected", "removal_reason": None}
             checked = check["status"] == "succeeded" and result.get("state") in {"valid", "invalid"}
-            if file["reference"] and (not checked or result["state"] == "invalid"):
+            if optional_reference(file) and (not checked or result["state"] == "invalid"):
                 # What is only compared against and cannot be checked or read is left out, and the rest goes on.
                 continue
             if not checked:
@@ -321,14 +326,14 @@ class SubmissionPreparer:
 
         task_id = submissions.part_id(sid, "task")
         with self.store._conn() as conn, conn.transaction():
-            previous = submissions.latest_round(conn, who.tenant_id, object_ref, finished=True)
+            previous = submissions.latest_round(conn, who.tenant_id, object_ref, finished=True, scope=chosen["scope"])
             submissions.close_other_drafts(conn, who.tenant_id, object_ref, task_id)
         body = {"request_id": task_id, "customer_preference": customer.key, "files": rows}
         if previous:
             # A later round of the work item re-audits the previous one.
             body["predecessor_id"] = str(previous["id"])
         try:
-            task = self.store.create_audit_task(who, body, meego_first_target=None if previous else object_ref, declared_types=declared)
+            task = self.store.create_audit_task(who, body, meego_first_target=None if previous else object_ref, meego_first_scope=chosen["scope"], declared_types=declared)
         except MeegoFirstTaskExists:
             # The next attempt closes any other unfinished task for this work item.
             return False

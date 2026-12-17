@@ -16,7 +16,7 @@ function FileIcon({ name }: { name: string }) {
 
 const PAGE_SIZE = 8;
 
-type Download = Pick<Face, 'onRefused' | 'reload'> & { round: Round; packageAvailable?: boolean };
+type Download = Pick<Face, 'onRefused' | 'reload'> & { round: Round; node: boolean; packageAvailable?: boolean };
 
 function FileResult({ file, download }: { file: SavedFile; download: Download | null }) {
   const { result, reference, report_id, report_state } = file;
@@ -42,7 +42,7 @@ function FileResult({ file, download }: { file: SavedFile; download: Download | 
     {download && <div className="ppap-file-report">
       {report_id ? <Report {...download} key={report_id} reportId={report_id} file={file} /> : progress ?
         <span className="ppap-muted"><span className="ppap-file-label">单件报告 </span>{progress}</span> :
-        <div className="ppap-muted">本轮无可下载的单件报告。{download.packageAvailable && <a href="#ppap-package">前往整包下载</a>}</div>}
+        <div className="ppap-muted">本轮无可下载的单件报告。{download.packageAvailable && <a href="#ppap-package">前往{download.node ? '节点报告' : '整包'}下载</a>}</div>}
     </div>}
   </>;
 }
@@ -146,7 +146,7 @@ export function SavedFiles({ entries, refreshing, quoting, results, download, li
   </section>;
 }
 
-export function Report({ round, onRefused, reload, reportId, file }: Download & { reportId?: string; file?: SavedFile }) {
+export function Report({ round, node, onRefused, reload, reportId, file }: Download & { reportId?: string; file?: SavedFile }) {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState('');
   const live = useRef(true);
@@ -177,7 +177,8 @@ export function Report({ round, onRefused, reload, reportId, file }: Download & 
     <Button className="ppap-read" theme={file ? 'borderless' : 'light'} icon={<IconDownloadStroked />} loading={busy} disabled={busy}
       id={reportId ? `ppap-report-${reportId}` : 'ppap-package'}
       aria-label={file ? `下载 PDF，${file.display_name || file.name}，附件栏${file.field_name}` : undefined}
-      onClick={download}>{file ? '下载 PDF' : reportId === 'bundle' ? '下载全部报告（ZIP）' : `下载第 ${round.number} 轮整包报告`}</Button>
+      onClick={download}>{file ? '下载 PDF' : reportId === 'bundle' ? (node ? '下载本节点全部报告（ZIP）' : '下载全部报告（ZIP）')
+        : `下载第 ${round.number} 轮${node ? '节点' : '整包'}报告`}</Button>
     {failure && <div className="ppap-report-error" role="alert">{failure}</div>}
   </>;
 }

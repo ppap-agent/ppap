@@ -85,7 +85,7 @@ def queue_void(conn, tenant_id: str, round_id: str, *, asked: str | None = None)
 
 
 def _event_rounds(store, plugin_id: str, event_key: str, space, work_item_ids: list[str], only: str, params: tuple = ()) -> int:
-    """Check the latest round of each work item an event names when it matches ``only``
+    """Check the latest round in each scope of each work item an event names when it matches ``only``
     (SQL over its accepted submission ``s``). An event already taken (by the plugin that received it and its own key)
     is not taken again. How many checks were queued is returned."""
     from product.identity import PROVIDER_FEISHU
@@ -96,18 +96,19 @@ def _event_rounds(store, plugin_id: str, event_key: str, space, work_item_ids: l
         if not conn.execute("INSERT INTO product.meego_events (plugin_id, idempotent_key) VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING 1", (plugin_id, event_key)).fetchone():
             return 0
         for number in work_item_ids:
-            row = conn.execute(
-                f"""SELECT r.id, r.tenant_id, ({only}) FROM product.meego_submissions s
+            rows = conn.execute(
+                f"""SELECT DISTINCT ON (s.object_ref, s.contract->'scope') r.id, r.tenant_id, ({only}) FROM product.meego_submissions s
                    JOIN product.audit_rounds r ON r.id = s.round_id
                    JOIN product.tenants t ON t.id = s.tenant_id AND t.provider = %s AND t.external_key = %s
                    WHERE s.state = 'accepted' AND s.contract IS NOT NULL AND s.plugin_id = %s AND s.meego_tenant_key = %s
                      AND split_part(s.object_ref, '/', 1) = %s AND split_part(s.object_ref, '/', 3) = %s
-                   ORDER BY r.created_at DESC, r.id DESC LIMIT 1""",
+                   ORDER BY s.object_ref, s.contract->'scope', r.created_at DESC, r.id DESC""",
                 (*params, PROVIDER_FEISHU, space.ppap_tenant_key, plugin_id, space.meego_tenant_key, space.project_key, number),
-            ).fetchone()
-            if row is not None and row[2]:
-                queue_void(conn, str(row[1]), str(row[0]))
-                queued += 1
+            ).fetchall()
+            for round_id, tenant_id, affected in rows:
+                if affected:
+                    queue_void(conn, str(tenant_id), str(round_id))
+                    queued += 1
     return queued
 
 
@@ -121,11 +122,12 @@ def materials_changed(store, plugin_id: str, event_key: str, space, work_item_id
                                WHERE f.tenant_id = s.tenant_id AND f.plugin_id = s.plugin_id AND f.meego_tenant_key = s.meego_tenant_key
                                  AND f.project_key = split_part(s.object_ref, '/', 1) AND f.work_item_type_key = split_part(s.object_ref, '/', 2)
                                  AND f.template_id = COALESCE(s.contract #>> '{{scope,template_id}}', '')
+                                 AND f.node_id = COALESCE(s.contract #>> '{{scope,node_id}}', '')
                                  AND f.field_key = ANY(%s)))"""
     return _event_rounds(store, plugin_id, event_key, space, work_item_ids, affected, (field_keys, field_keys))
 
 
-def queue_settings_changed(conn, space, type_key: str, template_id: str, confirmation: dict | None = None) -> None:
+def queue_settings_changed(conn, space, type_key: str, template_id: str, confirmation: dict | None = None, *, node_id: str | None = None) -> None:
     """Check the latest round of each affected work item in the settings save transaction."""
     rows = conn.execute(
         """SELECT latest.id, latest.contract FROM (
@@ -133,10 +135,12 @@ def queue_settings_changed(conn, space, type_key: str, template_id: str, confirm
                 FROM product.meego_submissions s JOIN product.audit_rounds r ON r.id = s.round_id
                 WHERE s.tenant_id = %s AND s.plugin_id = %s AND s.meego_tenant_key = %s AND s.state = 'accepted'
                   AND split_part(s.object_ref, '/', 1) = %s AND split_part(s.object_ref, '/', 2) = %s
+                  AND s.contract IS NOT NULL AND COALESCE(s.contract #>> '{scope,template_id}', '') = %s
+                  AND COALESCE(s.contract #>> '{scope,node_id}', '') = %s
                 ORDER BY s.object_ref, r.created_at DESC, r.id DESC
             ) latest
-            WHERE latest.voided_at IS NULL AND latest.contract IS NOT NULL AND COALESCE(latest.contract #>> '{scope,template_id}', '') = %s""",
-        (*space.key, type_key, template_id),
+            WHERE latest.voided_at IS NULL""",
+        (*space.key, type_key, template_id, node_id or ""),
     ).fetchall()
     for round_id, contract in rows:
         queue_void(conn, space.tenant_id, str(round_id))
@@ -200,6 +204,10 @@ def claim(store, worker_ident: str) -> dict | None:
 def note(store, claimed: dict, patch: dict) -> None:
     """Keep what a step learned or did on the job at once, while this worker holds it: a step done is never sent again."""
     with store._conn() as conn, conn.transaction():
+        conclusion = patch.get("steps", {}).get("conclusion", {})
+        if conclusion.get("state") in {"written", "unchanged"} and "delivered_at" not in conclusion:
+            # A confirmed redelivery can assign a field to an older round. Retrying a job must not renew this receipt.
+            conclusion["delivered_at"] = conn.execute("SELECT clock_timestamp()::text").fetchone()[0]
         conn.execute(
             f"UPDATE engine.jobs SET payload = payload || %s, updated_at = now() WHERE id = %s AND kind = '{KIND}' AND lease_owner = %s AND status = 'leased'",
             (Jsonb(patch), claimed["id"], claimed["worker"]),
@@ -239,12 +247,12 @@ def finish(store, claimed: dict, result: dict) -> None:
             )
 
 
-def _superseded(job: str, round: str) -> str:
-    """SQL: what writeback ``job`` of round ``round`` (both SQL aliases) did not write no longer stands for anything on
-    its work item: a later round was opened or written there since, or this round's own result was written after it.
+def _superseded(job: str, round: str, submission: str) -> str:
+    """A later round was opened or written to the same scope, or this round's own result was written after it.
     A writeback that only checked whether the conclusion still stands and wrote nothing does not count."""
     phase = "k.payload->>'phase'"
     return f"""EXISTS (SELECT 1 FROM engine.jobs k JOIN product.audit_rounds kr ON kr.id = (k.payload->>'round_id')::uuid
+                       JOIN product.meego_submissions ks ON ks.round_id = kr.id AND ks.contract->'scope' = {submission}.contract->'scope'
                        WHERE k.kind = '{KIND}' AND k.tenant_id = {job}.tenant_id AND k.status = 'succeeded' AND k.payload->>'object_ref' = {job}.payload->>'object_ref'
                          AND (({phase} IN ('{OPEN}', '{RESULT}') AND (kr.created_at, kr.id) > ({round}.created_at, {round}.id))
                               OR (kr.id = {round}.id AND {phase} = '{RESULT}' AND k.updated_at > {job}.updated_at)))"""
@@ -267,7 +275,7 @@ def record_admin(store, space, user_id: str, user_key: str) -> None:
                   AND j.payload->>'round_id'=s.round_id::text AND j.payload->>'phase' IN ('{OPEN}', '{RESULT}', '{MATERIALS}')
                   AND s.tenant_id=%s AND s.plugin_id=%s AND s.meego_tenant_key=%s AND split_part(s.object_ref,'/',1)=%s
                   AND ((j.status='queued' AND j.result->>'state'='waiting_writer' AND j.lease_until IS NOT NULL)
-                    OR (j.status='failed' AND NOT {_superseded("j", "r")}))""",
+                    OR (j.status='failed' AND NOT {_superseded("j", "r", "s")}))""",
             space.key,
         )
 
@@ -333,13 +341,15 @@ def checks_receipt(payload: dict, accepted: dict | None, number: int) -> dict | 
 
 
 def round_state(store, tenant_id: str, round_id: str) -> dict | None:
-    """The round in its work item's terms: how it stands, which round of the work item it is, and whether a later one exists."""
+    """Round numbers span the work item. Only a later round in the same scope supersedes delivery."""
     with store._conn() as conn, conn.cursor(row_factory=dict_row) as cur:
         rounds = work_item_rounds("r.tenant_id", "s.meego_tenant_key", "w.object_ref")
         cur.execute(
             f"""SELECT r.execution, w.object_ref,
                        (SELECT COUNT(*) FROM {rounds} AND (p.created_at, p.id) <= (r.created_at, r.id)) AS number,
-                       NOT EXISTS (SELECT 1 FROM {rounds} AND (p.created_at, p.id) > (r.created_at, r.id)) AS latest
+                       NOT EXISTS (SELECT 1 FROM {rounds} AND (p.created_at, p.id) > (r.created_at, r.id)
+                                   AND EXISTS (SELECT 1 FROM product.meego_submissions later
+                                               WHERE later.round_id = p.id AND later.contract->'scope' = s.contract->'scope')) AS latest
                 FROM product.audit_rounds r JOIN product.round_writeback_targets w ON w.round_id = r.id AND {_TARGET}
                      LEFT JOIN product.meego_submissions s ON s.round_id = r.id AND s.state = 'accepted'
                 WHERE r.id = %s AND r.tenant_id = %s""",
@@ -396,18 +406,34 @@ def delivery_lock(store, round_id: str):
     """Serialize output rebinding with delivery. Different work items can still write in parallel."""
     with store._conn() as conn, conn.transaction():
         row = conn.execute(
-            """SELECT s.voided_at IS NOT NULL, j.payload->'delivery' FROM product.meego_submissions s
+            """SELECT s.voided_at IS NOT NULL, j.payload->'delivery', cfg.enabled FROM product.meego_submissions s
                LEFT JOIN engine.jobs j ON j.id = %s
                JOIN product.meego_space_settings cfg
                  ON cfg.tenant_id = s.tenant_id AND cfg.plugin_id = s.plugin_id AND cfg.meego_tenant_key = s.meego_tenant_key
                 AND cfg.project_key = split_part(s.object_ref, '/', 1) AND cfg.work_item_type_key = split_part(s.object_ref, '/', 2)
                 AND cfg.template_id = COALESCE(s.contract #>> '{scope,template_id}', '')
+                AND cfg.node_id = COALESCE(s.contract #>> '{scope,node_id}', '')
                WHERE s.round_id = %s AND s.state = 'accepted' FOR SHARE OF cfg""",
             (job_id(round_id, RESULT), round_id),
         ).fetchone()
         if row is None:
             raise ValueError("missing_delivery_scope")
         yield row
+
+
+def _owns_conclusion(conn, round_id: str, key: str) -> bool:
+    """A select option has no round number. Only its last actual recipient may clear it."""
+    row = conn.execute(
+        """SELECT s.round_id::text FROM product.meego_submissions original
+           JOIN product.meego_submissions s ON s.object_ref = original.object_ref AND s.meego_tenant_key = original.meego_tenant_key
+           JOIN engine.jobs j ON j.tenant_id = s.tenant_id AND j.payload->>'object_ref' = s.object_ref AND j.payload->>'round_id' = s.round_id::text
+           WHERE original.round_id = %s AND s.state = 'accepted' AND j.kind = 'meego_writeback' AND j.payload->>'phase' = 'result'
+             AND j.payload #>> '{steps,conclusion,state}' IN ('written', 'unchanged')
+             AND COALESCE(j.payload #>> '{delivery,outputs,conclusion,field_key}', s.contract #>> '{outputs,conclusion,field_key}') = %s
+           ORDER BY COALESCE((j.payload #>> '{steps,conclusion,delivered_at}')::timestamptz, s.created_at) DESC LIMIT 1""",
+        (round_id, key),
+    ).fetchone()
+    return row is not None and row[0] == round_id
 
 
 def delivered(conn, round_id: str, outputs: dict) -> dict:
@@ -421,7 +447,7 @@ def delivered(conn, round_id: str, outputs: dict) -> dict:
         for role in ("opinion", "checks"):
             if steps.get(role, {}).get("digest"):
                 delivered[role] = steps[role]
-        if phase == RESULT and steps.get("conclusion", {}).get("state") in {"written", "unchanged"}:
+        if phase == RESULT and steps.get("conclusion", {}).get("state") in {"written", "unchanged"} and _owns_conclusion(conn, round_id, outputs["conclusion"]["field_key"]):
             delivered["conclusion"] = outputs["conclusion"]["options"].get(payload["opinion"]["conclusion"])
     return delivered
 

@@ -1380,7 +1380,9 @@ class AuthStore:
                 result["source"] = {"kind": "meego_work_item"}
             return result
 
-    def create_audit_task(self, principal: Principal, body: dict, *, usage_policy=None, meego_first_target: str | None = None, declared_types: Mapping[str, str] | None = None) -> dict:
+    def create_audit_task(
+        self, principal: Principal, body: dict, *, usage_policy=None, meego_first_target: str | None = None, meego_first_scope: dict | None = None, declared_types: Mapping[str, str] | None = None
+    ) -> dict:
         """``declared_types``: what the caller already knows each file to be, by ``file_version_id`` — the type code of
         a file to audit, or the kind of a ``reference_only`` file. Such a file's type is never inferred; only an
         authenticated intake that owns this knowledge (a Feishu Project column bound to one type) passes it."""
@@ -1544,12 +1546,10 @@ class AuthStore:
                         raise ValueError("idempotency_conflict")
                 return self._recognition_public(conn, principal, task_id)
             if meego_first_target is not None:
-                item_tasks = self.list_audit_tasks(principal, target=target, projection="item_head", snapshot=conn)
-                # What another person prepared and nobody accepted does not hold the work item: this person may prepare
-                # their own, and whichever is submitted replaces the other. Anything else is continued or re-audited.
-                if item_tasks and not all(row["state"] != "completed" and not row["round_id"] and not row["creator"]["mine"] for row in item_tasks):
-                    current = next((row for row in item_tasks if row["state"] != "completed"), item_tasks[0])
-                    raise MeegoFirstTaskExists(current["id"])
+                # Acceptance is serialized per work item. Only this node can supply its predecessor.
+                existing_round = meego_submissions.latest_round(conn, principal.tenant_id, meego_first_target, scope=meego_first_scope)
+                if existing_round:
+                    raise MeegoFirstTaskExists(str(existing_round["id"]))
             if promoting:
                 with conn.cursor(row_factory=dict_row) as cur:
                     cur.execute("SELECT * FROM product.audit_drafts WHERE id = %s FOR UPDATE", (task_id,))

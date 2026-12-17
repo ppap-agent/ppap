@@ -39,6 +39,7 @@ export function mount(entry: Entry) {
     let fields = '';
     let session: Promise<void> | undefined;
     let latest: Summary | undefined;
+    let activeNode: string | null;
     let accessEpoch = 0;
     function invalidate() {
       ++accessEpoch;
@@ -92,7 +93,7 @@ export function mount(entry: Entry) {
         if (channel !== port) throw changed;
       };
       await guard();
-      const { item, space, readerRound } = await here;
+      const { item, space, node, readerRound } = await here;
       if (request.op === 'configuration') {
         if (entry !== 'configuration') throw changed;
         return configure(space, request.value, guard);
@@ -100,14 +101,25 @@ export function mount(entry: Entry) {
       if (!item && request.op === 'summary' && entry !== 'configuration') return null;
       if (!item) throw changed;
       const path = itemPath(item);
+      // Only a tab can choose between accessible nodes. All subsequent requests
+      // use the scope PPAP confirmed, including a retry after an unknown receipt.
+      const selected = request.op === 'summary' ? (entry === 'tab' ? request.value ?? '' : node) : activeNode;
+      const endpoint = (suffix: string) => path + suffix + (selected == null ? '' :
+        (suffix.includes('?') ? '&' : '?') + 'node_id=' + encodeURIComponent(selected));
       switch (request.op) {
         case 'summary': {
           const id = ++read;
+          if (latest?.node_id && selected !== latest.node_id) invalidate();
           if (pending) await pending.catch(() => undefined);
           await (session ??= startSession().catch(error => { session = undefined; throw error; }));
-          const result = await call<Summary>(path + '/summary', { beforeWrite: guard });
+          const result = await call<Summary>(endpoint('/summary'), { beforeWrite: guard });
           if (id !== read || !live) throw changed;
+          if (selected && result.node_id && result.node_id !== selected) {
+            invalidate();
+            throw changed;
+          }
           if (latest?.round?.id !== result.round?.id || !result.report_available && latest?.report_available) ++accessEpoch;
+          activeNode = result.node_id;
           latest = result;
           const keys = result.watch_field_keys ?? [];
           if (!readerRound && fields !== JSON.stringify(keys)) {
@@ -123,19 +135,19 @@ export function mount(entry: Entry) {
         }
         case 'items': {
           if (request.value !== latest?.items_round || (readerRound && request.value !== readerRound)) throw changed;
-          const items = await call<RoundItems>(path + '/items?round_id=' + encodeURIComponent(request.value), { beforeWrite: guard });
+          const items = await call<RoundItems>(endpoint('/items?round_id=' + encodeURIComponent(request.value)), { beforeWrite: guard });
           if (request.value === latest?.items_round && (items.state !== 'shown' || items.round?.id !== request.value)) invalidate();
           return items;
         }
         case 'submit': {
           const { request_id, expected_basis } = request.value;
           if (readerRound || pending || !latest?.can_submit || !expected_basis || latest.submission_basis !== expected_basis) throw changed;
-          pending = call(path + '/submissions', { method: 'POST', body: { request_id, expected_basis }, beforeWrite: guard });
+          pending = call(endpoint('/submissions'), { method: 'POST', body: { request_id, expected_basis }, beforeWrite: guard });
           try { return await pending; } finally { pending = undefined; }
         }
         case 'receipt':
           if (readerRound || !/^[a-zA-Z0-9_-]+$/.test(request.value)) throw changed;
-          return call(path + '/submissions/' + request.value, { beforeWrite: guard });
+          return call(endpoint('/submissions/' + request.value), { beforeWrite: guard });
         case 'report':
         case 'download': {
           const epoch = accessEpoch;
@@ -152,11 +164,11 @@ export function mount(entry: Entry) {
           const query = new URLSearchParams({ round_id: round.id });
           if (target) query.set('report_id', target);
           const archive = target === 'bundle';
-          const { file, name } = await reportFile(path + '/report?' + query, guard, archive);
+          const { file, name } = await reportFile(endpoint('/report?' + query), guard, archive);
           await guard();
           if (!allowed()) throw changed;
           const prefix = 'PPAP-' + item.work_item_id + '-第' + round.number + '轮';
-          if (!target) return save(file, prefix + '整包报告.pdf');
+          if (!target) return save(file, prefix + (selected ? '节点报告.pdf' : '整包报告.pdf'));
           // A package-only endpoint can ignore report_id and still return HTTP 200 and a PDF.
           if (!name.toLowerCase().endsWith(archive ? '.zip' : '.pdf') || name === 'PPAP-' + round.number + '.pdf') {
             throw new PpapError('report_unavailable', 0);
@@ -166,7 +178,7 @@ export function mount(entry: Entry) {
         case 'reader': {
           if (readerRound || reader || !latest?.round || request.value !== latest.round.id) throw changed;
           const opened = await sdk.modal.open<Reading>({
-            entry: 'AuditReader', fullScreen: true, context: { item, round: request.value },
+            entry: 'AuditReader', fullScreen: true, context: { item, round: request.value, node: selected ?? undefined },
             afterClose() { reader = undefined; notify({ event: 'readerClosed' }); },
           });
           if (!opened) throw changed;
@@ -191,13 +203,14 @@ export function mount(entry: Entry) {
       const { port1, port2 } = new MessageChannel();
       channel = port1;
       port1.onmessage = async ({ data }: MessageEvent<Command>) => {
+        const epoch = accessEpoch;
         try {
           const result = await execute(data, port1);
           if (result !== undefined) await check();
           port1.postMessage({ id: data.id, result });
         } catch (error) {
           const { code, status, text } = error instanceof PpapError ? error : new PpapError('unavailable', 0);
-          if (port1 === channel && error !== changed && ['summary', 'items', 'report', 'download'].includes(data.op)
+          if (port1 === channel && epoch === accessEpoch && error !== changed && ['summary', 'items', 'report', 'download'].includes(data.op)
             && [401, 403, 404, 409].includes(status)) invalidate();
           port1.postMessage({ id: data.id, error: { code, status, text } });
         }

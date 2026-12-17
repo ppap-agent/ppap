@@ -567,7 +567,7 @@ def test_explicit_bindings_are_scoped_versioned_and_never_derived_from_titles(au
         assert {f["field_key"] for f in preview["catalog"]} == {"f_plan", "f_material", "f_drawing", "f_other"}
         modes = {c["code"]: c for c in preview["customers"]}
         assert {c: len(m["types"]) for c, m in modes.items()} == {"uaes": 19, "li": 17, "nio": 5}
-        assert {row["code"] for row in modes["uaes"]["reference_kinds"]} == {"图纸", "E12", "E11A"}
+        assert {row["code"] for row in modes["uaes"]["reference_kinds"]} == {"图纸", "E12", "E11A", "T17"}
         assert not modes["li"]["reference_kinds"] and not modes["nio"]["reference_kinds"]
         assert next(row["name"] for row in modes["nio"]["types"] if row["code"] == "T01a") == "测量报告"
         outputs = output_bindings()
@@ -2671,3 +2671,63 @@ def test_a_file_to_audit_that_cannot_be_read_or_sits_in_two_fields_ends_the_subm
         for entry in omitted:
             assert entry["in_round"] is False
             assert entry.keys().isdisjoint({"source_key", "result", "report_id", "report_state", "file_version_id"})
+
+
+def test_uaes_trial_assembly_requires_a_readable_free_psw_only_when_submitted(auth_store_factory, monkeypatch):
+    class TrialSpace(NativeSpace):
+        SUITES = ("UAES:U02", "UAES:U15", "UAES:U17")
+
+    with TrialSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        for field, name in (("psw", "零件提交保证书"), ("measure", "测量比较报告")):
+            host.definitions.append({"field_key": field, "field_type_key": "multi_file", "field_name": name})
+        host.files[0]["name"] = "试装单.xlsx"
+        trial = host.files.pop()
+        host.attachments["measure"] = [{**trial, "uid": "measurement", "name": "测量比较报告.xlsx"}]
+        psw = {**trial, "uid": "psw", "name": "PSW.xlsx"}
+        host.attachments["psw"] = [psw]
+        space.configure(
+            [
+                {"field_key": "field_files", "type_code": "E09", "reference": False},
+                {"field_key": "measure", "type_code": "E02", "reference": False},
+                {"field_key": "psw", "type_code": "T17", "reference": True},
+            ]
+        )
+        supplier = space.enter(space.supplier_key)
+
+        def summary():
+            space.acting(space.supplier_key)
+            return space.client.get(ITEM + "/summary", headers=supplier).raise_for_status().json()
+
+        measure = summary()
+        assert measure["can_submit"] and measure["materials"]["references"] == 0
+        assert [file["name"] for file in measure["materials"]["entries"]] == ["测量比较报告.xlsx"]
+        host.attachments["psw"] = []
+        assert summary()["submission_basis"] == measure["submission_basis"]
+
+        host.attachments["measure"] = []
+        host.files.append(trial)
+        missing = summary()
+        assert not missing["can_submit"] and "PSW" in missing["block"]["message"]
+        assert space.submit(supplier).status_code == 409
+        host.attachments["psw"] = [psw]
+        ready = summary()
+        assert ready["can_submit"] and ready["audit_points"] == 500
+        assert [(f["name"], f["max_points"]) for f in ready["materials"]["entries"]] == [("试装单.xlsx", 500), ("PSW.xlsx", 0)]
+        space.contents["psw"] = b"not a workbook"
+        request_id = str(uuid.uuid4())
+        assert space.submit(supplier, request_id).status_code == 202
+        space.prepare()
+        assert space.submission(request_id)[0] == "blocked"
+        assert space.charged() == (0, [])
+
+        space.contents["psw"] = workbook_bytes("零件提交保证书")
+        host.attachments["psw"] = [{**psw, "uid": "corrected"}]
+        space.contents["corrected"] = space.contents["psw"]
+        space.contents[trial["uid"]] = workbook_bytes("试装单")
+        request_id = str(uuid.uuid4())
+        assert space.submit(supplier, request_id).status_code == 202
+        space.prepare()
+        assert space.submission(request_id)[0] == "accepted", space.submission(request_id)
+        rounds, charges = space.charged()
+        assert rounds == 1 and [entry[1] for entry in charges] == [500]

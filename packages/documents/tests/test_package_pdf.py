@@ -456,3 +456,14 @@ def test_chapter_four_preserves_quoted_comparisons_and_evidence_gaps_without_ove
         details = _chapter("".join(_pages(document)), CHAPTERS[-1])
         assert _overflow(document) == [] and _crossing(document) == []
     assert all(value in details for value in ("工件<A&B>", "IR:2NG", "工作表「尺寸」第3行", "B310±0.2mm", "D311", "F3OK", "未列出的超差量请查原件。", "未取得计算依据。"))
+
+
+def test_downloaded_node_report_names_its_scope_without_claiming_a_whole_work_item():
+    source = package()
+    source["scope"]["node_name"] = "联电特定要求确认"
+    source["filename"] = "T2026121400001-节点审核报告.pdf"
+    with pymupdf.open(stream=render_package_report_pdf(source), filetype="pdf") as document:
+        pages = _pages(document)
+        assert "联电特定要求确认" in pages[0] and "本节点结论不符合" in pages[0]
+        assert "整包结论" not in "".join(pages)
+        assert not _overflow(document)

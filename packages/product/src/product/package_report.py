@@ -201,6 +201,7 @@ def build_package_input(
     file_reports: dict[str, dict],
     meego: bool,
     backfilled: bool,
+    node_name: str | None = None,
 ) -> dict:
     """The frozen content of a round's package report.
 
@@ -348,7 +349,7 @@ def build_package_input(
     pending = None if incomplete else sum(entry["pending"] or 0 for entry in listed if entry["role"] == "target")
     return {
         "version": VERSION,
-        "filename": f"{task_number}-整包审核报告.pdf",
+        "filename": f"{task_number}-节点审核报告.pdf" if node_name else f"{task_number}-整包审核报告.pdf",
         "task_number": task_number,
         "round_number": round_number,
         "execution": "failed" if round["execution"] == "failed" else "completed",
@@ -358,7 +359,7 @@ def build_package_input(
         "audited_at": audited_at,
         "rule_group": customer_name(customer),
         "recognition": _identity(recognition, targets),
-        "scope": {"targets": len(targets), "references": len(references)},
+        "scope": {"targets": len(targets), "references": len(references), **({"node_name": node_name} if node_name else {})},
         "counts": {"findings": len(findings), "fixes": fixes, "missing": len(missing_rows), "checks": len(sheet.checks)},
         "missing": {
             "documents": [{"number": row.number, "problem": row.problem, "fix": row.fix} for row in missing_rows],

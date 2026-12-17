@@ -1,4 +1,13 @@
 body[theme-mode="dark"]:has(.ppap-node) { background-color: var(--semi-color-bg-0); }
+.ppap-nodes.semi-radioGroup {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  padding: 18px clamp(14px, 2.5%, 24px) 0;
+  overflow-wrap: anywhere;
+}
+.ppap-nodes .semi-radio { min-width: 0; margin: 0; }
+.ppap-nodes .semi-radio-addon { white-space: normal; }
 .ppap-node {
   container: audit / inline-size;
   box-sizing: border-box;

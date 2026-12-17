@@ -225,7 +225,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     confirm_delivery=deliver,
                 )
             elif kind and scope and (scope["kind"] == "work_item" or scope.get("node_id")):
-                current = submissions.space_settings(store, space, kind, scope.get("template_id", ""))
+                current = submissions.space_settings(store, space, kind, scope.get("template_id", ""), scope.get("node_id"))
                 if current and current["scope"] == scope:
                     saved = current
             meego_writebacks.record_admin(store, space, admin.user_id, user.user_key)
@@ -347,7 +347,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
     item_base = "/integrations/meego/work-items/{project_key}/{work_item_type_key}/{work_item_id}"
 
-    def read_item(request, project_key, work_item_type_key, work_item_id) -> Seen | JSONResponse:
+    def read_item(request, project_key, work_item_type_key, work_item_id, *, summary=False) -> Seen | JSONResponse:
         session, binding, denied = host(request)
         if denied:
             return denied
@@ -355,9 +355,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             item = work_item(project_key, work_item_type_key, work_item_id)
         except ValueError:
             return JSONResponse({"error": "invalid_work_item"}, status_code=400)
-        return read_as(session.principal, binding, item)
+        node_id = request.query_params.get("node_id")
+        return read_as(session.principal, binding, item, node_id if summary else node_id or None)
 
-    def read_as(principal, binding, item: WorkItemRef) -> Seen | JSONResponse:
+    def read_as(principal, binding, item: WorkItemRef, node_id: str | None) -> Seen | JSONResponse:
         try:
             client = client_of(binding["plugin_id"])
             if not any(
@@ -369,8 +370,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             ):
                 raise MeegoError("meego_space_not_registered")
             space = Space(principal.tenant_id, binding["plugin_id"], binding["meego_tenant_key"], item.project_key)
-            chosen, listed = submissions.read_current(store, space, item, client, binding["user_key"])
-        except ValueError:
+            chosen, listed = submissions.read_current(store, space, item, client, binding["user_key"], node_id=node_id)
+        except ValueError as exc:
+            if str(exc) == "meego_node_required":
+                return refuse("meego_node_required", 409, "此流程有多个送审节点，请更新 PPAP 插件并选择本次送审节点。")
             return JSONResponse({"error": "invalid_work_item"}, status_code=400)
         except MeegoError as exc:
             return meego_failure(exc)
@@ -386,8 +389,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         standard = find(customer) if customer else None
         format_problem = unsupported_attachments(standard.key, files) if standard else ""
         with store._conn() as conn, conn.transaction():
-            submission = submissions.latest(conn, seen.space, ref, visible)
-            latest, facts = submissions.round_summary(conn, tenant, ref, space=seen.space, visible=visible, basis=basis)
+            submission = submissions.latest(conn, seen.space, ref, visible, scope=scope)
+            latest, facts = submissions.round_summary(conn, tenant, ref, space=seen.space, visible=visible, basis=basis, scope=scope)
             accepted = facts["accepted"]
             running = in_flight(conn, tenant, ref)
             same = (accepted or {}).get("round_id") == (latest or {}).get("id")
@@ -414,13 +417,15 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 (not listed["audit_fields_available"], "audit_fields_unavailable"),
                 (limited and not voided, "meego_evidence_unavailable"),
                 (not listed["bound_field_keys"], "no_bound_fields"),
+                (bool(listed.get("missing_reference")), "missing_reference"),
                 (not count, "materials_empty"),
                 (running, "work_item_audit_in_progress"),
                 (current, "audit_current"),
                 ((submission or {}).get("state") == "preparing", "submission_preparing"),
             ]
             code = next((name for active, name in reasons if active), None)
-            message = format_problem if code == "unsupported_attachment_format" else submissions.reason_for(code) if code else None
+            specific = {"unsupported_attachment_format": format_problem, "missing_reference": listed.get("missing_reference")}
+            message = (specific.get(code) or submissions.reason_for(code)) if code else None
             request_basis = [ref, seen.user_key, basis, (seen.settings or {}).get("revision"), (latest or {}).get("id"), (submission or {}).get("request_id")]
             frozen = latest.pop("materials") if latest else None
             submitted = accepted["materials"] if accepted and not (limited or voided or facts["changed"]) else None
@@ -430,6 +435,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if standard:
                 entries = attachment_entries(files, submitted, standard, inputs=facts["inputs"] if submitted else None, per_version=reports.per_version if reports else None)
             result = {
+                "node_id": (scope or {}).get("node_id"),
+                "available_nodes": listed.get("nodes", []),
                 "standard": standard.name if standard else None,
                 "watch_field_keys": listed["watch_field_keys"],
                 "report_available": bool(reports and reports.package),
@@ -544,7 +551,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
     @app.get(item_base + "/summary", include_in_schema=False)
     def meego_summary(project_key: str, work_item_type_key: str, work_item_id: str, request: Request) -> JSONResponse:
-        seen = read_item(request, project_key, work_item_type_key, work_item_id)
+        seen = read_item(request, project_key, work_item_type_key, work_item_id, summary=True)
         if isinstance(seen, JSONResponse):
             return seen
         emit("meego_item_read", read="summary", work_item=seen.item.object_ref())
@@ -587,7 +594,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                             listed.update(checks_state="shown", check_groups=groups)
                         else:
                             listed.update(checks_state="native", checks=native)
-                latest = submissions.latest_round(conn, tenant, ref)
+                latest = submissions.latest_round(conn, tenant, ref, scope=chosen.get("scope"))
                 if not latest or str(latest["id"]) != requested:
                     return refuse("submission_changed", 409)
         return JSONResponse(listed, headers={"Cache-Control": "private, no-store"})
@@ -624,7 +631,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         # The viewer's files and settings can change while a preceding write holds the lock.
         with item_lock(item, CLICK_WAIT_SECONDS) as locked:
             if locked:
-                yield read_as(session.principal, binding, item)
+                yield read_as(session.principal, binding, item, request.query_params.get("node_id") or None)
             else:
                 yield refuse("work_item_busy", 409, "这个工作项正在写入，请稍后再试。")
 
@@ -638,7 +645,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return refuse("report_unavailable", 403, "当前账号不能读取本轮报告。")
             with store._conn() as conn:
                 basis = basis_key(settings["customer"], seen.listed["files"], settings["scope"])
-                latest, facts = submissions.round_summary(conn, seen.principal.tenant_id, seen.item.object_ref(), space=seen.space, visible=seen.listed["visible_sources"], basis=basis)
+                latest, facts = submissions.round_summary(
+                    conn, seen.principal.tenant_id, seen.item.object_ref(), space=seen.space, visible=seen.listed["visible_sources"], basis=basis, scope=settings["scope"]
+                )
                 if not latest or latest["id"] != round_id or latest["outcome"] != "complete":
                     return refuse("submission_changed", 409, "请刷新后查看当前轮次。")
                 reports = current_reports(conn, seen, latest, facts)
@@ -663,7 +672,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
     def submit_seen(seen: Seen, request_id: str, expected_basis: str) -> JSONResponse:
         principal, item = seen.principal, seen.item
-        if known := submissions.read(store, seen.space, item.object_ref(), request_id, seen.listed["visible_sources"]):
+        if known := submissions.read(store, seen.space, item.object_ref(), request_id, seen.listed["visible_sources"], scope=(seen.settings or {}).get("scope")):
             return JSONResponse({"submission": known}, headers={"Cache-Control": "no-store"})
         found, expected_round_id = audit_state(seen)
         if expected_basis != found["submission_basis"]:
@@ -684,6 +693,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 seen.listed["files"],
                 expected_round_id,
                 seen.listed["visible_sources"],
+                node_name=next((node["name"] for node in found["available_nodes"] if node["node_id"] == found["node_id"]), None),
             )
         except ValueError as exc:
             code = str(exc)
@@ -696,7 +706,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         seen = read_item(request, project_key, work_item_type_key, work_item_id)
         if isinstance(seen, JSONResponse):
             return seen
-        known = submissions.read(store, seen.space, seen.item.object_ref(), _as_uuid(request_id) or "", seen.listed["visible_sources"]) if _as_uuid(request_id) else None
+        known = (
+            submissions.read(store, seen.space, seen.item.object_ref(), _as_uuid(request_id) or "", seen.listed["visible_sources"], scope=(seen.settings or {}).get("scope"))
+            if _as_uuid(request_id)
+            else None
+        )
         if known is None:
             return JSONResponse({"error": "submission_not_found"}, status_code=404)
         return JSONResponse({"submission": known}, headers={"Cache-Control": "no-store"})
@@ -732,8 +746,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 if not state["finished"]:
                     return {"state": "not_writable", "reason": "round_unfinished"}
                 freeze_result(job, plan, state)
-            with meego_writebacks.delivery_lock(store, round_id) as (voided, delivery):
-                return deliver(job, client, item, plan, state["number"], voided, delivery)
+            with meego_writebacks.delivery_lock(store, round_id) as (voided, delivery, enabled):
+                return deliver(job, client, item, plan, state["number"], voided, delivery, enabled)
 
     def freeze_result(job: dict, plan: dict, state: dict) -> None:
         """The result belongs to the round, even when its native delivery must wait."""
@@ -754,7 +768,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             payload = {"sheet": sheet_json(opinion.sheet)} if opinion.sheet is not None else {"incomplete": opinion.markdown}
         meego_writebacks.note(store, job, {"opinion": facts, **payload})
 
-    def deliver(job: dict, client: MeegoClient, item: WorkItemRef, plan: dict, number: int, voided: bool, delivery: dict | None) -> dict:
+    def deliver(job: dict, client: MeegoClient, item: WorkItemRef, plan: dict, number: int, voided: bool, delivery: dict | None, enabled: bool) -> dict:
         round_id, tenant_id, phase = job["round_id"], job["tenant_id"], job["phase"]
         contract = plan["contract"]
         space = Space(tenant_id, plan["plugin_id"], plan["meego_tenant_key"], item.project_key)
@@ -774,7 +788,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             meego_writebacks.note(store, job, {"steps": done})
 
         def recheck(user_key: str) -> dict:
-            current, listed = submissions.read_current(store, space, item, client, user_key)
+            if not enabled:
+                return steps.materials(plan["materials"], None, {})
+            current, listed = submissions.read_current(store, space, item, client, user_key, node_id=contract["scope"].get("node_id"))
+            if current and current["scope"] != contract["scope"]:
+                current = None
             read = steps.materials(plan["materials"], current, listed)
             if current and confirmation:
                 read["confirmed"] = confirmation["revision"] == current["revision"] and confirmation["outputs"] == current["outputs"]

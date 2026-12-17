@@ -83,21 +83,26 @@ def identity_text(field: dict) -> str:
     return ("各文件不同：" if len(values) > 1 else "") + named + (f"；{unread} 份未识别" if unread else "")
 
 
+def report_subject(package: dict) -> str:
+    return "本节点" if package.get("scope", {}).get("node_name") else "整包"
+
+
 def conclusion_line(package: dict) -> str:
     """The package conclusion in one sentence; a round that did not run to its end gives none and is submitted again."""
+    subject = report_subject(package)
     counts = package["counts"]
     items, missing, checks = counts["fixes"] + counts["missing"], counts["missing"], counts["checks"]
     match package["conclusion"]:
         case "INCOMPLETE":
             if package.get("execution") == "completed":
-                return "审核取证未完成，本轮不给整包结论。已证实的问题见问题简表，未完成的检查见待核对项。"
-            return f"审核未完成，本轮不给整包结论，请重新提交。{len(package['missing']['no_result'])} 份送审文件没有取得结果，见「已送审但无法判断的文件」。"
+                return f"审核取证未完成，本轮不给{subject}结论。已证实的问题见问题简表，未完成的检查见待核对项。"
+            return f"审核未完成，本轮不给{subject}结论，请重新提交。{len(package['missing']['no_result'])} 份送审文件没有取得结果，见「已送审但无法判断的文件」。"
         case "NG":
-            return f"整包结论：不符合。需供应商整改 {items} 项" + (f"（含补交文件 {missing} 份）" if missing else "") + (f"，另有 {checks} 项待核对。" if checks else "。")
+            return f"{subject}结论：不符合。需供应商整改 {items} 项" + (f"（含补交文件 {missing} 份）" if missing else "") + (f"，另有 {checks} 项待核对。" if checks else "。")
         case "UNKNOWN":
-            return f"整包结论：待审核。没有不符合的条款，{checks} 项待核对。"
+            return f"{subject}结论：待审核。没有不符合的条款，{checks} 项待核对。"
         case _:
-            return "整包结论：符合。没有不符合的条款，也没有待核对项。"
+            return f"{subject}结论：符合。没有不符合的条款，也没有待核对项。"
 
 
 def scope_line(package: dict) -> str:
@@ -118,7 +123,7 @@ def previous_line(package: dict) -> str | None:
     return (
         f"本轮是对任务 {previous['task_number']} 第 {previous['round_number']} 轮的重审：{before}，{now}。"
         + (f"{NOT_DECIDED}，" if compared else "")
-        + f"请对照上一轮整包报告（{previous['filename']}）。"
+        + f"请对照上一轮{report_subject(package)}报告（{previous['filename']}）。"
     )
 
 
@@ -252,13 +257,16 @@ def counts_line(package: dict) -> str:
     )
 
 
-def _cover(package: dict) -> str:
+def _cover(package: dict, title: str) -> str:
     identity = package["recognition"]
     rows = [("任务号", text(package["task_number"])), ("审核轮次", f"第 {package['round_number']} 轮"), ("客户规则", text(package["rule_group"])), ("审核日期", text(audit_date(package)))]
+    if node := package["scope"].get("node_name"):
+        rows.append(("送审节点", breakable(node)))
+        rows.append(("审核范围", text("仅覆盖本节点本轮所列原件，不含其他节点的审核或审批。")))
     rows += [(label, breakable(identity_text(identity[key]))) for key, label in COVER_FIELDS]
-    rows += [("整包结论", text("审核未完成，不给整包结论" if package["conclusion"] == "INCOMPLETE" else CONCLUSION[package["conclusion"]]))]
+    rows += [(report_subject(package) + "结论", text(f"审核未完成，不给{report_subject(package)}结论" if package["conclusion"] == "INCOMPLETE" else CONCLUSION[package["conclusion"]]))]
     table = "".join(f"<tr><th>{text(label)}</th><td>{value}</td></tr>" for label, value in rows)
-    return f"<h1>{KIND}</h1><p class='kind'>{breakable(package['filename'].removesuffix('.pdf'))}</p><table>{table}</table><p class='meta'>{text(MACHINE_FIRST)}。</p>"
+    return f"<h1>{title}</h1><p class='kind'>{breakable(package['filename'].removesuffix('.pdf'))}</p><table>{table}</table><p class='meta'>{text(MACHINE_FIRST)}。</p>"
 
 
 def _conclusion_and_missing(package: dict) -> list:
@@ -351,5 +359,7 @@ def _details(package: dict) -> list:
 def render_package_report_pdf(source: dict) -> bytes:
     """``source`` is the frozen ``package_input`` with ``generated_at``. No model call, no original read."""
     builders = (_conclusion_and_missing, _files, _problems, _details)
-    chapters = [Chapter(chapter_title(number, name), build(source)) for number, (name, build) in enumerate(zip(CHAPTERS, builders, strict=True), 1)]
-    return render_report(cover=_cover(source), chapters=chapters, name=source["filename"].removesuffix(".pdf"), kind=KIND, date=audit_date(source))
+    titles = ("本节点结论与缺失", *CHAPTERS[1:]) if source["scope"].get("node_name") else CHAPTERS
+    kind = "PPAP 节点审核报告" if source["scope"].get("node_name") else KIND
+    chapters = [Chapter(chapter_title(number, name), build(source)) for number, (name, build) in enumerate(zip(titles, builders, strict=True), 1)]
+    return render_report(cover=_cover(source, kind), chapters=chapters, name=source["filename"].removesuffix(".pdf"), kind=kind, date=audit_date(source))

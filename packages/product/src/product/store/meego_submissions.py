@@ -17,7 +17,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from product import runtime_config
-from product.customers import CUSTOMERS, find, input_type
+from product.customers import CUSTOMERS, find, input_type, required_references, select_references
 from product.feishu_usage import audit_usage_points
 from product.files import FileVersion
 from product.identity import PROVIDER_MEEGO, Principal
@@ -195,53 +195,57 @@ def _ordered(customer_id: str, rows: Sequence[Mapping]) -> list[dict]:
     return [{"field_key": row["field_key"], "type_code": row["type_code"], "reference": bool(row["reference"])} for row in sorted(rows, key=place)]
 
 
-def _scope(template: str, node: str | None) -> dict:
+def _scope(template: str, node: str) -> dict:
     return {"kind": "node", "template_id": template, "node_id": node} if template else {"kind": "work_item"}
 
 
-def _space_settings(conn, space: Space, type_key: str, template_id: str = "") -> dict | None:
+def _bindings(conn, space: Space, type_key: str) -> dict[tuple[str, str], dict]:
+    """Read a consistent set of enabled forms. The empty pair denotes the work-item form."""
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            """SELECT cfg.customer, cfg.node_id, cfg.revision, cfg.outputs, f.field_key, f.type_code, f.reference
+            """SELECT cfg.template_id, cfg.node_id, cfg.customer, cfg.revision, cfg.outputs, f.field_key, f.type_code, f.reference
                FROM product.meego_space_settings cfg
                LEFT JOIN product.meego_type_fields f
-                 USING (tenant_id, plugin_id, meego_tenant_key, project_key, work_item_type_key, template_id)
+                 USING (tenant_id, plugin_id, meego_tenant_key, project_key, work_item_type_key, template_id, node_id)
                WHERE cfg.tenant_id = %s AND cfg.plugin_id = %s AND cfg.meego_tenant_key = %s
-                 AND cfg.project_key = %s AND cfg.work_item_type_key = %s AND cfg.template_id = %s AND cfg.enabled""",
-            (*space.key, type_key, template_id),
+                 AND cfg.project_key = %s AND cfg.work_item_type_key = %s AND cfg.enabled
+               ORDER BY cfg.template_id, cfg.node_id""",
+            (*space.key, type_key),
         )
-        rows = cur.fetchall()
-    if not rows:
-        return None
-    cfg = rows[0]
-    return {
-        "customer": cfg["customer"],
-        "scope": _scope(template_id, cfg["node_id"]),
-        "revision": cfg["revision"],
-        "outputs": {key: cfg["outputs"][key] for key in OUTPUT_KEYS},
-        "type_fields": _ordered(cfg["customer"], [row for row in rows if row["field_key"] is not None]),
-    }
+        forms: dict[tuple[str, str], dict] = {}
+        for row in cur:
+            key = row["template_id"], row["node_id"]
+            if key not in forms:
+                forms[key] = {
+                    "customer": row["customer"],
+                    "scope": _scope(*key),
+                    "revision": row["revision"],
+                    "outputs": {k: row["outputs"][k] for k in OUTPUT_KEYS},
+                    "type_fields": [],
+                }
+            if row["field_key"] is not None:
+                forms[key]["type_fields"].append(row)
+    for form in forms.values():
+        form["type_fields"] = _ordered(form["customer"], form["type_fields"])
+    return forms
 
 
-def space_settings(product, space: Space, type_key: str, template_id: str = "") -> dict | None:
-    """An exact lookup. Unknown templates never inherit work-item bindings."""
+def space_settings(product, space: Space, type_key: str, template_id: str = "", node_id: str | None = None) -> dict | None:
     with product._conn() as conn:
-        return _space_settings(conn, space, type_key, template_id)
+        return _bindings(conn, space, type_key).get((template_id, node_id or ""))
 
 
 def configured_scopes(product, space: Space, type_key: str) -> list[dict]:
     with product._conn() as conn:
-        rows = conn.execute(
-            """SELECT template_id, node_id, customer, revision FROM product.meego_space_settings
-               WHERE tenant_id = %s AND plugin_id = %s AND meego_tenant_key = %s AND project_key = %s AND work_item_type_key = %s
-                 AND enabled ORDER BY template_id""",
-            (*space.key, type_key),
-        ).fetchall()
-    return [{"scope": _scope(template, node), "customer": customer, "revision": revision} for template, node, customer, revision in rows]
+        return [{k: form[k] for k in ("scope", "customer", "revision")} for form in _bindings(conn, space, type_key).values()]
 
 
 def _identifier(value: object) -> bool:
     return isinstance(value, str) and 0 < len(value) <= 200 and value.strip() == value and chr(0) not in value
+
+
+def _destinations(outputs: dict) -> list:
+    return [outputs["conclusion"]["field_key"], outputs["opinion"], outputs["checks"], *outputs["feedback"].values()]
 
 
 def _check_outputs(outputs: object, fields: Sequence[Mapping], sources: set[str]) -> None:
@@ -255,15 +259,14 @@ def _check_outputs(outputs: object, fields: Sequence[Mapping], sources: set[str]
         raise SettingsRefused("invalid_space_settings", "请为每种审核结论选择对应的选项。")
     if feedback.keys() - sources:
         raise SettingsRefused("invalid_feedback_source", "只能给已绑定的送审栏配置整改意见。")
-    text = [outputs["opinion"], outputs["checks"], *feedback.values()]
-    destinations = [conclusion["field_key"], *text]
+    destinations = _destinations(outputs)
     if not all(_identifier(key) for key in destinations):
         raise SettingsRefused("invalid_space_settings", "请选齐结果字段。")
     if len(set(destinations)) != len(destinations):
         raise SettingsRefused("field_bound_twice", "每个结果字段只能对应一种用途。")
     available = {field["field_key"]: field for field in fields}
     choice = available.get(conclusion["field_key"], {})
-    if choice.get("type") != "select" or any(available.get(key, {}).get("type") != "multi_text" for key in text):
+    if choice.get("type") != "select" or any(available.get(key, {}).get("type") != "multi_text" for key in destinations[1:]):
         raise SettingsRefused("invalid_output_field", "结果字段已停用、已删除或类型不符，请重新选择。")
     if len(set(options.values())) != 3 or set(options.values()) - {o["key"] for o in choice.get("options", [])}:
         raise SettingsRefused("invalid_conclusion_options", "请为三种审核结论分别选择不同的有效选项。")
@@ -299,8 +302,35 @@ def _checked_settings(settings: object, catalog: Sequence[Mapping], output_catal
             audited[code] = key
     if not audited:
         raise SettingsRefused("invalid_space_settings", "请至少选择一个送审栏。")
+    compared = {row["type_code"] for row in rows if row["reference"]}
+    for target, reference in required_references(customer.id).items():
+        purpose, original = input_type(customer, target)["name"], input_type(customer, reference)["name"]
+        if target in audited and reference not in audited and reference not in compared:
+            raise SettingsRefused("reference_required", f"送审「{purpose}」时还需要绑定「{original}」用于比对。")
+        if reference in compared and target not in audited:
+            raise SettingsRefused("unused_reference", f"当前节点未送审「{purpose}」，请移除仅比对的「{original}」。")
+        if reference in compared and reference in audited:
+            raise SettingsRefused("duplicate_reference", f"本节点已送审「{original}」，可直接用于比对。请移除仅比对的重复绑定。")
     _check_outputs(settings["outputs"], output_catalog, set(audited.values()))
     return customer.id, rows, settings["outputs"]
+
+
+def _target_fields(rows: list[dict]) -> set[str]:
+    return {row["field_key"] for row in rows if not row["reference"]}
+
+
+def _check_siblings(forms: dict[tuple[str, str], dict], template: str, node: str, rows: list[dict], outputs: dict) -> None:
+    """One auditor per input field and one writer per result field in each template."""
+    targets, destinations = _target_fields(rows), set(_destinations(outputs))
+    for (other_template, other_node), other in forms.items():
+        if bool(template) != bool(other_template):
+            raise SettingsRefused("scope_conflict", "工作项表单与节点表单不能同时启用。请先停用另一种范围。")
+        if template != other_template or node == other_node:
+            continue
+        if targets & _target_fields(other["type_fields"]):
+            raise SettingsRefused("field_bound_twice", "该附件栏已在同一模板的其他节点送审。如需复用原件，请仅用于比对。")
+        if destinations.intersection(_destinations(other["outputs"])):
+            raise SettingsRefused("field_bound_twice", "结果字段已用于同一模板的其他节点。请为当前节点单独选择结果字段。")
 
 
 def save_space_settings(
@@ -321,81 +351,106 @@ def save_space_settings(
         raise KeyError("missing")
     if not isinstance(scope, dict) or type(expected_revision) is not int or expected_revision < 0:
         raise SettingsRefused("invalid_space_settings", _INVALID)
-    template, node = scope.get("template_id", ""), scope.get("node_id")
-    if scope == {"kind": "work_item"}:
-        template, node = "", None
-    elif not _identifier(template) or not _identifier(node) or scope != _scope(template, node):
+    template, node = scope.get("template_id", ""), scope.get("node_id", "")
+    if scope != {"kind": "work_item"} and (not _identifier(template) or not _identifier(node) or scope != _scope(template, node)):
         raise SettingsRefused("invalid_scope", "请选择资料所在的模板和节点。")
-    key = (*space.key, type_key, template)
+    key = (*space.key, type_key, template, node)
     with product._conn() as conn, conn.transaction():
         lock_space(conn, space)
-        current = _space_settings(conn, space, type_key, template)
+        forms = _bindings(conn, space, type_key)
+        current = forms.get((template, node))
         if expected_revision != (current["revision"] if current else 0):
             raise SettingsRefused("settings_changed", "配置已被修改，请刷新后核对再保存。")
+        conn.execute(
+            """DELETE FROM product.meego_type_fields
+               WHERE tenant_id = %s AND plugin_id = %s AND meego_tenant_key = %s AND project_key = %s
+                 AND work_item_type_key = %s AND template_id = %s AND node_id = %s""",
+            key,
+        )
         if settings is None:
             if not current or current["scope"] != scope:
                 raise SettingsRefused("settings_changed", "配置已变化，请刷新后核对要停用的范围。")
             conn.execute(
                 """UPDATE product.meego_space_settings SET enabled = false, revision = revision + 1, updated_by = %s, updated_at = now()
-                   WHERE tenant_id = %s AND plugin_id = %s AND meego_tenant_key = %s AND project_key = %s AND work_item_type_key = %s AND template_id = %s""",
+                   WHERE tenant_id = %s AND plugin_id = %s AND meego_tenant_key = %s AND project_key = %s
+                     AND work_item_type_key = %s AND template_id = %s AND node_id = %s""",
                 (principal.user_id, *key),
             )
         else:
             customer, rows, outputs = _checked_settings(settings, catalog, output_catalog)
-            if conn.execute(
-                """SELECT 1 FROM product.meego_space_settings
-                   WHERE tenant_id = %s AND plugin_id = %s AND meego_tenant_key = %s AND project_key = %s AND work_item_type_key = %s
-                     AND enabled AND (template_id = '') <> %s LIMIT 1""",
-                (*space.key, type_key, template == ""),
-            ).fetchone():
-                raise SettingsRefused("scope_conflict", "工作项表单与节点表单不能同时启用。请先停用另一种范围。")
+            _check_siblings(forms, template, node, rows, outputs)
             conn.execute(
                 """INSERT INTO product.meego_space_settings AS cfg
                    (tenant_id, plugin_id, meego_tenant_key, project_key, work_item_type_key, template_id, node_id, customer, outputs, revision, enabled, updated_by)
                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 1, true, %s)
-                   ON CONFLICT (tenant_id, plugin_id, meego_tenant_key, project_key, work_item_type_key, template_id)
-                   DO UPDATE SET node_id = EXCLUDED.node_id, customer = EXCLUDED.customer, outputs = EXCLUDED.outputs, revision = cfg.revision + 1,
+                   ON CONFLICT (tenant_id, plugin_id, meego_tenant_key, project_key, work_item_type_key, template_id, node_id)
+                   DO UPDATE SET customer = EXCLUDED.customer, outputs = EXCLUDED.outputs, revision = cfg.revision + 1,
                                  enabled = true, updated_by = EXCLUDED.updated_by, updated_at = now()""",
-                (*key, node, customer, Jsonb(outputs), principal.user_id),
-            )
-            conn.execute(
-                """DELETE FROM product.meego_type_fields
-                   WHERE tenant_id = %s AND plugin_id = %s AND meego_tenant_key = %s AND project_key = %s AND work_item_type_key = %s AND template_id = %s""",
-                key,
+                (*key, customer, Jsonb(outputs), principal.user_id),
             )
             with conn.cursor() as cur:
                 cur.executemany(
-                    """INSERT INTO product.meego_type_fields (tenant_id, plugin_id, meego_tenant_key, project_key, work_item_type_key, template_id, field_key, type_code, reference, updated_by)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                    """INSERT INTO product.meego_type_fields
+                       (tenant_id, plugin_id, meego_tenant_key, project_key, work_item_type_key, template_id, node_id, field_key, type_code, reference, updated_by)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                     [(*key, row["field_key"], row["type_code"], row["reference"], principal.user_id) for row in rows],
                 )
-        saved = _space_settings(conn, space, type_key, template)
+        saved = _bindings(conn, space, type_key).get((template, node))
         confirmation = None
         if confirm_delivery:
             if confirm_delivery is not True or not saved or not current or any(saved[key] != current[key] for key in ("scope", "customer", "type_fields")):
                 raise SettingsRefused("invalid_space_settings", "仅可为相同范围、标准和资料用途补写结果。")
             confirmation = {"revision": saved["revision"], "outputs": saved["outputs"], "confirmed_by": str(principal.user_id)}
-        queue_settings_changed(conn, space, type_key, template, confirmation)
+        queue_settings_changed(conn, space, type_key, template, confirmation, node_id=node)
         return saved
 
 
-def read_current(product, space: Space, item: WorkItemRef, client: MeegoClient, user_key: str) -> tuple[dict | None, dict]:
-    """Resolve the actual template as the viewer, never from a control's location or request."""
+def read_current(product, space: Space, item: WorkItemRef, client: MeegoClient, user_key: str, *, node_id: str | None = None) -> tuple[dict | None, dict]:
+    """Resolve the template as the viewer. Only the work-item tab ('') can choose the first visible node."""
     kind = item.work_item_type_key
-    scopes = configured_scopes(product, space, kind)
-    workflow = any(row["scope"]["kind"] == "node" for row in scopes)
+    with product._conn() as conn:
+        forms = _bindings(conn, space, kind)
+    chosen = forms.get(("", ""))
+    workflow = bool(forms) and chosen is None
     row = client.work_item_row(user_key, item, workflow=workflow)
-    if workflow and not row.get("template_id"):
-        raise MeegoError("meego_work_item_failed")
-    template = str(row["template_id"]) if workflow else ""
-    chosen = space_settings(product, space, kind, template) if scopes else None
+    nodes = []
+    if workflow:
+        if not row.get("template_id"):
+            raise MeegoError("meego_work_item_failed")
+        configured = {node: form for (template, node), form in forms.items() if template == str(row["template_id"])}
+        if node_id is None:
+            if len(configured) > 1:
+                raise ValueError("meego_node_required")
+            node_id = next(iter(configured), "")
+        if configured:
+            info = row.get("workflow_infos")
+            native = info.get("workflow_nodes") if isinstance(info, dict) else None
+            if not isinstance(native, list):
+                raise MeegoError("meego_work_item_failed")
+            for node in native:
+                if not isinstance(node, dict) or not isinstance(node.get("fields"), list):
+                    continue
+                key = str(node.get("id"))
+                # A shared reference alone must not reveal another team's audit entry.
+                if key not in configured:
+                    continue
+                targets = _target_fields(configured[key]["type_fields"])
+                if any(isinstance(field, dict) and field.get("field_key") in targets for field in node["fields"]):
+                    nodes.append({"node_id": key, "name": str(node.get("name") or key)})
+            if node_id == "" and nodes:
+                node_id = nodes[0]["node_id"]
+            chosen = configured.get(node_id)
     if chosen is None:
-        return None, {"name": "", "files": [], "visible_sources": set(), "bound_field_keys": [], "watch_field_keys": [], "others": [], "ended": False, "audit_fields_available": False}
-    return chosen, read_bound(client, user_key, item, chosen, row=row)
+        return None, {"nodes": nodes, "name": "", "files": [], "visible_sources": set(), "bound_field_keys": [], "watch_field_keys": [], "others": [], "ended": False, "audit_fields_available": False}
+    listed = read_bound(client, user_key, item, chosen, row=row)
+    listed["nodes"] = nodes
+    return chosen, listed
 
 
 def read_bound(client: MeegoClient, user_key: str, item: WorkItemRef, chosen: dict, *, row: dict | None = None) -> dict:
-    return client.work_item_files(user_key, item, bound_of(chosen["type_fields"]), scope=chosen["scope"], row=row)
+    listed = client.work_item_files(user_key, item, bound_of(chosen["type_fields"]), scope=chosen["scope"], row=row)
+    select_references(chosen, listed)
+    return listed
 
 
 # Submissions -------------------------------------------------------------------
@@ -438,17 +493,19 @@ def submit(
     files: Sequence[Mapping],
     expected_round_id: str | None,
     visible: set[tuple[str, str]],
+    node_name: str | None = None,
 ) -> tuple[dict, bool]:
     """Take one submission of a work item, or return the one this request already made."""
+    scope = settings["scope"]
     with product._conn() as conn, conn.transaction():
         lock_space(conn, space)
         known = _row(conn, request_id, lock=True)
         if known is not None:
-            if (str(known["tenant_id"]), known["plugin_id"], known["meego_tenant_key"], known["object_ref"], str(known["submitted_by"])) != (*space.key[:3], object_ref, submitter.user_id):
+            if not _matches(known, space, object_ref, scope) or str(known["submitted_by"]) != submitter.user_id:
                 raise ValueError("idempotency_conflict")
             return public(known, visible), False
         kind = WorkItemRef.parse(object_ref).work_item_type_key
-        if _space_settings(conn, space, kind, settings["scope"].get("template_id", "")) != settings:
+        if _bindings(conn, space, kind).get((scope.get("template_id", ""), scope.get("node_id", ""))) != settings:
             raise ValueError("submission_changed")
         job_id = part_id(request_id, KIND)
         if conn.execute("SELECT 1 FROM engine.jobs WHERE id = %s OR id = %s", (request_id, job_id)).fetchone():
@@ -456,14 +513,14 @@ def submit(
         if in_flight(conn, submitter.tenant_id, object_ref):
             raise ValueError("work_item_audit_in_progress")
         # A concurrent acceptance must not be superseded by a click from the previous round.
-        current = latest_round(conn, submitter.tenant_id, object_ref)
+        current = latest_round(conn, submitter.tenant_id, object_ref, scope=scope)
         if (str(current["id"]) if current else None) != expected_round_id:
             raise ValueError("submission_changed")
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
                 """INSERT INTO product.meego_submissions
-                   (id, tenant_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref, state, customer, materials, contract)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, 'preparing', %s, %s, %s)
+                   (id, tenant_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref, state, customer, materials, contract, node_name)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, 'preparing', %s, %s, %s, %s)
                    ON CONFLICT (tenant_id, object_ref) WHERE state = 'preparing' DO NOTHING
                    RETURNING id, state, reason_code, reason, materials, target_count""",
                 (
@@ -477,6 +534,7 @@ def submit(
                     settings["customer"],
                     Jsonb([{key: file[key] for key in MATERIAL_KEYS} for file in files]),
                     Jsonb(settings),
+                    node_name,
                 ),
             )
             created = cur.fetchone()
@@ -490,23 +548,27 @@ def submit(
         return public(created, visible), True
 
 
-def read(product, space: Space, object_ref: str, request_id: str, visible: set[tuple[str, str]]) -> dict | None:
-    """One submission of this work item, as it stands."""
+def _matches(row: dict, space: Space, object_ref: str, scope: Mapping | None) -> bool:
+    return scope is not None and (row["contract"] or {}).get("scope") == scope and (str(row["tenant_id"]), row["plugin_id"], row["meego_tenant_key"], row["object_ref"]) == (*space.key[:3], object_ref)
+
+
+def read(product, space: Space, object_ref: str, request_id: str, visible: set[tuple[str, str]], *, scope: Mapping | None) -> dict | None:
+    """One submission from this exact scope."""
     with product._conn() as conn:
         row = _row(conn, request_id)
-        if row is None or (str(row["tenant_id"]), row["plugin_id"], row["meego_tenant_key"], row["object_ref"]) != (*space.key[:3], object_ref):
+        if row is None or not _matches(row, space, object_ref, scope):
             return None
         return public(row, visible)
 
 
-def latest(conn, space: Space, object_ref: str, visible: set[tuple[str, str]]) -> dict | None:
-    """The work item's latest submission, whatever became of it."""
+def latest(conn, space: Space, object_ref: str, visible: set[tuple[str, str]], *, scope: Mapping | None) -> dict | None:
+    """The scope's latest submission, whatever became of it."""
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             """SELECT id, state, reason_code, reason, materials, target_count FROM product.meego_submissions
                WHERE tenant_id = %s AND plugin_id=%s AND meego_tenant_key=%s AND object_ref = %s
-               AND contract IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1""",
-            (*space.key[:3], object_ref),
+               AND contract->'scope' = %s ORDER BY created_at DESC, id DESC LIMIT 1""",
+            (*space.key[:3], object_ref, Jsonb(scope) if scope else None),
         )
         row = cur.fetchone()
     return public(row, visible) if row else None
@@ -629,25 +691,26 @@ def release(product, claimed: dict, *, done: bool = False, delay: timedelta = ti
 # What a work item shows ---------------------------------------------------------------
 
 
-def latest_round(conn, tenant_id: str, object_ref: str, *, finished: bool = False) -> dict | None:
-    """The work item's latest accepted round and which round of the work item it is."""
+def latest_round(conn, tenant_id: str, object_ref: str, *, scope: Mapping | None, finished: bool = False) -> dict | None:
+    """Select the latest round of this scope; its number still counts all scopes of the work item."""
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             f"""SELECT r.id, r.execution, r.created_at,
                        (SELECT COUNT(*) FROM {work_item_rounds("r.tenant_id", "s.meego_tenant_key", "w.object_ref")} AND (p.created_at, p.id) <= (r.created_at, r.id)) AS number
                 FROM product.audit_rounds r JOIN product.round_writeback_targets w ON w.round_id = r.id
-                     JOIN product.meego_submissions s ON s.round_id = r.id AND s.state = 'accepted' AND s.contract IS NOT NULL
+                     JOIN product.meego_submissions s ON s.round_id = r.id AND s.state = 'accepted'
                 WHERE r.tenant_id = %s AND w.provider = 'meego' AND w.object_kind = 'work_item' AND w.object_ref = %s
+                  AND s.contract->'scope' = %s
                   {"AND r.execution IN ('completed', 'failed')" if finished else ""}
                 ORDER BY r.created_at DESC, r.id DESC LIMIT 1""",
-            (tenant_id, object_ref),
+            (tenant_id, object_ref, Jsonb(scope) if scope else None),
         )
         return cur.fetchone()
 
 
-def round_summary(conn, tenant_id: str, object_ref: str, *, space: Space, visible: set[tuple[str, str]], basis: str) -> tuple[dict | None, dict]:
+def round_summary(conn, tenant_id: str, object_ref: str, *, space: Space, visible: set[tuple[str, str]], basis: str, scope: Mapping | None) -> tuple[dict | None, dict]:
     """Return a public summary and separate private facts for the caller's visibility and delivery checks."""
-    row = latest_round(conn, tenant_id, object_ref)
+    row = latest_round(conn, tenant_id, object_ref, scope=scope)
     if row is None:
         return None, {"accepted": None, "opinion": None, "has_sheet": False, "writeback": None, "sources_visible": True, "changed": False}
     round_id = str(row["id"])
@@ -696,7 +759,7 @@ def round_items(
 ) -> dict:
     """List frozen supplier items for the current inputs if the caller can see every original."""
     empty: dict = {"state": "none", "round": None, "groups": []}
-    row = latest_round(conn, tenant_id, object_ref)
+    row = latest_round(conn, tenant_id, object_ref, scope=scope)
     if row is None or row["execution"] not in {"completed", "failed"}:
         return empty
     round_id = str(row["id"])

@@ -2,7 +2,7 @@
 
 An accepted round clears the earlier conclusion and marks the audit in progress. A completed round writes
 its opinion, checks and conclusion. A change to the standard, attachments or their assigned roles invalidates
-the conclusion. Only the latest round can write to the work item.
+the conclusion. Only the latest round in each configured node can write its result.
 
 Feishu Project checks each reader's and writer's permissions. Each write is recorded and an unknown outcome
 is read back before retrying.

@@ -35,6 +35,18 @@ test('a submission shows preparation and audit progress', () => {
   }
 });
 
+test('a busy work item blocks new audits without claiming another node is running', () => {
+  const waiting = summary({ node_id: 'trial', can_submit: false, block: {
+    code: 'work_item_audit_in_progress', message: '本工作项有审核进行中。',
+  } });
+  assert.equal(view(waiting).action, null);
+  assert.doesNotMatch(view(waiting).text, /正在审核 3 份/);
+  assert.equal(moving(waiting), true);
+  const finished = view({ ...waiting, round, items_round: 'r', audit_conclusion: '不符合' });
+  assert.equal(finished.tag?.text, '不符合');
+  assert.equal(finished.showItems, true);
+});
+
 test('only a recorded debit is shown, separately from any next submission', () => {
   const active = summary({
     round: { ...round, state: 'running' }, can_submit: false,

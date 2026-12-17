@@ -54,12 +54,9 @@ export default function Configuration() {
   const node = scope?.kind === 'node' ? scope.node_id : undefined;
   const complete = scope?.kind === 'work_item' || !!node;
   const saved = plan?.settings && scope && sameScope(plan.settings.scope, scope) ? plan.settings : null;
-  const configured = (plan: Plan) => plan.configured_scopes.find(row => row.scope.kind === 'work_item'
-    ? scope?.kind === 'work_item' : template && row.scope.template_id === template);
-  const active = plan && configured(plan);
-  const activeNode = active?.scope.kind === 'node' ? active.scope.node_id : null;
+  const configured = (plan: Plan) => plan.configured_scopes.some(row => scope && sameScope(row.scope, scope));
   const incompatible = scope && plan?.configured_scopes.some(row => row.scope.kind !== scope.kind);
-  const revision = saved?.revision ?? active?.revision ?? 0;
+  const revision = saved?.revision ?? 0;
   const selected = draft ?? saved;
   const issue = selected && plan ? problem(plan, selected) : '';
   const canDeliver = saved && draft && !issue && sameInputs(saved, draft);
@@ -129,6 +126,9 @@ export default function Configuration() {
   const locked = busy !== null;
   const readOnly = !draft;
   const chooseScope = (scope: Scope) => void run({ work_item_type_key: type, scope });
+  const enabled = plan?.configured_scopes ?? [];
+  const otherNodes = enabled.filter(row => row.scope.kind === 'node' && row.scope.template_id === template && row.scope.node_id !== node);
+  const nodeName = (id?: string) => plan?.nodes.find(n => n.key === id)?.name ?? id;
   const reset = () => change(null);
   const props = plan && selected ? { plan, draft: selected, busy: locked, readOnly, change } : null;
   return <main ref={panel} className="ppap-page ppap-configuration">
@@ -163,19 +163,26 @@ export default function Configuration() {
               options={plan.customers.map(c => ({ key: c.code, name: c.name }))}
               onChange={key => { if (key !== selected?.customer) change(key === saved?.customer ? edit(saved) : emptySettings(key)); }} />}
           </div>}
-        {incompatible && <p className="configuration-warning">工作项与指定节点不能同时启用。如需切换，请先打开并停用下列配置。</p>}
-        {type && (!complete || incompatible) && !!plan.configured_scopes.length && <div className="ppap-row">
-          <p>已启用</p>
-          {plan.configured_scopes.map(({ scope, customer }) => {
-            const name = scope.kind === 'work_item' ? '工作项' : (plan.templates.find(t => t.key === scope.template_id)?.name ?? '模板 ' + scope.template_id);
-            return <Button className="configuration-scope" key={JSON.stringify(scope)} disabled={locked} onClick={() => chooseScope(scope)}>
-              {name} · {plan.customers.find(c => c.code === customer)?.name ?? customer}
-            </Button>;
-          })}
+        {incompatible && <p className="configuration-warning">工作项与指定节点不能同时启用。如需切换，请先停用已启用的配置。</p>}
+        {type && !template && (!complete || incompatible) && !!enabled.length && <div className="ppap-row">
+          {enabled[0].scope.kind === 'work_item' ?
+            <Button disabled={locked} onClick={() => chooseScope({ kind: 'work_item' })}>工作项已启用</Button> :
+            scope?.kind !== 'node' ?
+              <Button disabled={locked} onClick={() => chooseScope({ kind: 'node' })}>已启用 {enabled.length} 个资料节点</Button> :
+              plan.templates.map(t => {
+                const count = enabled.filter(row => row.scope.kind === 'node' && row.scope.template_id === t.key).length;
+                return count > 0 && <Button className="configuration-scope" key={t.key} disabled={locked}
+                  onClick={() => chooseScope({ kind: 'node', template_id: t.key })}>{t.name} · 已启用 {count} 个节点</Button>;
+              })}
         </div>}
-        {complete && activeNode && !saved && <p className="configuration-warning">
-          保存后将替换此模板的资料节点「{plan.nodes.find(n => n.key === activeNode)?.name ?? activeNode}」。
-        </p>}
+        {!!otherNodes.length && <div className="ppap-row">
+          <p>{saved ? '其他已启用节点' : '已启用节点'}</p>
+          {otherNodes.map(({ scope, customer }) => scope.kind === 'node' &&
+            <Button className="configuration-scope" key={scope.node_id} disabled={locked} onClick={() => chooseScope(scope)}>
+              {nodeName(scope.node_id)} · {plan.customers.find(c => c.code === customer)?.name ?? customer}
+            </Button>)}
+        </div>}
+        {draft && !!otherNodes.length && <p>同一附件栏只能在一个节点送审，其他节点可用它比对。每个节点须使用独立的结果字段。</p>}
         {draft && <p>保存后生效。切换范围或标准会清除未保存的修改。</p>}
       </section>
       {props && <>
@@ -189,7 +196,7 @@ export default function Configuration() {
       {failure && !final && <Button disabled={locked} onClick={() => void run(target)}>重新读取</Button>}
       {plan && selected && <>
         {confirmDisable ? <>
-          <p className="configuration-warning">停用后，此范围将不能发起新审核。</p>
+          <p className="configuration-warning">停用后，{node ? '「' + nodeName(node) + '」' : '此范围'}将不能发起新审核。</p>
           <div className="ppap-row">
             <Button disabled={locked} type="tertiary" onClick={() => setConfirmDisable(false)}>取消</Button>
             <Button disabled={locked} type="danger" theme="solid" onClick={() => void run(target, 'disable')}>确认停用</Button>

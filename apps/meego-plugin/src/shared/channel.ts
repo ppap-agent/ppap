@@ -13,7 +13,8 @@ export type Configuration = {
 type Receipt = { submission: Submission };
 type Actions = {
   configuration: [Configuration, Plan];
-  summary: [undefined, Summary | null];
+  /** Only the work-item tab selects a node. Controls and readers are pinned by the host. */
+  summary: [string | undefined, Summary | null];
   items: [string, RoundItems];
   submit: [{ request_id: string; expected_basis: string }, Receipt];
   receipt: [string, Receipt];

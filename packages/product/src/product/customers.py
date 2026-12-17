@@ -44,7 +44,7 @@ CUSTOMERS: tuple[RegisteredCustomer, ...] = (
         "UAES",
         "联电科技/UAES",
         TypeSet("V3.33", _V3_33, ("T04", "T07", "T08", "T09", "T10", "T11", "T12", "T17", *(f"E{index:02d}" for index in range(1, 12)))),
-        ("图纸", "E12", "E11A"),
+        ("图纸", "E12", "E11A", "T17"),
     ),
     RegisteredCustomer("li", "理想", "理想/Li Auto", TypeSet("V3.33", _V3_33, _T)),
     RegisteredCustomer("nio", "蔚来", "蔚来/Nio", TypeSet("V3.33", _V3_33, ("T01a", "T09", "T10", "T11", "T12"))),
@@ -121,6 +121,27 @@ def declared_validation_scope(customer_key: str, declared_type: str, *, referenc
             if leaf.source_type == declared_type and leaf.clauses == "PHOTO":
                 return {"customer_preference": customer_key, "preset_key": leaf.entry}
     return {"declared_type": declared_type}
+
+
+def required_references(customer_id: str) -> dict[str, str]:
+    """The formal part-number baseline selected for trial assembly in the UAES input contract."""
+    return {"E09": "T17"} if customer_id == "uaes" else {}
+
+
+def select_references(settings: dict, listed: dict) -> None:
+    """Use a conditional original only for a target present in this batch. Never drop a target."""
+    requirements = required_references(settings["customer"])
+    if not requirements:
+        return
+    files = listed["files"]
+    targets = {file["type_code"] for file in files if not file["reference"]}
+    needed = {code for target, code in requirements.items() if target in targets}
+    for file in files:
+        if file["reference"] and file["type_code"] in needed:
+            file["required"] = True
+    listed["files"] = [file for file in files if not file["reference"] or file["type_code"] not in requirements.values() or file["type_code"] in needed]
+    if needed - {file["type_code"] for file in listed["files"]}:
+        listed["missing_reference"] = "送审试装单需要比对零件提交保证书（PSW）。请确认原件已保存且可读取。"
 
 
 def input_type(customer: RegisteredCustomer, code: str) -> dict[str, str]:

@@ -119,6 +119,8 @@ class Host:
         self.dist, self.hosted = dist
         self.calls, self.queries, self.sessions, self.posts, self.unexpected, self.errors = [], [], [], [], [], []
         self.summary = {
+            "node_id": None,
+            "available_nodes": [],
             "materials": {"count": 3},
             "watch_field_keys": ["field_trace"],
             "standard": None,
@@ -437,7 +439,7 @@ def test_full_screen_rereads_only_the_selected_round(browser, dist, entry, round
             expect(items_box(control(reader))).to_contain_text("PFD-A100.pdf")
             expect(submit_button(control(reader))).to_have_count(0)
             assert case.count("GET", ITEM + "/items") == 2
-            with page.expect_response("**/summary"):
+            with page.expect_response("**/summary*"):
                 change_field(page, "field_trace")
             expect(items_box(control(reader))).to_contain_text("PFD-A100.pdf")
             case.summary.update(materials={"count": 4, "changed": True}, can_submit=True, submission_basis="replaced")
@@ -587,8 +589,8 @@ def test_an_unknown_receipt_is_read_back_never_blindly_sent_again(browser, dist,
         return None
 
     try:
-        case = Host(page, dist)
-        case.fresh_audit()
+        case = Host(page, dist, {"spaceId": "space", "workObjectId": "story", "workItemId": 17, "nodeId": "trial"})
+        case.fresh_audit(node_id="trial", available_nodes=[{"node_id": "trial", "name": "试装"}])
         case.handlers.append(lose)
         case.open()
         card = control(page)
@@ -609,6 +611,53 @@ def test_an_unknown_receipt_is_read_back_never_blindly_sent_again(browser, dist,
             assert case.posts[0]["request_id"] == request_id
             assert case.count("GET", f"{ITEM}/submissions/{request_id}") == 2
         assert case.toasts() == [("success", "已收到本次提交")]
+        assert all(parse_qs(query).get("node_id") == ["trial"] for _, path, query in case.queries if path.startswith(ITEM))
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_tab_reads_only_the_selected_node_after_switching_and_closes_it_when_access_ends(browser, dist):
+    page = host_page(browser, 375)
+    try:
+        case = Host(page, dist)
+        nodes = [{"node_id": "supplier", "name": "供应商递交"}, {"node_id": "trial/2", "name": "联电特定要求确认与试装单核对"}]
+        case.summary.update(node_id="supplier", available_nodes=nodes, report_available=True)
+        case.handlers.append(lambda method, path, body: (200, b"%PDF-1.6 trial") if path == ITEM + "/report" else None)
+        case.open("tab")
+        card = control(page)
+        expect(items_box(card)).to_contain_text("PFD-A100.pdf")
+        assert ("GET", ITEM + "/summary", "node_id=") in case.queries
+        assert any(parse_qs(q).get("node_id") == ["supplier"] for _, path, q in case.queries if path == ITEM + "/items")
+        before = len(case.queries)
+        pending = []
+        page.route("**/summary?*", lambda route: pending.append(route), times=1)
+        ui(page).get_by_text(nodes[1]["name"], exact=True).click()
+        eventually(page, lambda: bool(pending))
+        expect(card).not_to_contain_text("PFD-A100.pdf")
+        expect(card.get_by_role("button", name=re.compile("下载"))).to_have_count(0)
+        case.summary.update(node_id="trial/2", round=completed_round(id="third", number=3), items_round="third")
+        case.items = items_of("third", 3)
+        case.items["groups"][0]["file"] = "签署试装单.pdf"
+        pending.pop().fallback()
+        expect(items_box(card, 3)).to_contain_text("签署试装单.pdf")
+        expect(card).not_to_contain_text("PFD-A100.pdf")
+        with page.expect_download() as downloaded:
+            card.get_by_role("button", name=re.compile("下载.*3.*节点报告")).click()
+        assert downloaded.value.path().read_bytes() == b"%PDF-1.6 trial"
+        case.fits()
+        card.get_by_role("button", name="全屏阅读").click()
+        reader = page.frame_locator('iframe[title="AuditReader"]')
+        expect(control(reader)).to_contain_text(nodes[1]["name"])
+        expect(items_box(control(reader), 3)).to_contain_text("签署试装单.pdf")
+        assert all(parse_qs(query).get("node_id") == ["trial/2"] for _, path, query in case.queries[before:] if path.startswith(ITEM))
+        case.handlers.append(lambda method, path, body: (403, {"error": "meego_access_denied"}) if path == ITEM + "/summary" else None)
+        change_field(page, "field_trace")
+        expect(card.get_by_role("alert")).to_be_visible()
+        expect(page.locator('iframe[title="AuditReader"]')).to_have_count(0)
+        expect(card).not_to_contain_text("签署试装单.pdf")
+        expect(ui(page).get_by_text(nodes[1]["name"])).to_have_count(0)
+        assert not case.posts
         case.checked()
     finally:
         page.close()
@@ -834,7 +883,7 @@ def test_new_attachments_refresh_the_control_where_the_host_reports_them(browser
         # Files only compared against are read with the round but are not audited themselves.
         case.summary["materials"] = {"count": 4, "references": 2}
         change_field(page, "field_trace")
-        expect(audit_summary(card)).to_have_text("将审核 4 份文件，另有 2 份只用来比对。")
+        expect(audit_summary(card)).to_have_text(re.compile(r"审核\s*4\s*份.*2\s*份.*比对"))
         case.checked()
     finally:
         page.close()
@@ -1160,7 +1209,7 @@ def test_items_are_read_once_per_round_during_writeback(browser, dist):
         # The next round is written: its items are read once.
         case.items = items_of("round-3", 3)
         case.summary.update(submission=submission("q-3", "accepted"), round=completed_round(id="round-3", number=3), items_round="round-3", writeback="done")
-        with page.expect_response("**/summary"):
+        with page.expect_response("**/summary*"):
             page.clock.run_for(10000)
         expect(items_box(card, 3)).to_be_visible()
         expect(audit_summary(card)).to_have_text(re.compile(r"(?=.*第 3 轮)(?=.*3 份文件)(?=.*需修改 3 处)"))
@@ -1271,7 +1320,7 @@ def test_refresh_after_access_ends_removes_previous_round_and_actions(browser, d
         page.close()
 
 
-@pytest.mark.parametrize("change", ["work_item", "viewer"])
+@pytest.mark.parametrize("change", ["work_item", "viewer", "node"])
 def test_reused_control_drops_previous_items_and_reenters_as_current_viewer(browser, dist, change):
     page = host_page(browser, 1280)
     try:
@@ -1285,6 +1334,7 @@ def test_reused_control_drops_previous_items_and_reenters_as_current_viewer(brow
             """async change => {
             if (change === 'work_item') window.hostContext.workItemId = 18;
             if (change === 'viewer') window.viewer = 'someone-else';
+            if (change === 'node') window.hostContext.nodeId = 'trial';
             const next = await window.JSSDK.Context.load();
             for (const listener of window.contextListeners) listener(next);
         }""",
@@ -1294,7 +1344,28 @@ def test_reused_control_drops_previous_items_and_reenters_as_current_viewer(brow
         expect(items_box(control(page))).to_have_count(0)
         expect(ui(page).get_by_role("button")).to_have_count(0)
         assert len(case.sessions) == 2
-        case.check_summary_query(target, since=before_switch)
+        if change == "node":
+            assert ("GET", ITEM + "/summary", "node_id=trial") in case.queries[before_switch:]
+        else:
+            case.check_summary_query(target, since=before_switch)
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_a_host_without_node_context_cannot_keep_a_single_node_result_after_a_second_node_is_enabled(browser, dist):
+    page = host_page(browser, 960)
+    try:
+        case = Host(page, dist)
+        case.open()
+        expect(items_box(control(page))).to_be_visible()
+        failure = {"error": "meego_node_required", "message": "请更新插件并选择送审节点。"}
+        case.handlers.append(lambda method, path, body: (409, failure) if path == ITEM + "/summary" else None)
+        page.evaluate("async () => { for (const fn of window.contextListeners) fn(await window.JSSDK.Context.load()); }")
+        expect(ui(page).get_by_role("alert")).to_have_text(failure["message"])
+        expect(items_box(control(page))).to_have_count(0)
+        expect(submit_button(control(page))).to_have_count(0)
+        assert not case.posts
         case.checked()
     finally:
         page.close()
@@ -1638,8 +1709,9 @@ NODE = {"kind": "node", "template_id": "mechanical", "node_id": "upload"}
 
 
 class Configuration:
-    def __init__(self, *, lost=None, remaining=97500):
+    def __init__(self, *, lost=None, remaining=97500, sibling=False):
         self.remaining = remaining
+        self.sibling = sibling
         self.requests = []
         self.saved = None
         self.lost = lost
@@ -1657,14 +1729,19 @@ class Configuration:
         if self.lost == operation:
             return 0, "abort"
         template = (scope or {}).get("template_id")
+        scopes = [{key: self.saved[key] for key in ("scope", "customer", "revision")}] if self.saved else []
+        nodes = [{"key": "upload", "name": "资料递交"}]
+        if self.sibling and body.get("work_item_type_key"):
+            scopes.insert(0, {"scope": NODE | {"node_id": "trial"}, "customer": "uaes", "revision": 7})
+            nodes.append({"key": "trial", "name": "试装确认"})
         return 200, {
             "space": {"name": "样板间", "points": {"remaining": self.remaining}},
             "work_item_types": [{"key": "parts", "name": "零件送审"}],
             "work_item_type_key": body.get("work_item_type_key"),
             "customers": CUSTOMERS,
             "templates": [{"key": "mechanical", "name": "机械件"}] if (scope or {}).get("kind") == "node" else [],
-            "nodes": [{"key": "upload", "name": "资料递交"}] if template == "mechanical" else [],
-            "configured_scopes": [{key: self.saved[key] for key in ("scope", "customer", "revision")}] if self.saved else [],
+            "nodes": nodes if template == "mechanical" else [],
+            "configured_scopes": scopes,
             "catalog": CATALOG if scope in (NODE, {"kind": "work_item"}) else [],
             "output_catalog": DESTINATIONS,
             "settings": self.saved if self.saved and self.saved["scope"] == scope else None,
@@ -1730,12 +1807,14 @@ def test_admin_selects_one_source_and_maps_outputs_before_enabling(browser, dist
     page = host_page(browser, 1000)
     try:
         case = Host(page, dist)
-        api = Configuration(lost="save")
+        api = Configuration(lost="save", sibling=node)
         case.handlers.append(api)
         case.open("configuration")
         expect(chosen(page, "工作项类型")).to_be_visible()
         assert len(api.requests) == 1 and "work_item_type_key" not in api.requests[0]
         choose_source(page, node=node)
+        if node:
+            expect(ui(page).get_by_role("button", name=re.compile("试装确认"))).to_be_visible()
         pick(page, "附件旁反馈（可选）", "就地整改")
         save = ui(page).get_by_role("button", name="保存并启用")
         expect(save).to_be_disabled()
@@ -1767,6 +1846,9 @@ def test_admin_selects_one_source_and_maps_outputs_before_enabling(browser, dist
         ui(page).get_by_role("button", name="确认停用").click()
         expect(ui(page).get_by_role("button", name="停用", exact=True)).to_have_count(0)
         assert [r["expected_revision"] for r in api.requests if r["operation"] == "disable"] == [1] and api.saved is None
+        if node:
+            assert all(r["scope"] == NODE for r in api.requests if r["operation"] != "read")
+            expect(ui(page).get_by_role("button", name=re.compile("已启用.*1.*节点"))).to_be_visible()
         bind_source(page, node=node)
         expect(chosen(page, "原生附件栏")).to_contain_text("项目控制文件")
         assert len({request["code"] for request in api.requests}) == len(api.requests)
@@ -1966,7 +2048,7 @@ def test_saved_file_labels_and_position_survive_a_same_basis_refresh(browser, di
         assert entries[0]["display_name"] not in current
         advance = files.get_by_role("button", name=re.compile("Next|下一页"))
         advance.focus()
-        with page.expect_response("**/summary"):
+        with page.expect_response("**/summary*"):
             change_field(page, "field_trace")
         expect(files.get_by_role("listitem").first).to_have_text(current, use_inner_text=True)
         expect(advance).to_be_focused()
@@ -2170,7 +2252,7 @@ def test_file_results_and_downloads_belong_to_the_displayed_version(browser, dis
             first = rows.filter(has_text=reports[0]["display_name"]).get_by_role("button", name=re.compile("PDF"))
             first.focus()
             case.summary["materials"]["entries"][:2] = reversed(reports)
-            with page.expect_response("**/summary"):
+            with page.expect_response("**/summary*"):
                 change_field(page, "field_trace")
             expect(first).to_be_focused()
             for row in reports:
@@ -2483,7 +2565,7 @@ def test_report_unavailable_after_generation_stops_refreshing(browser, dist, acc
             case.handlers.append(lambda method, path, body: (403, {"error": "meego_access_denied"}) if path == ITEM + "/summary" else None)
         else:
             case.summary.update(report_pending=False)
-        with page.expect_response(lambda response: response.url.endswith("/summary")):
+        with page.expect_response("**/summary*"):
             page.clock.run_for(10000)
         if access_revoked:
             expect(card.get_by_role("alert")).to_be_visible()

@@ -11,6 +11,8 @@ import { REFRESH, view, type Reports, type Submission, type Summary } from './st
 
 type Props = Face & {
   reports: Reports;
+  busy: boolean;
+  setBusy: (busy: boolean) => void;
   /** Show what a command answered before the summary is read again. */
   patch: (change: (summary: Summary) => Summary) => void;
 };
@@ -27,8 +29,7 @@ async function readBack(id: string): Promise<Receipt | null> {
   }
 }
 
-export default function Submit({ at, reports, fullScreen, revision, summary, behind, reload, patch, onRefused }: Props) {
-  const [busy, setBusy] = useState(false);
+export default function Submit({ at, reports, busy, setBusy, fullScreen, revision, summary, behind, reload, patch, onRefused }: Props) {
   const [doubt, setDoubt] = useState(false);
   // Check a missing receipt by its original request id. A newer submission or changed selection supersedes it.
   const unconfirmed = useRef<{ command: SubmitCommand; before: string | null } | null>(null);
@@ -116,7 +117,9 @@ export default function Submit({ at, reports, fullScreen, revision, summary, beh
     : refresh ? <Button type="tertiary" block={at === 'mobile'} onClick={() => void reload()}>{REFRESH}</Button> : null;
   const mobile = at === 'mobile';
   const current = shown.tag && !summary.evidence_limited && !summary.checking_materials ? summary.round : null;
-  const report = reports !== 'none' && !behind && current ? { round: current, onRefused, reload, packageAvailable: summary.report_available } : null;
+  const report = reports !== 'none' && !behind && current ? {
+    round: current, onRefused, reload, packageAvailable: summary.report_available, node: !!summary.node_id,
+  } : null;
   const read = behind !== 'failed' && !mobile && shown.showItems && fullScreen
     && ((summary.pending ?? 0) > 0 || summary.round?.supplier_items !== 0) ? summary.items_round : null;
   const entries = summary.materials?.entries;
@@ -128,6 +131,7 @@ export default function Submit({ at, reports, fullScreen, revision, summary, beh
     {button}
   </>;
   return <Frame at={at} action={mobile && command} refreshing={behind === 'changing'}>
+    {at === 'tab' && summary.available_nodes?.length === 1 && summary.node_id === summary.available_nodes[0].node_id && <strong>{summary.available_nodes[0].name}</strong>}
     <AuditDetails at={at} revision={revision} summary={summary} shown={shown} behind={behind} onRefused={onRefused}
       files={files}>
       {read && <ReadButton disabled={!!behind} key={'read/' + read} round={read} />}

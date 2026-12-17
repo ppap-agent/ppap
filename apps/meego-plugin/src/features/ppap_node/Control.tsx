@@ -1,5 +1,5 @@
 import { IconAlertCircle, IconInfoCircle } from '@douyinfe/semi-icons';
-import { Button, Spin } from '@douyinfe/semi-ui';
+import { Button, RadioGroup, Spin } from '@douyinfe/semi-ui';
 import { useVisiblePanel } from '../../shared/visible-panel';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onHost, request, supportsDownloads } from '../../hosted/client';
@@ -11,7 +11,7 @@ import { moving, view, type Summary } from './status';
 import './style.css';
 
 type Props = { layout: Layout; readerRound?: string; fullScreen: boolean };
-type Screen = { kind: 'loading' } | { kind: 'error'; text: string; retry: boolean } | { kind: 'new' } | { kind: 'ready'; summary: Summary; revision: number };
+type Screen = { kind: 'loading'; nodes?: Summary['available_nodes'] } | { kind: 'error'; text: string; retry: boolean } | { kind: 'new' } | { kind: 'ready'; summary: Summary; revision: number };
 
 const POLL_MS = 5000;
 
@@ -29,6 +29,8 @@ export default function Control(props: Props) {
 
 function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { reopen: () => void }) {
   const [screen, setScreen] = useState<Screen>({ kind: 'loading' });
+  const [submitting, setSubmitting] = useState(false);
+  const node = useRef<string>();
   const [behind, setBehind] = useState<Face['behind']>(false);
   const shown = useRef(false);
   // Something of the work item was refused to this person: the refusal stays until the control is opened again.
@@ -44,12 +46,13 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
     if (denied.current) return;
     const current = ++turn.current;
     try {
-      const summary = await request('summary');
+      const summary = await request('summary', node.current);
       if (current !== turn.current || denied.current) return;
       if (!summary) {
         setScreen({ kind: 'new' });
         return;
       }
+      if (at === 'tab') node.current = summary.node_id ?? undefined;
       shown.current = true;
       setBehind(false);
       // Reread native checks on explicit refresh and on changes to delivery or report visibility.
@@ -61,7 +64,7 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
       });
     } catch (error) {
       if (denied.current || current !== turn.current) return;
-      if (lostAccess(error) || (error instanceof PpapError && error.status === 403)) {
+      if (lostAccess(error) || (error instanceof PpapError && (error.status === 403 || error.code === 'meego_node_required'))) {
         refuse(say(error));
         return;
       }
@@ -69,7 +72,7 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
       if (shown.current) setBehind('failed');
       else setScreen({ kind: 'error', text: say(error), retry: !refused(error) });
     }
-  }, [refuse]);
+  }, [at, refuse]);
 
   const queued = useRef<ReturnType<typeof setTimeout>>();
   const soon = useCallback(() => {
@@ -118,17 +121,29 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
     setScreen(previous => (previous.kind === 'ready' ? { ...previous, summary: change(previous.summary) } : previous));
   }, []);
 
+  const nodes = ready?.summary.available_nodes ?? (screen.kind === 'loading' ? screen.nodes : undefined);
+  const picker = at === 'tab' && nodes && nodes.length > 0 && (nodes.length > 1 || nodes[0].node_id !== node.current) &&
+    <RadioGroup className="ppap-nodes" aria-label="审核节点"
+    value={node.current} disabled={submitting} options={nodes.map(n => ({
+      value: n.node_id, label: nodes.some(other => other !== n && other.name === n.name) ? n.name + ' · ' + n.node_id : n.name,
+    }))}
+    onChange={event => {
+      node.current = String(event.target.value);
+      shown.current = false;
+      setScreen({ kind: 'loading', nodes });
+      void load();
+    }} />;
   if (screen.kind !== 'ready') {
-    const retry = screen.kind === 'error' && screen.retry &&
+    const retry = screen.kind === 'error' && (screen.retry || !!node.current) &&
       <Button type="tertiary" block={at === 'mobile'} onClick={reopen}>刷新</Button>;
-    return <Frame at={at} action={at === 'mobile' && retry}>
+    return <>{picker}<Frame at={at} action={at === 'mobile' && retry}>
       <div className="ppap-submit">
         {screen.kind === 'loading' ? <div className="ppap-status" role="status" aria-label="正在读取"><Spin />正在读取审核信息…</div>
           : screen.kind === 'new' ? <div className="ppap-status"><IconInfoCircle className="ppap-symbol" />工作项创建后才能发起审核。</div>
           : <div className="ppap-status" role="alert"><IconAlertCircle className="ppap-symbol ppap-red" />{screen.text}</div>}
         {at !== 'mobile' && retry}
       </div>
-    </Frame>;
+    </Frame></>;
   }
 
   const { summary, revision } = screen;
@@ -137,9 +152,10 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
     if (!shown.showItems || !readerRound || summary.round?.id !== readerRound || behind)
       return <p role="alert">无法确认本轮结果，请关闭后在工作项中刷新。</p>;
     return <Frame at={at}>
+      {summary.node_id && <strong>{nodes?.find(n => n.node_id === summary.node_id)?.name}</strong>}
       <AuditDetails at={at} revision={revision} summary={summary} shown={shown} behind={false} onRefused={refuse} />
     </Frame>;
   }
-  return <Submit at={at} reports={reports} revision={revision} summary={summary} behind={behind} reload={load}
-    fullScreen={fullScreen} patch={patch} onRefused={refuse} />;
+  return <>{picker}<Submit key={summary.node_id} at={at} reports={reports} revision={revision} summary={summary} behind={behind} reload={load}
+    busy={submitting} setBusy={setSubmitting} fullScreen={fullScreen} patch={patch} onRefused={refuse} /></>;
 }

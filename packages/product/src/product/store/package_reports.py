@@ -241,14 +241,17 @@ def package_input(store, conn, tenant_id: str, round_id: str, *, backfilled: boo
         for item in round["inputs"]
     }
     meego = conn.execute(
-        "SELECT EXISTS (SELECT 1 FROM product.round_writeback_targets WHERE round_id = %s AND provider = 'meego' AND object_kind = 'work_item')",
+        """SELECT s.node_name FROM product.round_writeback_targets w
+           LEFT JOIN product.meego_submissions s ON s.round_id = w.round_id AND s.state = 'accepted'
+           WHERE w.round_id = %s AND w.provider = 'meego' AND w.object_kind = 'work_item'""",
         (round_id,),
-    ).fetchone()[0]
+    ).fetchone()
     return build_package_input(
         round=round,
         files=files,
         file_reports=_file_reports(conn, round_id, attempt),
-        meego=meego,
+        meego=meego is not None,
+        node_name=meego[0] if meego else None,
         backfilled=backfilled,
         customer=customer or "",
         task_number=task_number(day, sequence),

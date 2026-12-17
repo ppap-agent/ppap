@@ -33,6 +33,8 @@ export type SavedFile = {
 export const identifiableInRound = (file: SavedFile) => file.in_round !== false && file.in_round !== null;
 
 export type Summary = {
+  node_id: string | null;
+  available_nodes: { node_id: string; name: string }[];
   report_available?: boolean;
   report_pending?: boolean;
   bundle_available?: boolean;
@@ -150,15 +152,14 @@ export const filesChanged = ({ voided, materials }: Summary) =>
   voided?.cause === 'materials' || Boolean(materials?.changed);
 
 // A replaced file can hide the old round while its accepted receipt remains visible.
-function running({ round, block, submission, voided }: Summary): boolean {
-  return round?.state === 'running' || block?.code === 'work_item_audit_in_progress'
-    || (!round && !voided && submission?.state === 'accepted');
+function running({ round, submission, voided }: Summary): boolean {
+  return round?.state === 'running' || (!round && !voided && submission?.state === 'accepted');
 }
 
 function submissionScope(materials: Summary['materials']): string {
   if (!materials?.count) return '';
   const { count, references = 0 } = materials;
-  return `将审核 ${count} 份文件${references > 0 ? `，另有 ${references} 份只用来比对` : ''}。`;
+  return `将审核 ${count} 份文件${references > 0 ? `，另有 ${references} 份仅比对` : ''}。`;
 }
 
 function describe(shown: View, ...phrases: Phrase[]): View {
@@ -218,7 +219,7 @@ function auditStatus(summary: Summary, reports: Reports): View {
   }
 
   const changed = filesChanged(summary);
-  if (changed && !start && block?.message) return line(block.message, { tone: 'warning' });
+  if (changed && !start && block?.message) return line('资料已变更，之前的审核结果已失效。' + block.message, { tone: 'warning' });
   if (changed) return line(start ? '资料已变更，可以发起新审核。' : '资料已变更，之前的审核结果已失效。', { tone: 'warning', action: start });
   const written = writeback ? delivery[writeback] : '';
   const needsAdmin = writeback === 'failed' || writeback === 'partial_failed' || writeback === 'configuration';
@@ -233,7 +234,8 @@ function auditStatus(summary: Summary, reports: Reports): View {
       && (summary.pending == null || summary.pending === customer);
     const context = [incomplete ? '' : `第 ${round.number} 轮`,
       audited_count == null ? '' : `${incomplete ? '送审' : '已检查'} ${audited_count} 份文件`, compared, payment];
-    const report = !incomplete && reports !== 'none' && summary.report_pending && !summary.report_available ? '正在生成整包报告。' : '';
+    const report = !incomplete && reports !== 'none' && summary.report_pending && !summary.report_available
+      ? (summary.node_id ? '正在生成本节点报告。' : '正在生成整包报告。') : '';
     const detailsUnavailable = (fixes > 0 || missing > 0 || !!summary.pending || !!customer || !!technical) && summary.items_round !== round.id;
     const details = detailsUnavailable ? '暂时无法读取审核明细，请刷新。' : '';
     return describe(line('', {
@@ -242,7 +244,7 @@ function auditStatus(summary: Summary, reports: Reports): View {
       showItems: summary.items_round === round.id,
       action: incomplete ? start : detailsUnavailable ? again : null,
     }),
-    { text: incomplete ? `第 ${round.number} 轮未审完。暂无整包结论。` : '', emphasis: 'title' },
+    { text: incomplete ? `第 ${round.number} 轮未审完。暂无${summary.node_id ? '本节点' : '整包'}结论。` : '', emphasis: 'title' },
     { text: fixes ? (round.missing_items == null ? `整改意见 ${fixes} 项` : `需修改 ${fixes} 处`) : '', emphasis: 'decision', target: 'fixes' },
     { text: missing ? `需补交 ${missing} 份` : '', emphasis: 'decision', target: 'missing' },
     { text: categorized && customer ? `待客户裁决 ${customer} 项` : '', emphasis: 'decision', target: 'customer' },
@@ -300,7 +302,7 @@ export function moving(summary: Summary, reports: Reports = 'package'): boolean 
   const { submission, round, writeback, checking_materials, evidence_limited, voided } = summary;
   if (submission?.state === 'preparing' || (checking_materials && !voided)) return true;
   if (evidence_limited) return Boolean(voided && summary.block?.code === 'work_item_audit_in_progress');
-  return running(summary) || round?.settled === false || writeback === 'pending'
+  return running(summary) || summary.block?.code === 'work_item_audit_in_progress' || round?.settled === false || writeback === 'pending'
     || (reports !== 'none' && !!summary.report_pending && !summary.report_available)
     || (reports === 'all' && !!summary.materials?.entries?.some(file => identifiableInRound(file) && file.report_state === 'pending'));
 }
