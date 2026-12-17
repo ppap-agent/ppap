@@ -797,3 +797,121 @@ def test_long_comparison_text_does_not_hide_later_readings_or_cut_a_number():
     assert "B3" in table["rows"][0][2] and "41" in table["rows"][0][2] and "7" in table["rows"][0][2]
     assert "999" not in str(table) and "部分摘录" in table["note"]
     assert "读数缺失" * 160 in str(report["checks"])
+
+
+def _gauge_round(tmp_path, sheets):
+    from audit.checkers.uaes.U05.checker import clause_5
+    from audit.customer_leaves import leaf_rules
+    from documents.original import Original
+    from openpyxl import Workbook
+
+    book = Workbook()
+    book.remove(book.active)
+    for title, grid in sheets.items():
+        sheet = book.create_sheet(title)
+        for row in grid:
+            sheet.append(row)
+    path = tmp_path / NAMES[MSA]
+    book.save(path)
+    book.close()
+    checked = clause_5(Original(MSA, path))
+    proof = checked.proof
+    rule = next(rule for rule in leaf_rules("UAES", "U05")["rules"] if rule["id"] == "MSA:5")
+    item = target(MSA, [])
+    item["rule"]["body"]["rules"] = [rule]
+    sources = [dict(s.model_dump(mode="json"), role="target", filename=NAMES[MSA]) for s in proof.cited_sources()]
+    saved = frozen([item], [result(MSA, "MSA:5", proof.status, sources=sources)])
+    semantic = saved["findings"][0]["locator"]["semantic"]
+    item["rule_version_id"] = semantic["rule_version_id"]
+    semantic.update(
+        checks_performed=checked.checks_performed,
+        verification_scope="checker_execution",
+        diagnostic_schema_version="2",
+        clause_proof=proof.model_dump(mode="json"),
+        proof_points=[p.model_dump(mode="json") for p in proof.proof_points()],
+    )
+    return saved
+
+
+def test_passing_gauge_readings_share_the_frozen_limit_and_original_rating_in_both_pdfs_and_feishu(tmp_path):
+    from product.feishu_writeback import report_blocks
+
+    saved = _gauge_round(tmp_path, {"能力": [["组别", "Cgk", "Cg", "判定"], ["直径", 1.51, 1.33, "OK"]]})
+    report = package(saved)
+    audit = round_file_audits(saved, {MSA}, for_report=True)[MSA]
+    web = round_file_audits(saved, {MSA})[MSA]
+    assert web["checks"][0]["outcome"] == audit["checks"][0]["outcome"] == "PASS"
+    assert web["checks"][0]["evidence"] == audit["checks"][0]["evidence"]
+    stamp = "2026-12-18T10:00:00+08:00"
+    single = render_audit_pdf({"audit": audit, "generated_at": stamp, "filename": NAMES[MSA], "originals": {MSA: NAMES[MSA]}})
+    bundle = render_package_report_pdf({**report, "generated_at": stamp})
+    blocks = report_blocks(saved, customer="UAES", package=report)
+    documents = [["".join(el["text_run"]["content"] for value in block.values() if isinstance(value, dict) for el in value["elements"]) for block in blocks]]
+    for pdf in single, bundle:
+        with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+            documents.append([page.get_text() for page in doc])
+    for pages in documents:
+        assert any(all(term in "".join(page.split()) for term in ("MSA:5PASS", "Cg1.33", "Cgk1.51", "≥1.33", "原判OK", "B2", "C2", "D2")) for page in pages)
+
+
+def test_gauge_assessments_keep_each_declared_rating_and_do_not_stop_at_preview_limit(tmp_path):
+    rows = [["组别", "Cg", "Cgk", "判定"], *[[i, 1.75, 1.49, "OK"] for i in range(31)], ["末项", 1.32, 1.87, "OK"]]
+    saved = _gauge_round(tmp_path, {"短轴": rows, "长轴": [["Cg", 1.61], ["Cgk", 1.83]]})
+    [table] = package(saved)["comparisons"]
+    entries = table["rows"]
+    assert len(entries) == 33 and all("MSA:5 NG" in entry[0] for entry in entries)
+    [last] = [entry for entry in entries if "B33" in entry[2]]
+    assert "短轴" in last[1] and all(word in last[2] for word in ("Cg 1.32", "Cgk 1.87", "原判 OK", "冲突"))
+    [vertical] = [entry for entry in entries if "长轴" in entry[1]]
+    assert all(word in vertical[2] for word in ("Cg 1.61", "Cgk 1.83", "B1", "B2", "未取得同组原判"))
+    assert not any("冲突" in entry[2] for entry in entries if entry != last)
+
+
+def test_conflicting_gauge_requirement_is_not_a_selected_threshold(tmp_path):
+    saved = _gauge_round(tmp_path, {"量具": [["Cg", 1.6], ["Cgk", 1.7], ["要求：Cg 和 Cgk ≥ 2"]]})
+    [table] = package(saved)["comparisons"]
+    body = " ".join(" ".join(row) for row in table["rows"])
+    assert all(word in body for word in ("待审核", "冲突", "客户裁决", "1.33", "2", "A3"))
+    assert "适用门槛 · 两个指数均须" not in body and "PASS" not in body
+
+
+def test_gauge_assessments_never_complete_a_pair_from_another_group_page_or_version(tmp_path):
+    from documents.report_readings import gauge_rows
+
+    saved = _gauge_round(tmp_path, {"能力": [["组别", "Cg", "Cgk", "判定"], ["直径", 1.64, 1.84, "OK"]]})
+    check = round_file_audits(saved, {MSA}, for_report=True)[MSA]["checks"][0]
+    original = check["finding"]["locator"]["semantic"]
+    targets = original["clause_proof"]["target_checks"]
+    cgk = next(item for item in targets if item["field"] == "Cgk")
+    # Keep the original reading in the private proof, remove only the reader's access to it.
+    visible = deepcopy(check)
+    visible["evidence"] = [s for s in visible["evidence"] if s["excerpt"] != "1.84"]
+    [row] = gauge_rows(visible, MSA)
+    assert "Cg 1.64" in row[2] and "1.84" not in row[2] and "原判 OK" not in row[2]
+    # Matching coordinates and a common header alone cannot bind different groups.
+    point = cgk["point_id"]
+    cgk["point_id"] = "另一组/Cgk"
+    first, second = gauge_rows(check, MSA)
+    assert all("未取得同组读数" in item[2] and "原判 OK" not in item[2] for item in (first, second))
+    cgk["point_id"] = point
+    for item in [*targets, *original["sources"], *check["evidence"]]:
+        cell = item["locator"]["cell"]
+        item["locator"] = {"kind": "pdf_cell", "page": 2 if cell == "C2" else 1, "row": int(cell[1]), "column": ord(cell[0]) - 64}
+    first, second = gauge_rows(check, MSA)
+    assert first[1] != second[1] and all("未取得同组读数" in item[2] for item in (first, second))
+    cgk["file_version_id"] = CHART
+    [row] = gauge_rows(check, MSA)
+    assert "1.84" not in row[2] and "未取得同组读数" in row[2]
+
+
+def test_confirmed_gauge_results_use_only_the_confirmed_readings_without_publishing_the_proof(tmp_path):
+    saved = _gauge_round(tmp_path, {"能力": [["组别", "Cg", "Cgk", "判定"], ["直径", 1.26, 1.64, "NG"]]})
+    after = _gauge_round(tmp_path, {"能力": [["组别", "Cg", "Cgk", "判定"], ["直径", 1.23, 1.61, "NG"]]})
+    replacement = after["findings"][0]["locator"]["semantic"]
+    key, answer = fact(MSA, "MSA:5", "NG", "已复核原件")
+    saved["fact_results"] = {key: {**answer, "clause_proof": replacement["clause_proof"], "sources": replacement["sources"]}}
+    [table] = package(saved)["comparisons"]
+    [row] = table["rows"]
+    assert "事实确认后" in row[0] and "Cg 1.23" in row[2] and "Cgk 1.61" in row[2] and "1.26" not in row[2]
+    public = round_file_audits(saved, {MSA})[MSA]["checks"][0]
+    assert "clause_proof" not in public["confirmation"] and public["outcome"] == "NG"

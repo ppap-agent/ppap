@@ -338,6 +338,9 @@ def _project_clause(check: dict, confirmation: dict | None, version_id: str, rul
                 if check["rule_item"]["id"] == "MCMP:1":
                     # Sign-off can change the verdict independently of the measured pairs.
                     check["confirmation"]["clause_proof"] = {"outcomes": [o for o in saved.get("outcomes", ()) if o["kind"] == "met"]}
+                elif check["rule_item"]["id"] == "MSA:5":
+                    # The confirmed readings and the thresholds must come from the same proof.
+                    check["confirmation"]["clause_proof"] = {key: saved[key] for key in ("target_checks", "outcomes", "notes") if key in saved}
         if for_report and points is not None:
             check["confirmation"]["proof_points"] = points
         if points is not None or confirmation["status"] != "UNABLE":

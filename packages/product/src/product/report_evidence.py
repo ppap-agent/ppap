@@ -6,7 +6,8 @@ import json
 from collections import defaultdict
 
 from documents.diagnostic_actions import reviewer_actions
-from documents.location import cell_key, file_places
+from documents.location import file_places
+from documents.report_readings import RowKey, gauge_rows, position, visible_readings
 
 # Reading order: the directory before the study and the gauge requirements before the statistics.
 _SCENES = {
@@ -26,50 +27,6 @@ _SCENES = {
         "按特性核对要求的量具、计划和研究记录。未列出的实际量具及统计依据请查原件。仅凭同名量具不能确认覆盖。需另行查证的证据见「待核对项」。",
     ),
 }
-
-
-# Keep the original file version and sheet name (str) or PDF page (int) in the row key.
-_Row = tuple[str, str | int, int]
-_Site = tuple[_Row, int]
-
-
-def _position(source: dict) -> _Site | None:
-    loc = source.get("locator") or {}
-    fid = source.get("file_version_id")
-    if not isinstance(fid, str) or not fid or not isinstance(loc, dict):
-        return None
-    if loc.get("kind") == "xlsx_cell" and isinstance(loc.get("sheet"), str) and (key := cell_key(loc.get("cell"))):
-        return (fid, loc["sheet"], key[0]), key[1]
-    if loc.get("kind") == "pdf_cell" and all(type(loc.get(k)) is int and loc[k] > 0 for k in ("page", "row", "column")):
-        return (fid, loc["page"], loc["row"]), loc["column"]
-    return None
-
-
-def _readings(check: dict) -> dict[tuple[_Site, str], tuple[str, str]]:
-    """Use only visible evidence. Its public projection drops the distinction between cells and visual readings."""
-    semantic = ((check.get("finding") or {}).get("locator") or {}).get("semantic") or {}
-    origin = check.get("confirmation") or semantic
-    # Older frozen sources have coordinates but may lack a kind. Never quote a visual observation as a cell value.
-    original = set()
-    for source in origin.get("sources") or ():
-        if isinstance(source, dict) and source.get("kind") in (None, "structure") and (site := _position(source)):
-            value = source.get("excerpt") or ""
-            if isinstance(value, str):
-                original.add((site, value))
-    proof = origin.get("clause_proof") or {}
-    labels: dict[_Site, set[str]] = defaultdict(set)
-    if isinstance(proof, dict):
-        for target in proof.get("target_checks") or ():
-            if isinstance(target, dict) and isinstance(target.get("field"), str) and target.get("source_kind") != "visual" and (site := _position(target)):
-                labels[site].add(target["field"])
-    readings = {}
-    for source in check["evidence"]:
-        site = _position(source)
-        value = source.get("excerpt") or ""
-        if site and (site, value) in original:
-            label = next(iter(labels[site])) if len(labels[site]) == 1 else ""
-            readings[site, value] = source["locator"].get("cell") or f"第 {site[1]} 列", label
-    return readings
 
 
 def _measurement_table(check: dict, fid: str, name: str) -> dict | None:
@@ -114,20 +71,24 @@ def comparison(code: str | None, audit: dict, names: dict[str, str]) -> dict | N
         return None
     title, clauses, note = _SCENES[code]
     checks = {str(c["rule_item"]["id"]): c for c in audit["checks"] if c.get("outcome") in {"PASS", "NG", "UNABLE"}}
-    if not any(cid in checks and checks[cid]["outcome"] != "PASS" for cid in clauses):
+    # Every assessed group belongs in the report, including passing files and groups beyond the row preview.
+    gauge = gauge_rows(checks["MSA:5"], audit["file_version_id"]) if code == "T07" and "MSA:5" in checks else []
+    if gauge:
+        del checks["MSA:5"]
+    if not gauge and not any(cid in checks and checks[cid]["outcome"] != "PASS" for cid in clauses):
         return None
 
     # Cite a problem once at its first cited row. An inspection's verdict may be on that row in another clause.
-    problems: dict[_Row, list[str]] = defaultdict(list)
+    problems: dict[RowKey, list[str]] = defaultdict(list)
     cited = set()
     gaps = []
     omitted = False
-    evidence = {cid: _readings(checks[cid]) for cid in clauses if cid in checks}
+    evidence = {cid: visible_readings(checks[cid]) for cid in clauses if cid in checks}
     for cid, readings in evidence.items():
         actions = checks[cid].get("diagnostic_actions", ())
         for action in actions:
             sources = action.get("sources", ())
-            sites = [site[0] for source in sources if (site := _position(source)) and (site, source.get("excerpt") or "") in readings]
+            sites = [site[0] for source in sources if (site := position(source)) and (site, source.get("excerpt") or "") in readings]
             cited.update(sites)
             if sites and len(sites) == len(sources) and action.get("problem") and action["problem"] not in problems[sites[0]]:
                 problems[sites[0]].append(action["problem"])
@@ -140,7 +101,7 @@ def comparison(code: str | None, audit: dict, names: dict[str, str]) -> dict | N
                 gaps.append([f"{cid} 待核对", "见待核对项", problem])
 
     # The same sheet may hold several features or studies. Never combine unrelated rows or infer a match.
-    groups: dict[_Row, dict] = {}
+    groups: dict[RowKey, dict] = {}
     for cid, readings in evidence.items():
         check = checks[cid]
         outcome = "待审核" if check["outcome"] == "UNABLE" else check["outcome"]
@@ -190,10 +151,10 @@ def comparison(code: str | None, audit: dict, names: dict[str, str]) -> dict | N
             else:
                 omitted = True
         rows.append(["、".join(f"{cid} {results[cid]}" for cid in clauses if cid in results), location, excerpt])
-    if rows:
+    if rows or gauge:
         note = "判定按条款给出，同一条款可能引用多行。" + note
     if omitted or len(gaps) > 30:
         note += "这里只列部分摘录，其余请按条款查看单份报告的证据或原件。"
-    if not rows:
+    if not rows and not gauge:
         note = "本轮没有可展示的定位摘录。" + note
-    return {"title": f"{names[audit['file_version_id']]} · {title}", "rows": rows + gaps[:30], "note": note}
+    return {"title": f"{names[audit['file_version_id']]} · {title}", "rows": gauge + rows + gaps[:30], "note": note}

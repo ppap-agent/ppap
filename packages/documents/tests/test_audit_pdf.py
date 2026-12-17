@@ -89,6 +89,20 @@ def test_a_finding_located_on_a_pdf_page_names_that_page():
         assert "控制计划.pdf·第2页" in text and "300" not in text
 
 
+def test_a_page_without_an_excerpt_does_not_make_its_located_reading_blank():
+    source = report_source()
+    check = source["audit"]["checks"][0]
+    check["finding"] = {"status": "PASS", "suggestions": "已核对。"}
+    check["evidence"] = [
+        {"file_version_id": "version-one", "locator": {"kind": "pdf_page", "page": 2}, "excerpt": ""},
+        {"file_version_id": "version-one", "locator": {"kind": "pdf_cell", "page": 2, "row": 8, "column": 4}, "excerpt": "1.76"},
+    ]
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        appendix = _chapter("".join(_pages(document)), "九、附录 · 检查项全量结果")
+    assert "第2页未提供摘录" in appendix and "第2页第8行第4列1.76" in appendix
+    assert "该位置内容为空" not in appendix
+
+
 def test_long_reports_keep_every_clause_and_treat_embedded_markup_as_source_text():
     source = report_source()
     base = source["audit"]["checks"][0]
@@ -265,6 +279,21 @@ def test_the_same_evidence_gap_twice_is_one_row_of_table_six_two():
     assert register.count(row) == 1 and register.count("重新取证：签字栏") == 1
 
 
+def test_repeated_rereads_keep_each_location_and_a_distinct_reason_separate():
+    source = report_source()
+    check = source["audit"]["checks"][0]
+    cells = [(5, 4), (5, 6), (9, 4), (9, 6), (9, 8)]
+    check["evidence"] = [{"file_version_id": "version-one", "locator": {"kind": "pdf_cell", "page": 3, "row": row, "column": column}, "excerpt": ""} for row, column in cells]
+    gaps = [{"kind": "unread", "point_id": str(i), "scope": "签字栏", "reason": "扫描页模糊" if i < 4 else "有遮挡", "sources": [entry]} for i, entry in enumerate(check["evidence"])]
+    _typed(check, *gaps, status="UNABLE")
+    check["finding"]["suggestions"] = "签字未能确认。"
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        chapter = _chapter("".join(_pages(document)), "六、状态登记")
+    assert chapter.count("扫描页模糊") == 1
+    assert "扫描页模糊。尺寸检验报告.xlsx·第3页第5、9行第4、6列" in chapter
+    assert "有遮挡。尺寸检验报告.xlsx·第3页第9行第8列" in chapter
+
+
 def test_the_appendix_names_each_original_place_once_and_keeps_every_different_excerpt():
     source = report_source()
     check = source["audit"]["checks"][0]
@@ -278,6 +307,32 @@ def test_the_appendix_names_each_original_place_once_and_keeps_every_different_e
     with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
         appendix = _chapter("".join(_pages(document)), "九、附录 · 检查项全量结果")
     assert appendix.count("工作表「检验」A2") == 1 and "工作表「检验」A2甲乙尺寸检验报告.xlsx·工作表「检验」B3该位置内容为空。" in appendix
+
+
+def test_large_shared_searches_keep_the_whole_index_with_clause_and_file_identity():
+    source = report_source()
+    source["originals"].update({"version-two": "同名.pdf", "version-three": "同名.pdf"})
+    check = source["audit"]["checks"][0]
+    check["finding"] = {"status": "PASS", "suggestions": "本件已核对。"}
+    check["evidence"][0]["excerpt"] = "本件依据"
+    for i in range(960):
+        locator = {"kind": "pdf_cell", "page": i % 480 // 40 + 1, "row": i % 40 // 4 + 1, "column": i % 4 + 1}
+        check["evidence"].append({"file_version_id": "version-two" if i < 480 else "version-three", "locator": locator, "excerpt": f"值{i:04d}"})
+    second = deepcopy(check)
+    second["rule_item"]["id"] = "2"
+    second["evidence"].append({**check["evidence"][-1], "excerpt": "第二项独有"})
+    source["audit"]["checks"].append(second)
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        pages = "".join(_pages(document))
+        overview = _chapter(pages, "三、问题总览")
+        appendix, index = _chapter(pages, "九、附录 · 检查项全量结果").split("表9-2来源证据索引", 1)
+        assert "本件依据" in overview and "同轮另2份文件共960条" in overview and "值0959" not in overview
+        assert "逐条见表9-2第1项" in appendix and "值0959" not in appendix
+        assert all(word[2] <= report_layout.BODY.x1 + 0.5 for page in document for word in page.get_text("words"))
+    assert sorted(re.findall("值[0-9]{4}", index)) == [f"值{i:04d}" for i in range(960)]
+    assert "1、2文件2·第1页1行1列值0000" in index and "1、2文件3·第1页1行1列值0480" in index
+    assert "2文件3·第12页10行4列第二项独有" in index
+    assert "version-two" not in appendix and "version-three" not in appendix
 
 
 def test_every_status_is_listed_in_chapter_nine_and_unknowns_are_registered_not_passed():

@@ -6,8 +6,10 @@ from html import escape
 from zoneinfo import ZoneInfo
 
 from documents.diagnostic_actions import GENERIC_FIX, diagnostic_is_complete, report_checks, reviewer_actions
+from documents.evidence_index import EvidenceIndex, evidence_index
 from documents.location import file_places, location_label
 from documents.report_layout import Chapter, Table, breakable, chapter_title, dash, render_report, text
+from documents.report_readings import gauge_rows
 
 # PRD §2.11 八: PASS / NG are written as they are; a clause without a verdict is 待审核 (never PASS).
 STATUS = {"PASS": "PASS", "NG": "NG", "UNABLE": "待审核", "uncovered": "待审核", "ERR": "技术错误", "NA": "不适用"}
@@ -60,19 +62,6 @@ def _places(source: dict, rows) -> str:
             gaps.append(f"{source['originals'][row['file_version_id']]} · {row.get('location_gap') or '未提供具体位置。'}")
     places = [f"{source['originals'][version]} · {file_places(locators, label=location_label)}" for version, locators in located.items()]
     return "；".join(dict.fromkeys([*places, *gaps])) or "未提供具体位置"
-
-
-def _evidence(source: dict, check: dict) -> str:
-    """Every (original, place) of the evidence once, with each different excerpt found there."""
-    if not check["evidence"]:
-        return "未提供原件定位与摘录。"
-    places: dict[tuple[str, str], list[str]] = {}
-    for evidence in check["evidence"]:
-        locator = evidence.get("locator")
-        place = location_label(locator) if locator else evidence.get("location_gap") or "未提供具体位置。"
-        excerpt = evidence.get("excerpt") or ("该位置内容为空。" if locator else "未提供摘录。")
-        places.setdefault((source["originals"][evidence["file_version_id"]], place), []).append(excerpt)
-    return "<br/>".join(f"{breakable(name)} · {breakable(place)}<br/>" + "<br/>".join(text(excerpt) for excerpt in dict.fromkeys(excerpts)) for (name, place), excerpts in places.items())
 
 
 def _code(check: dict) -> str:
@@ -183,7 +172,7 @@ def _explanation(check: dict, *, steps: bool = True) -> str:
     if not finding and not check.get("scope_notice"):
         lines.append("本条要求没有取得自动审核结果，待人工审核。")
     if steps:
-        lines.extend(row["instruction"] for row in check.get("diagnostic_actions", ()))
+        lines.extend(dict.fromkeys(row["instruction"] for row in check.get("diagnostic_actions", ())))
         if check.get("diagnostic_actions") and not diagnostic_is_complete(check):
             lines.append("上列步骤只说明已定位的要点，不能代替本条的完整检查说明。")
     elif check.get("diagnostic_actions"):
@@ -300,7 +289,7 @@ def _scope(source: dict) -> list:
     ]
 
 
-def _overview(source: dict) -> list:
+def _overview(source: dict, evidence: EvidenceIndex) -> list:
     audit = source["audit"]
     results = _results(audit)
     blocks: list = [
@@ -317,6 +306,16 @@ def _overview(source: dict) -> list:
             blocks.append("<p class='meta'>未定级的不符合项按「不通过」计入总评。</p>")
     supplies = _report_supplies(source)
     blocks.append(f"<p>需补交或换交的关联文件：{len(supplies)} 份。</p>" if supplies else "<p>本次没有需补交或换交的关联文件。</p>")
+    comparisons = [
+        (breakable(label), breakable(place), "<br/>".join(breakable(field) for field in detail.split("　")))
+        for check in audit["checks"]
+        for label, place, detail in gauge_rows(check, audit["file_version_id"])
+    ]
+    if comparisons:
+        blocks.append(Table("测量能力指数核对", ("条款结果", "原件位置", "实测值、适用门槛与原判"), comparisons, nowrap=(0,)))
+    if evidence.cross_checks:
+        rows = [(_item(check), _status(check), evidence.cross_checks[i]) for i, check in enumerate(audit["checks"], 1) if i in evidence.cross_checks]
+        blocks.append(Table("跨文件核对依据", ("审核项", "结果", "关键位置与证据范围"), rows, nowrap=(1,)))
     return blocks
 
 
@@ -335,16 +334,41 @@ def _report_supplies(source: dict) -> dict[tuple[str, ...], str]:
     return {tuple(row["obligation_key"]): row["instruction"] for _number, check in _failed(source["audit"]) for row, _location in _ng_actions(source, check) if row["action_kind"] == "supply"}
 
 
+def _gap_rows(source: dict, number: int, check: dict) -> Iterator[tuple[str, ...]]:
+    # A repeated check with the same remedy can list its locations together. Never break
+    # a comparison into separate, unpaired places or attach an unlocated gap to another.
+    groups: dict[tuple, list[dict]] = {}
+    for action in check.get("diagnostic_actions", ()):
+        places = action["sources"]
+        shared = len(places) == 1 and places[0].get("locator") and action["action_kind"] == "reread"
+        key = (action["kind"], action["action_kind"], action["problem"], action["fix"], None if shared else action["point_id"])
+        groups.setdefault(key, []).extend(places)
+    for (_, _, problem, fix, _), places in groups.items():
+        columns: dict[tuple[str, int, int], set[int]] = {}
+        other = []
+        for item in places:
+            loc = item.get("locator") or {}
+            if loc.get("kind") == "pdf_cell":
+                columns.setdefault((item["file_version_id"], loc["page"], loc["row"]), set()).add(loc["column"])
+            else:
+                other.append(item)
+        positions = [_places(source, other)] if other or not columns else []
+        # Combine rows only when the same columns were unread in each. A bounding rectangle
+        # would silently add gaps in the intervening, successfully read cells.
+        same_columns: dict[tuple[str, int, tuple[int, ...]], list[int]] = {}
+        for (version, page, row), values in columns.items():
+            same_columns.setdefault((version, page, tuple(sorted(values))), []).append(row)
+        for (version, page, cols), rows in same_columns.items():
+            positions.append(f"{source['originals'][version]} · 第 {page} 页第 {'、'.join(map(str, sorted(rows)))} 行第 {'、'.join(map(str, cols))} 列")
+        yield str(number), _item(check), text(problem), text(fix), breakable("；".join(positions))
+
+
 def _register(source: dict) -> list:
     """Every clause without a verdict, and apart, row by row, the evidence gaps that keep each open."""
     audit = source["audit"]
     open_checks = [(number, check) for number, check in enumerate(audit["checks"], 1) if _code(check) not in {"PASS", "NG"}]
     rows = [(str(number), _item(check), _status(check), _explanation(check, steps=False), breakable(_places(source, check["evidence"]))) for number, check in open_checks]
-    # A gap two points of one clause share (the same problem, fix and places) is listed once.
-    gaps = [
-        (str(number), _item(check), text(row["problem"]), text(row["fix"]), breakable(_places(source, row["sources"]))) for number, check in open_checks for row in check.get("diagnostic_actions", ())
-    ]
-    gaps = list(dict.fromkeys(gaps))
+    gaps = [row for number, check in open_checks for row in _gap_rows(source, number, check)]
     blocks: list = [
         Table("表 6-1 待审核与不适用项", ("序号", "审核项", "状态", "说明", "位置"), rows, empty="本次没有待审核或不适用的审核项。", nowrap=(0, 2)),
         "<p class='meta'>「待审核」项未计为 PASS，不计入 A / B / C 与问题总数，须对照原件人工审核。</p>",
@@ -465,14 +489,15 @@ def _limits(source: dict) -> list:
     return ["".join(f"<p>· {line}</p>" for line in lines), f"<p class='meta'>生成时间：{_text(_shanghai(source['generated_at']).strftime('%Y-%m-%d %H:%M'))}</p>"]
 
 
-def _appendix(source: dict) -> list:
+def _appendix(source: dict, evidence: EvidenceIndex) -> list:
     rows = [
-        (str(number), _item(check), _status(check), dash(_level(check)), text(check["rule_item"]["rule_to_check"]), _explanation(check), _evidence(source, check))
+        (str(number), _item(check), _status(check), dash(_level(check)), text(check["rule_item"]["rule_to_check"]), _explanation(check), evidence.summaries[number - 1])
         for number, check in enumerate(source["audit"]["checks"], 1)
     ]
     return [
         "<p>下表列出本规则的全部审核项及其结果，含 PASS、不适用、待审核与 NG 项。</p>",
         Table("表 9-1 检查项全量结果", ("序号", "审核项", "结果", "严重程度", "判定依据", "说明", "来源证据"), rows, nowrap=(0, 2, 3)),
+        *evidence.tables,
     ]
 
 
@@ -484,17 +509,18 @@ def render_audit_pdf(source: dict) -> bytes:
     """No model calls, current document reads, human reviews or display edits."""
     audit = source["audit"]
     source = {**source, "audit": {**audit, "checks": report_checks(audit, source["originals"].keys())}}
+    evidence = evidence_index(source)
     checked_on = _shanghai(source.get("audited_at") or source["generated_at"]).strftime("%Y-%m-%d")
     chapters = [
         Chapter(chapter_title(1, "结论摘要"), _summary(source)),
         Chapter(chapter_title(2, "提交范围与文件集"), _scope(source)),
-        Chapter(chapter_title(3, "问题总览"), _overview(source)),
+        Chapter(chapter_title(3, "问题总览"), _overview(source, evidence)),
         Chapter(chapter_title(4, "A · B 类问题明细"), _problems(source, {"A", "B", None})),
         Chapter(chapter_title(5, "C 类问题明细"), _problems(source, {"C"})),
         Chapter(chapter_title(6, "状态登记"), _register(source)),
         Chapter(chapter_title(7, "整改建议汇总"), _remediation(source)),
         Chapter(chapter_title(8, "结论作用域与局限性声明"), _limits(source)),
-        Chapter(chapter_title(9, "附录 · 检查项全量结果"), _appendix(source)),
+        Chapter(chapter_title(9, "附录 · 检查项全量结果"), _appendix(source, evidence)),
         Chapter(chapter_title(10, "附录 · 分则附加节"), ["<p>本章无附加节。</p>"]),
     ]
     return render_report(cover=_cover(source, checked_on), chapters=chapters, name=source["filename"] + "-审核报告", kind=KIND, date=checked_on)
