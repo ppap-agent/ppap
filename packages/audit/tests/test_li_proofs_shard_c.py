@@ -14,7 +14,7 @@ from audit.contracts import AuditInput, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
 from audit.engine.runtime import bind_runtime
 from audit.models import ExcelCell
-from audit.proofs import BlockedGap, RuleGap, ScopeDefect, TargetDefect, UnreadGap
+from audit.proofs import BlockedGap, RuleGap, ScopeDefect, TargetDefect, UnreadGap, Violated, outcome_sources
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 from documents.contracts import ConversionArtifact
 from documents.original import Original
@@ -521,6 +521,128 @@ def test_characteristic_high_risk_beside_blank_step_is_still_checked(tmp_path):
     proof = verify(tmp_path, "L12:3", book)
     assert proof.status == "NG"
     assert any(isinstance(point, TargetDefect) and point.source.locator.cell == "A5" for point in proof.proof_points())
+
+
+@pytest.mark.parametrize(
+    ("identifier", "row_offset", "col_offset"), [("L07:1", 130, 50), ("L07:2", 130, 50), ("L07:4", 130, 50), ("L08:6", 145, 0), ("L11:4", 90, 85), ("L12:1", 0, 70), ("L12:2", 14, 70)]
+)
+def test_shifted_forms_obey_declared_scope_without_template_windows(tmp_path, identifier, row_offset, col_offset):
+    book = BOOKS[identifier.split(":")[0]]()
+    for sheet in book:
+        if row_offset:
+            sheet.insert_rows(1, row_offset)
+        if col_offset:
+            sheet.insert_cols(1, col_offset)
+    assert verify(tmp_path, identifier, book).status == "PASS"
+
+
+def test_control_plan_retains_operations_with_a_late_header(tmp_path):
+    book = control_book()
+    sheet = book.active
+    sheet.unmerge_cells("A10:F10")
+    sheet.insert_rows(1, 50)
+    sheet["B59"] = "不在清单内"
+    proof = verify(tmp_path, "L08:2", book)
+    assert any(isinstance(point, TargetDefect) and point.source.locator.cell == "B59" for point in proof.proof_points())
+
+
+def test_pfmea_header_does_not_borrow_a_label_from_detail_rows(tmp_path):
+    book = pfmea_book()
+    sheet = book.active
+    sheet["B1"] = None
+    sheet["AA1"] = "生产单位"
+    sheet["B3"] = None
+    sheet["A3"] = None
+    sheet["A11"], sheet["B11"] = "零件名称", "非表头"
+    for cell in sheet[9]:
+        sheet.cell(129, cell.column, cell.value)
+    sheet["F9"] = sheet["G9"] = None
+    proof = verify(tmp_path, "L07:1", book)
+    assert proof.status == "NG"
+    assert [point.point_id for point in proof.proof_points()] == ["零件名称"]
+
+
+@pytest.mark.parametrize(("identifier", "missing"), [("L07:4", "C10"), ("L08:4", "C9"), ("L11:4", "C10"), ("L12:2", "D4")])
+def test_fuller_repeat_does_not_replace_the_first_detail_section(tmp_path, identifier, missing):
+    kind = identifier.split(":")[0]
+    book = BOOKS[kind]()
+    sheet = book.active
+    header = {"L07": 9, "L08": 8, "L11": 9, "L12": 3}[kind]
+    if kind == "L08":
+        sheet.unmerge_cells("A10:F10")
+        sheet.delete_rows(10, 3)
+    for row in (header, header + 1):
+        for cell in sheet[row]:
+            sheet.cell(row + 90, cell.column, cell.value)
+    if kind == "L07":
+        sheet["F9"] = sheet["G9"] = None
+    elif kind == "L08":
+        sheet["D8"] = None
+    elif kind == "L11":
+        for col in range(4, sheet.max_column + 1):
+            sheet.cell(9, col).value = None
+        sheet["C9"] = "操作描述 Description"
+        sheet["A11"], sheet["B11"], sheet["C11"] = "20", "装配", "操作描述"
+    else:
+        sheet["S3"] = sheet["T3"] = None
+        sheet["A5"] = "备注"
+    sheet[missing] = "主机厂安装" if kind == "L07" else None
+    proof = verify(tmp_path, identifier, book)
+    assert proof.status == "NG"
+    assert any(isinstance(src.locator, ExcelCell) and src.locator.cell == missing for outcome in proof.outcomes if isinstance(outcome, Violated) for src in outcome_sources(outcome))
+
+
+def test_mentioning_a_heading_in_a_value_does_not_skip_the_pfmea_row(tmp_path):
+    book = pfmea_book()
+    book.active.append(["包装", "Z", "过程项功能为装配", "误装（4）", 4, "目检（5）", 5])
+    proof = verify(tmp_path, "L07:4", book)
+    assert any(isinstance(src.locator, ExcelCell) and src.locator.cell == "C11" for outcome in proof.outcomes if isinstance(outcome, Violated) for src in outcome_sources(outcome))
+
+
+def test_flow_column_labels_beside_a_symbol_key_remain_part_of_the_header(tmp_path):
+    book = flow_book()
+    sheet = book.active
+    sheet.insert_rows(10)
+    sheet.merge_cells("B9:B10")
+    sheet["D9"], sheet["D10"], sheet["H10"] = "特殊特性", "产品特殊特性", "○"
+    assert verify(tmp_path, "L11:2", book).status == "PASS"
+    sheet["D11"] = None
+    assert verify(tmp_path, "L11:2", book).status == "NG"
+
+
+def test_parent_heading_beside_other_groups_does_not_replace_the_child_columns(tmp_path):
+    book = special_book()
+    sheet = book.active
+    sheet.insert_rows(3)
+    sheet["A3"], sheet["K3"], sheet["J4"] = "基本信息", "T1-特性监控方法", None
+    sheet.merge_cells("A3:I3")
+    sheet.merge_cells("K3:R3")
+    assert verify(tmp_path, "L12:2", book).status == "PASS"
+    sheet["K5"] = None
+    proof = verify(tmp_path, "L12:2", book)
+    assert any(isinstance(point, TargetDefect) and point.source.locator.cell == "K5" for point in proof.proof_points())
+
+
+def test_special_risk_is_independent_of_the_detail_end(tmp_path):
+    book = special_book()
+    book.active["A5"] = "备注"
+    book.active["A15"], book.active["S15"] = "包装", "高风险"
+    assert verify(tmp_path, "L12:2", book).status == "PASS"
+    proof = verify(tmp_path, "L12:3", book)
+    assert any(isinstance(point, TargetDefect) and point.source.locator.cell == "T15" for point in proof.proof_points())
+
+
+@pytest.mark.parametrize("key", ["=1/0", "包装"])
+def test_unread_or_merged_step_does_not_count_as_eight_blanks(tmp_path, key):
+    book = special_book()
+    sheet = book.active
+    sheet["A5"] = key
+    if key == "包装":
+        sheet.merge_cells("A5:A12")
+    sheet["A13"] = "装运"
+    proof = verify(tmp_path, "L12:2", book)
+    assert proof.status == "NG"
+    assert any(isinstance(point, TargetDefect) and point.source.locator.cell == "D13" for point in proof.proof_points())
 
 
 def test_independent_defects_survive_unread_cells(tmp_path):

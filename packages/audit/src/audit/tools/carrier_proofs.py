@@ -21,6 +21,7 @@ from typing import Any, Literal, TypeVar
 
 from documents.contracts import ConversionArtifact, FileRef
 from documents.excel import ExcelLoader, load_excel_workbook
+from documents.files.printed import printed_text
 from documents.original import Original
 from documents.pdf.observations import graphic_inside, valid_pdf_bbox
 from documents.table.address import ref
@@ -70,6 +71,7 @@ from audit.proofs import (
     KeyTableCriterion,
     LineItems,
     MagnitudeLimit,
+    ManualComparison,
     Marked,
     MergeScope,
     Met,
@@ -77,6 +79,7 @@ from audit.proofs import (
     OperationCoverage,
     PictureColumn,
     PointOutcome,
+    ReadFailure,
     ReadScope,
     RelationCheckpoint,
     ReportCriterion,
@@ -93,6 +96,7 @@ from audit.proofs import (
     ScopeDefect,
     Signature,
     SingleOption,
+    StageSelection,
     StepMarks,
     StructuralPrerequisite,
     SupplyDefect,
@@ -125,7 +129,6 @@ from audit.tools.layout_extractors import (
     bind_fields,
     distinct_table_heading,
     header_failure,
-    observe_checkbox,
     scan_detail_rows,
     select_sheets,
 )
@@ -133,7 +136,7 @@ from audit.tools.measurement_formula import ScoreOperands
 from audit.tools.row_calculation import Ratio, RoundedProduct, number
 from audit.tools.scan_transcription import UNREADABLE, Manifest, TranscribedPage, page_span, readable_pdf, unread_scan_pages
 from audit.tools.unread_regions import aggregate_unread_gaps
-from audit.tools.visual import VisualReading, boolean_visual_proof
+from audit.tools.visual import boolean_visual_proof
 
 _T = TypeVar("_T")
 
@@ -2350,6 +2353,7 @@ class CarrierWorkbook:
     conversion_artifact: ConversionArtifact | None = None
     docx_map: _DocxLocatorMap | None = None
     scans: Manifest = field(default_factory=Manifest)
+    unread_pages: tuple[int, ...] = ()
     _formula_book: Workbook | None = field(default=None, init=False, repr=False)
     _owned_books: list[Workbook] = field(default_factory=list, init=False, repr=False)
     _text_windows: dict[ExcelRange, TextWindow] = field(default_factory=dict, init=False, repr=False)
@@ -2453,7 +2457,7 @@ class CarrierWorkbook:
                 return None
             # Re-read the agreed words, not the derived spreadsheet's interpretation of a date or number.
             with fitz.open(run.scans[self.file_version_id][0]) as pdf:
-                excerpt = pdf[where[0] - 1].get_text(clip=fitz.Rect(where[1])).strip()
+                excerpt = printed_text(pdf[where[0] - 1], fitz.Rect(where[1])).strip()
             if UNREADABLE in excerpt or len(excerpt) > 500:
                 return None
             return EvidenceSource(file_version_id=self.file_version_id, kind="visual", locator=PdfPage(page=where[0]), excerpt=excerpt)
@@ -2465,35 +2469,34 @@ class CarrierWorkbook:
             import fitz
 
             page_number, bounds = where
-            with fitz.open(self.doc.path) as pdf:
-                if not 1 <= page_number <= len(pdf):
-                    return None
-                page = pdf[page_number - 1]
-                page.set_rotation(0)
-                if not valid_pdf_bbox(list(bounds), page.rect.width, page.rect.height):
-                    return None
-                box = fitz.Rect(bounds)
-                original = str(page.get_text(clip=box)).strip()
-                if native is not None and original:
-                    # A clip can contain only the tail of a word printed in another cell.
-                    # Keep a blank only when every intersecting word belongs to its own original cell.
-                    words = [(fitz.Rect(w[:4]), w[4]) for w in page.get_text("words") if box.intersects(fitz.Rect(w[:4]))]
-                    outside = [(rect, text) for rect, text in words if not box.contains((rect.tl + rect.br) / 2)]
-                    if outside:
-                        if len(outside) != len(words):
-                            return None
-                        for rect, text in outside:
-                            center = (rect.tl + rect.br) / 2
-                            if not any(
-                                number == page_number and value and fitz.Rect(area).contains(center) and text in "".join(value.split()) for (number, area), (_, value) in self._native_pdf_cells.items()
-                            ):
-                                # A word can span several tightly spaced fields. Only presence may use a
-                                # directly matching clip without a complete scalar or an adjacent owner.
-                                if not presence_only or original != str(self.workbook[loc.sheet][loc.cell].value).strip():
-                                    return None
-                                break
-                        else:
-                            original = ""
+            page = self.doc.printed_page(page_number)
+            if page is None or not valid_pdf_bbox(list(bounds), page.rect.width, page.rect.height):
+                return None
+            box = fitz.Rect(bounds)
+            covered: list[fitz.Rect] = []
+            original = page.text(box, obscured=covered).strip()
+            if covered:
+                return None
+            if native is not None and original:
+                # A clip can contain only the tail of a word printed in another cell.
+                # Keep a blank only when every intersecting word belongs to its own original cell.
+                words = [(fitz.Rect(w[:4]), w[4]) for w in page.words if box.intersects(fitz.Rect(w[:4]))]
+                outside = [(rect, text) for rect, text in words if not box.contains((rect.tl + rect.br) / 2)]
+                if outside:
+                    if len(outside) != len(words):
+                        return None
+                    for rect, text in outside:
+                        center = (rect.tl + rect.br) / 2
+                        if not any(
+                            number == page_number and value and fitz.Rect(area).contains(center) and text in "".join(value.split()) for (number, area), (_, value) in self._native_pdf_cells.items()
+                        ):
+                            # A word can span several tightly spaced fields. Only presence may use a
+                            # directly matching clip without a complete scalar or an adjacent owner.
+                            if not presence_only or original != str(self.workbook[loc.sheet][loc.cell].value).strip():
+                                return None
+                            break
+                    else:
+                        original = ""
             # A grid can omit printed text. Bind the exact clip when it contradicts a blank grid cell.
             if native is not None and not original:
                 locator = native[0]
@@ -2945,24 +2948,6 @@ class CarrierWorkbook:
         sources = tuple(dict.fromkeys(searched))
         return replace(best, scope=ReadScope(total=len(sources), checked=len(sources), searched_sources=sources))
 
-    def observe_checkbox(
-        self,
-        options: Sequence[str],
-        *,
-        cell_texts: Sequence[tuple[str, EvidenceSource]] = (),
-        visual_reading: VisualReading | None = None,
-        visual_field_map: Mapping[str, str] | None = None,
-    ) -> tuple[dict[str, RawFact[bool]], ReadScope]:
-        translated_cells = tuple((text, self.translate_source(src)) for text, src in cell_texts)
-        facts, scope = observe_checkbox(
-            options,
-            file_version_id=self.file_version_id,
-            cell_texts=translated_cells,
-            visual_reading=visual_reading,
-            visual_field_map=visual_field_map or {},
-        )
-        return {opt: self.translate_fact(fact) for opt, fact in facts.items()}, self.translate_scope(scope)
-
     def prepared_evidence(self, proof: ClauseProof, *, extra_diagnostics: Sequence[EvidenceDiagnostic] = ()) -> AuditEvidence | None:
         sources = proof.cited_sources()
         kinds = {s.kind for s in sources}
@@ -3029,11 +3014,19 @@ def open_carrier_workbook(
 
         if suffix == "pdf":
             run = active_clause.get()
-            readable, scans = readable_pdf(doc.path, version=doc.file_version_id) if run and run.collect_images else (str(doc.path), Manifest())
-            # Related documents can be read by a separate, located visual observation.
-            target = bool(run and run.collect_images and run.target == doc.file_version_id)
-            cache_key = ("carrier_pdf_conversion", str(doc_type), readable, target)
-            receipt_key = ("carrier_pdf_conversion_receipt", str(doc_type), readable, target)
+            # Table searches bind the page transcript separately from their optical field receipts.
+            target = bool(run and run.target == doc.file_version_id)
+            search = run.table_search if run else None
+            if not target and isinstance(search, ManualComparison):
+                search = None  # The related page is read through its own located optical fields.
+            bind = bool(search or (run and run.collect_images))
+            readable, scans = readable_pdf(doc.path, version=doc.file_version_id, bind_tables=True) if bind else (str(doc.path), Manifest())
+            # A single verified selection suffices. Absence still requires every page.
+            existential = isinstance(search, StageSelection)
+            complete = bind and not existential and (target or search is not None)
+            unread_pages = tuple(unread_scan_pages(readable, scans)) if existential else ()
+            cache_key = ("carrier_pdf_conversion", str(doc_type), readable, complete)
+            receipt_key = ("carrier_pdf_conversion_receipt", str(doc_type), readable, complete)
             cached_bytes = doc.read_cache.get(cache_key)
             cached_receipt = doc.read_cache.get(receipt_key)
             if cached_bytes is not None and cached_receipt is not None:
@@ -3041,14 +3034,14 @@ def open_carrier_workbook(
                 stream = io.BytesIO(cached_bytes)
                 wb = ExcelLoader.load_workbook(stream)
                 setattr(wb, "_ppap_source_bytes", cached_bytes)
-                carrier = CarrierWorkbook(doc=doc, workbook=wb, source_format="pdf", scans=scans, conversion_artifact=cached_artifact)
+                carrier = CarrierWorkbook(doc=doc, workbook=wb, source_format="pdf", scans=scans, unread_pages=unread_pages, conversion_artifact=cached_artifact)
                 carrier._owned_books.append(wb)
                 yield carrier
                 return
 
-            if target and (unread := unread_scan_pages(readable, scans)):
+            if complete and (unread := unread_scan_pages(readable, scans)):
                 reason = f"第{page_span(unread)}页扫描内容未读清，请核实原页。"
-                carrier = CarrierWorkbook(doc=doc, workbook=None, source_format="pdf", scans=scans, issue=CarrierOpenIssue(kind="unable", reason=reason))
+                carrier = CarrierWorkbook(doc=doc, workbook=None, source_format="pdf", scans=scans, unread_pages=tuple(unread), issue=CarrierOpenIssue(kind="unable", reason=reason))
                 yield carrier
                 return
             try:
@@ -3079,7 +3072,7 @@ def open_carrier_workbook(
             sanitized_artifact = artifact.model_copy(update={"xlsx_path": None, "temp_files": []})
             doc.read_cache[cache_key] = xlsx_bytes
             doc.read_cache[receipt_key] = sanitized_artifact.model_dump_json().encode()
-            carrier = CarrierWorkbook(doc=doc, workbook=wb, source_format="pdf", scans=scans, conversion_artifact=sanitized_artifact)
+            carrier = CarrierWorkbook(doc=doc, workbook=wb, source_format="pdf", scans=scans, unread_pages=unread_pages, conversion_artifact=sanitized_artifact)
             carrier._owned_books.append(wb)
             yield carrier
             return
@@ -3195,6 +3188,9 @@ def open_related_carriers(
                 rel_carrier = stack.enter_context(open_carrier_workbook(rel_doc, doc_type=doc_type))
             except UnreadableOriginal as exc:
                 raise UnreadableOriginal("本轮冻结关联资料无法读取，不能完成本项核对。", None) from exc
+            if rel_carrier.issue and rel_carrier.unread_pages:
+                yield (), pending((item,), rel_carrier.issue.reason)
+                return
             if rel_carrier.issue is not None or rel_carrier.workbook is None:
                 raise UnreadableOriginal("本轮冻结关联资料无法读取，不能完成本项核对。", None)
             if unidentified and identifies is not None and not identifies(rel_carrier):
@@ -3404,6 +3400,7 @@ def undetermined_unread(
     sources: Sequence[EvidenceSource] = (),
     merge_scope: MergeScope = "clause",
     structural: bool = False,
+    failure: ReadFailure | None = None,
 ) -> Undetermined:
     translated = tuple(dict.fromkeys(carrier.translate_source(s, unread=True) for s in sources))
     return Undetermined(
@@ -3414,6 +3411,7 @@ def undetermined_unread(
             reason=reason,
             sources=translated,
             structural=structural,
+            failure=failure,
         )
     )
 

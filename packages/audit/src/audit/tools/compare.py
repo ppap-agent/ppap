@@ -5,7 +5,9 @@ import unicodedata
 from collections.abc import Callable, Collection, Hashable, Iterable, Iterator
 from typing import TypeVar
 
-from audit.models import Artifact, _Text
+from openpyxl.utils.cell import coordinate_to_tuple
+
+from audit.models import Artifact, ExcelRange, Locator, _Text
 
 _ASCII_WIDTH = str.maketrans({c: c - 0xFEE0 for c in range(0xFF01, 0xFF5F)})
 
@@ -68,13 +70,50 @@ def inline_field_value(text: str, label: FieldLabel) -> str | None:
     return values.pop() if len(values) == 1 else None
 
 
+_PART_AND_LEVEL = re.compile(r"^零件号\s*[/／]\s*最新更改水平[:：\s]+")
+_PART_FIELD = re.compile(
+    r"^(?:(?:图纸件号|客户零件号|产品件号|零件号|零件编号|件号|物料编号|图号|图纸编号)\s*(?:[/／]\s*)?)?"
+    r"(?:(?:(?:customer|cust\.?)\s+)?(?:part|dwg|drawing)\s*(?:no\.?|number))?[:：\s]+",
+    re.IGNORECASE,
+)
+
+
+def split_part_level(value: str) -> tuple[str, str] | None:
+    """Use only for a field explicitly labelled as part number and change level."""
+    fields = [field.strip() for field in re.split(r"[/／]", value)]
+    return (fields[0], fields[1]) if len(fields) == 2 and all(fields) else None
+
+
+def part_number_field(locator: Locator, original: str) -> str:
+    """Only a named compound field can join several physical cells into one part identity."""
+    if not isinstance(locator, ExcelRange):
+        return original
+    cells = [text.strip() for text in original.split("\0") if text.strip()]
+    if len(cells) <= 1:
+        return "".join(cells)
+    r1, c1 = coordinate_to_tuple(locator.start)
+    r2, c2 = coordinate_to_tuple(locator.end)
+    heading = compact(cells[0])
+    if heading == "零件号/最新更改水平" and len(cells) == 2 and (r1 == r2 or c1 == c2):
+        return " ".join(cells)
+    if r1 == r2 and heading.startswith("客户零件号") and _PART_FIELD.fullmatch(cells[0] + " "):
+        return " ".join(cells)
+    return ""
+
+
 def part_number_in_excerpt(part_number: str | None, excerpt: str) -> bool:
-    """Match a complete part field, including bilingual title blocks and layout spaces."""
+    """Compare whole part fields. Only a combined heading authorizes a separate change level."""
     if not part_number:
         return False
     wanted = "".join(part_number.split())
-    label = r"^(?:(?:图纸件号|客户零件号|产品件号|零件号|件号|物料编号|图号|图纸编号)\s*)?(?:(?:part|dwg|drawing)\s*(?:no\.?|number))?[:：\s]+"
-    return any(wanted == "".join(re.sub(label, "", cell.strip(), flags=re.IGNORECASE).split()) for cell in excerpt.split("\0"))
+    field = excerpt.strip()
+    if match := _PART_AND_LEVEL.match(field):
+        value = field[match.end() :]
+        if "/" in value or "／" in value:
+            pair = split_part_level(value)
+            return pair is not None and wanted == "".join(pair[0].split())
+        return wanted == "".join(value.split())
+    return wanted == "".join(_PART_FIELD.sub("", field).split())
 
 
 def label_key(value: object) -> str:

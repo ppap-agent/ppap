@@ -2,8 +2,10 @@
 
 import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from io import BytesIO
+from time import monotonic, sleep
 
 import pytest
 from openpyxl import Workbook
@@ -48,6 +50,17 @@ class Admission:
 
     def accept(self):
         return self.audit_round(self.store, self.alice, self.files)
+
+    def checkpoints(self, job):
+        from agent.mapping import spec_from_work
+        from audit.audits import DEEP_PROTOCOL_REVISION
+        from worker.audit_checkpoints import AuditCheckpoints
+
+        payload = job.payload
+        work = self.store.round_work(job.round_id)
+        spec = spec_from_work(work, payload["executor"], payload["executor_revision"], DEEP_PROTOCOL_REVISION, checker_snapshot_digest=payload["checker_snapshot_digest"])
+        spec = spec.model_copy(update={"attempt": job.attempt, "job_id": job.id, "model_identity": payload["model_identity"]})
+        return AuditCheckpoints(self.store.settings, spec)
 
     def confirm(self, task_id, request_id=None):
         """Confirm the task again: a new confirmation, or a replay of `request_id`."""
@@ -227,30 +240,77 @@ def test_all_audits_reject_expired_renewal_progress_and_completion(admission, bo
     assert a.store.get_round(source["id"])["result_attempt"] == second.attempt
 
 
-@pytest.mark.parametrize("operation", ["renew", "complete"])
-def test_waiting_audit_cannot_use_old_transaction_time_to_revive_lease(admission, operation):
-    from concurrent.futures import ThreadPoolExecutor
-    from time import monotonic, sleep
+def _wait_for_lock(holder, observer):
+    deadline = monotonic() + 3
+    while not observer.execute("SELECT 1 FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", (holder.info.backend_pid,)).fetchone():
+        assert monotonic() < deadline, "audit did not reach the held row lock"
+        sleep(0.01)
 
+
+@pytest.mark.parametrize("operation", ["claim", "renew"])
+def test_audit_lease_starts_after_lock_wait(admission, operation):
+    store = admission.store
+    audit = admission.accept()
+    with ThreadPoolExecutor(max_workers=1) as pool, store._conn() as holder, store._conn() as observer:
+        holder.autocommit = False
+        if operation == "claim":
+            holder.execute("SELECT id FROM product.audit_rounds WHERE id=%s FOR UPDATE", (audit["id"],))
+            future = pool.submit(store.claim_job, "waiting-worker")
+        else:
+            claimed = store.claim_job("waiting-worker")
+            holder.execute("SELECT id FROM engine.jobs WHERE id=%s FOR SHARE", (claimed.id,))
+            future = pool.submit(store.renew_job_lease, claimed, "waiting-worker")
+        _wait_for_lock(holder, observer)
+        earliest = holder.execute("SELECT clock_timestamp() + interval '30 seconds'").fetchone()[0]
+        holder.commit()
+        assert future.result(timeout=3)
+        lease_until = observer.execute("SELECT lease_until FROM engine.jobs WHERE kind='audit' AND audit_round_id=%s", (audit["id"],)).fetchone()[0]
+        assert lease_until >= earliest
+
+
+@pytest.mark.parametrize("operation", ["renew", "complete", "checkpoint", "reserve", "progress"])
+def test_waiting_audit_cannot_use_old_transaction_time_to_revive_lease(admission, operation):
     a = admission
     a.accept()
     claimed = a.store.claim_job("waiting-worker")
+    checkpoints = a.checkpoints(claimed)
+    if operation == "reserve":
+        checkpoints.begin(uuid.uuid4())
+        request_id = str(uuid.uuid4())
+        checkpoints.reserve("retry", request_id)
+        checkpoints.settle(request_id, {"not_sent": True})
     with ThreadPoolExecutor(max_workers=1) as pool, a.store._conn() as holder, a.store._conn() as observer:
         holder.autocommit = False
         holder.execute("UPDATE engine.jobs SET lease_until=clock_timestamp()+interval '1 second' WHERE id=%s", (claimed.id,))
-        if operation == "renew":
-            future = pool.submit(a.store.renew_job_lease, claimed, "waiting-worker")
+        # A conflicting lock need not write a newer row version.
+        holder.commit()
+        if operation == "checkpoint":
+            holder.execute("SELECT id FROM engine.jobs WHERE id=%s FOR NO KEY UPDATE", (claimed.id,))
+            future = pool.submit(checkpoints.check_active)
+        elif operation == "reserve":
+            holder.execute("SELECT slot FROM engine.audit_checkpoints WHERE job_id=%s AND slot='model:retry' FOR SHARE", (claimed.id,))
+            future = pool.submit(checkpoints.reserve, "retry", str(uuid.uuid4()))
+        elif operation == "progress":
+            holder.execute("SELECT id FROM engine.attempts WHERE job_id=%s FOR SHARE", (claimed.id,))
+            future = pool.submit(a.store.audit_progress, claimed, "waiting-worker", {"step": "too late"})
         else:
-            future = pool.submit(a.store.complete_job, claimed, "waiting-worker", {"findings": [], "coverage": {}}, "failed")
-        deadline = monotonic() + 3
-        while not observer.execute("SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%%UPDATE engine.jobs%%'").fetchone():
-            assert monotonic() < deadline, "audit did not reach the held row lock"
-            sleep(0.01)
+            holder.execute("SELECT id FROM engine.jobs WHERE id=%s FOR SHARE", (claimed.id,))
+            if operation == "renew":
+                future = pool.submit(a.store.renew_job_lease, claimed, "waiting-worker")
+            else:
+                future = pool.submit(a.store.complete_job, claimed, "waiting-worker", {"findings": [], "coverage": {}}, "failed")
+        _wait_for_lock(holder, observer)
         # The blocked transaction has started before its lease expires. Its
         # statement must compare wall-clock time again after it gets the lock.
         holder.execute("SELECT pg_sleep(1.05)")
         holder.commit()
-        assert future.result(timeout=3) is False
+        if operation in {"checkpoint", "reserve"}:
+            with pytest.raises(ValueError, match="audit_execution_not_current"):
+                future.result(timeout=3)
+            if operation == "reserve":
+                assert observer.execute("SELECT state FROM engine.audit_checkpoints WHERE job_id=%s AND slot='model:retry'", (claimed.id,)).fetchone() == ("not_sent",)
+        else:
+            assert future.result(timeout=3) is False
 
 
 def test_related_releases_are_frozen_with_the_target(auth_store_factory, audit_round):
@@ -279,24 +339,19 @@ def test_related_releases_are_frozen_with_the_target(auth_store_factory, audit_r
     assert suites.read_snapshot(accepted["id"], principal.tenant_id).to_dict() == frozen.to_dict()
 
 
-def test_audit_resume_between_replicas_fences_steps_and_late_receipts(admission):
+@pytest.mark.parametrize("finalized", [True, False], ids=["sealed-bundle", "interrupted-review"])
+def test_audit_resume_between_replicas_fences_steps_and_late_receipts(admission, finalized):
     from agent.client import DeepError
     from agent.core_program import AuditJobSpec
-    from agent.mapping import spec_from_work
-    from audit.audits import DEEP_PROTOCOL_REVISION
-    from worker.audit_checkpoints import AuditCheckpoints
+    from agent.execution.checkpoints import ReceiptUnknown
 
     store = admission.store
     audit = admission.accept()
-    work = store.round_work(audit["id"])
     execution_id = AuditJobSpec.from_snapshot(admission.snapshot(audit["id"])).execution_id
 
     def replica(worker):
         job = store.claim_job(worker)
-        payload = job.payload
-        spec = spec_from_work(work, payload["executor"], payload["executor_revision"], DEEP_PROTOCOL_REVISION, checker_snapshot_digest=payload["checker_snapshot_digest"])
-        spec = spec.model_copy(update={"attempt": job.attempt, "job_id": job.id, "model_identity": payload["model_identity"]})
-        return job, AuditCheckpoints(store.settings, spec)
+        return job, admission.checkpoints(job)
 
     first, old = replica("replica-one")
     audit_at = old.begin(execution_id)
@@ -325,18 +380,29 @@ def test_audit_resume_between_replicas_fences_steps_and_late_receipts(admission)
         old.reserve("late-dispatch", str(uuid.uuid4()))
     assert current.reserve("pending", str(uuid.uuid4())) == receipt
     assert current.usage() == {"usage_known": True, "completed_requests": 1, "input_tokens": 15, "output_tokens": 12}
-    # A failed optional review can leave usage unknown after the final result
-    # has been saved. A replacement worker may commit it without another POST.
+    # A failed optional review can leave usage unknown before or after sealing.
+    for i in range(1, 5):
+        current.save(f"check:0:{i}", {"clause_id": f"R{i + 1}"})
     assert current.reserve("pending-final", str(uuid.uuid4())) is None
-    current.save("final", {"round": audit["id"]})
+    if finalized:
+        current.save("final", {"round": audit["id"]})
     with store._conn() as conn:
         conn.execute("UPDATE engine.jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=%s", (second.id,))
     third, commit = replica("replica-three")
     assert commit.begin(execution_id) == audit_at
-    assert commit.load("final") == {"round": audit["id"]}
+    if finalized:
+        assert commit.load("final") == {"round": audit["id"]}
+    else:
+        assert commit.load("final") is None
+        assert [commit.load(f"check:0:{i}")["clause_id"] for i in range(5)] == [f"R{i}" for i in range(1, 6)]
+        with pytest.raises(ReceiptUnknown):
+            commit.load("review:0")
+        with pytest.raises(ReceiptUnknown):
+            commit.save("review:0", {"state": "completed"})
     assert not commit.usage()["usage_known"]
-    with pytest.raises(ValueError, match="audit_execution_already_completed"):
-        commit.reserve("new-call", str(uuid.uuid4()))
+    for key in ("pending-final", "new-call"):
+        with pytest.raises(ValueError):
+            commit.reserve(key, str(uuid.uuid4()))
     assert store.complete_job(third, "replica-three", {"findings": [], "coverage": {}}, "failed")
     with store._conn() as conn:
         assert not conn.execute("SELECT 1 FROM engine.audit_checkpoints WHERE job_id = %s AND payload IS NOT NULL", (first.id,)).fetchone()

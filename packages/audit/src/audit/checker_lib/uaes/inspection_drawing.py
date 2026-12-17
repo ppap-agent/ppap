@@ -18,7 +18,10 @@ from audit.tools.visual import transcribe, visual_frame
 
 class _Entry(ModelObservation):
     index: str
+    cavity: str | None
     requirement: str | None
+    geometry: str | None
+    datum: str | None
     bbox: list[int]
 
 
@@ -37,10 +40,18 @@ class _RevisionPage(_Page):
 
 
 @dataclass(frozen=True)
+class DrawingMark:
+    source: EvidenceSource
+    requirement: Read[str] | Unread
+    geometry: str | None
+    datum: str | None
+
+
+@dataclass(frozen=True)
 class Drawing:
     part: str
     name: str
-    entries: dict[str, Read[str] | Unread]
+    entries: dict[str, dict[str | None, DrawingMark]]
     subjects: tuple[EvidenceSource, ...]
     pages: tuple[EvidenceSource, ...]
     revisions: tuple[str, ...]
@@ -49,8 +60,11 @@ class Drawing:
 _PROMPT = (
     "只抄录这张气泡工程图纸中明确写出的内容，不判审核结果。drawing表示确为带圈号或引出线定位的尺寸工程图；目录、索引表或引用不是原图。"
     "part只抄标题栏“零件号/物料编号”栏，drawing_number只抄标题栏“图号/DWG No.”栏，两栏各抄各的、不互相代填；标题栏没有该栏填null，有该栏但看不清填空字符串；"
-    "首次用于、材料、所属图纸、参考图纸等其他栏和文件名都不抄。name只抄标题栏的零件名；subject_bbox圈住这些栏。每个气泡摘录其编号及本号对应的全部尺寸要求原文，含名义尺寸、上下公差、形位公差及基准。"
-    "辨识不全或图中另有通用公差、单位、基准未能唯一归到该项时，requirement为null。不得计算、公差补全或改写。bbox圈编号和它指向的标注。"
+    "首次用于、材料、所属图纸、参考图纸等其他栏和文件名都不抄。name只抄标题栏的零件名；subject_bbox圈住这些栏。"
+    "逐个抄录气泡编号index及其尺寸要求。若同号分穴标注，每穴单列一条，cavity只抄明示的穴号，不从排列推断。"
+    "requirement照录名义尺寸、上下公差与单位。geometry照录形位公差符号和公差值，datum照录对应基准，保留顺序和分隔符。"
+    "cavity、geometry、datum没有相应标注填null，有标注但不清或归属不明填空字符串。尺寸辨识不全或通用公差、单位未能唯一归到该项时，requirement为null。"
+    "不得计算、公差补全或改写。bbox圈编号和它指向的全部标注。"
     "坐标均为此页0–1000；只有整页清楚、全部图纸标注确实查完，才可写fully_examined=true。不要只看能读的标注。"
 )
 
@@ -78,7 +92,7 @@ def numbered_drawing(original: Original, sheet: str | None, record, *, read_revi
         prompt = _PROMPT
         if read_revision:
             prompt += "drawing_revision只抄图纸标题栏中当前的图纸版次，并将其纳入subject_bbox。不能用表单版本、日期或历史更改记录代替，没有或读不清填null。"
-        entries: dict[str, Read[str] | Unread] = {}
+        entries: dict[str, dict[str | None, DrawingMark]] = {}
         for page in pages:
             dpi = min(180, max(36, int(2400 * 72 / max(page.rect.width, page.rect.height))))
             image = page.get_pixmap(dpi=dpi).tobytes("png")
@@ -119,9 +133,16 @@ def numbered_drawing(original: Original, sheet: str | None, record, *, read_revi
             names.add(facts.name.strip())
             for entry in facts.entries:
                 index = entry.index.strip()
-                if not _box(entry.bbox) or not index or index in entries or not (source := witness(entry.bbox, f"{entry.index}：{entry.requirement or '不清'}")):
+                cavity = entry.cavity.strip() if entry.cavity is not None else None
+                marks = entries.setdefault(index, {})
+                lines = [f"{index}：{entry.requirement or '不清'}"]
+                for label, value in (("穴号", cavity), ("形位公差", entry.geometry), ("基准", entry.datum)):
+                    if value is not None:
+                        lines.append(f"{label}：{value or '不清'}")
+                if not _box(entry.bbox) or not index or cavity in marks or not (source := witness(entry.bbox, "\n".join(lines))):
                     return None
-                entries[index] = Read(entry.requirement, source, inline_label=index) if entry.requirement else Unread("气泡标注的尺寸要求未能完整读出", source)
+                requirement = Read(entry.requirement, source, inline_label=index) if entry.requirement else Unread("气泡标注的尺寸要求未能完整读出", source)
+                marks[cavity] = DrawingMark(source, requirement, entry.geometry, entry.datum)
             if not (page_read := witness([0, 0, 1000, 1000], f"已读完整图页；有{len(facts.entries)}个编号")):
                 return None
             pages_read.append(page_read)

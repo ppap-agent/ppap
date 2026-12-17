@@ -2,8 +2,11 @@
 
 import re
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 
+import fitz
+from documents.contracts.physical import PdfCellRegions
+from documents.files.printed import printed_text
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.contracts import EvidenceSource
@@ -12,7 +15,9 @@ from audit.models import PdfPage
 from audit.proofs import CellSearch, FormFields, HistoryDate, NonEmptyExpect, ReadScope, WrittenValue
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
 from audit.tools.carrier_proofs import CarrierWorkbook, CellValues, open_carrier_workbook
+from audit.tools.compare import compact
 from audit.tools.layout_extractors import WorksheetFacts
+from audit.tools.row_fields import header_rows
 from audit.tools.scan_transcription import same_text
 
 TEST_REPORT = partial(open_carrier_workbook, doc_type=PpapDocumentType.DPVR)
@@ -52,6 +57,64 @@ FIXTURE_REPORT_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+def _margin_title(carrier: CarrierWorkbook, page: int, regions: PdfCellRegions, sheet: int) -> str:
+    """A printed title can sit above the top border, outside the converted grid."""
+    if not page or carrier.scans.page(page):
+        return ""
+    with fitz.open(carrier.doc.path) as pdf:
+        original = pdf[page - 1]
+        top = min((fitz.Rect(box) * original.rotation_matrix).y0 for number, box in regions[sheet].values() if number == page)
+        above = fitz.Rect(0, 0, original.rect.width, top) * original.derotation_matrix
+        return compact(printed_text(original, above))
+
+
+def fixture_header_sheets(
+    carrier: CarrierWorkbook,
+    part: Literal["检具清单", "检具认可报告"],
+    fields: tuple[str, ...],
+    *,
+    rows: int,
+    cols: int,
+) -> list[Worksheet]:
+    """Bind one printed form at a time. A converted worksheet name may belong to a preceding page."""
+    assert carrier.workbook is not None
+    pdf = carrier.conversion_artifact
+    found = []
+    for index, sheet in enumerate(carrier.workbook):
+        if carrier.source_format != "pdf" and "指南" in sheet.title:
+            continue
+        regions = pdf.cell_regions.get(index, {}) if pdf else {}
+        pages: dict[int, dict[tuple[int, int], str]] = {}
+        for row in sheet.iter_rows(max_row=min(sheet.max_row, rows), max_col=min(sheet.max_column, cols)):
+            for cell in row:
+                if cell.value is None:
+                    continue
+                if regions and cell.coordinate not in regions:
+                    continue
+                page = regions[cell.coordinate][0] if regions else 0
+                pages.setdefault(page, {})[cell.row, cell.column] = compact(cell.value)
+        for page, cells in pages.items():
+            if pdf and "指南" in pdf.page_sections.get(page, ""):
+                continue
+            guides = {r for (r, _), text in cells.items() if "指南" in text}
+            if any(r in guides and part in text for (r, _), text in cells.items()):
+                continue
+            if part == "检具清单":
+                if not any(header_rows(cells, {field: (field,) for field in fields}, require=fields)):
+                    continue
+            else:
+                missing = {field for field in fields if not any(field in text for text in cells.values())}
+                if missing:
+                    if missing != {part} or not pdf:
+                        continue
+                    title = _margin_title(carrier, page, pdf.cell_regions, index)
+                    if part not in title or "指南" in title:
+                        continue
+            found.append(sheet)
+            break
+    return found
+
+
 def fixture_title(customer: str) -> CellSearch:
     return CellSearch(customer, "检具清单标题", "“项目检具清单”前须紧接车型代号（1至5个英文字母加1至4位数字）", re.compile(r"[A-Za-z]{1,5}[0-9]{1,4}项目检具清单"))
 
@@ -76,7 +139,7 @@ def _scanned_title(carrier: CarrierWorkbook, area: EvidenceSource) -> Read[str] 
                     found.append((r, c, match.group(), text[: match.start()] + text[match.end() :]))
         return found[0] if len(found) == 1 else None
 
-    a, b = ((table.columns, *table.rows[:11]) for reading in page.pair.readings for table in reading.tables)
+    a, b = ((table.columns, *table.rows[:11]) for reading in page.readings for table in reading.tables)
     left, right = title(a), title(b)
     if left is None or left != right:
         return None

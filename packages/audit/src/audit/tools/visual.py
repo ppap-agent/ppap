@@ -21,7 +21,7 @@ from audit.fact_questions import BooleanFactEvaluation, FactQuestion
 from audit.models import ExcelRange, FileSpan, Locator, ModelObservation, PdfPage, public_locator
 from audit.proofs import ClauseProof, ImageReading, OpticalField, ReadFailure, ReadScope, ScopeDefect, Undetermined, UnreadGap
 from audit.tools.audit_ir import Read, Unread
-from audit.tools.read import evidence_source, retain_source
+from audit.tools.read import evidence_source
 
 Presence: TypeAlias = Literal["present", "absent", "unreadable", "unknown"]
 
@@ -249,22 +249,23 @@ def transcribe(
         return observe_image(prompt + "\n" + output_correction)
 
 
-def read_detail(image: bytes, prompt: str, schema: type[_Reading], frame: EvidenceSource) -> _Reading | ReadFailure:
+def read_detail(image: bytes, prompt: str, schema: type[_Reading], frame: EvidenceSource, *, context: tuple[bytes, EvidenceSource] | None = None) -> _Reading | ReadFailure:
     """Keep the other observations when a local follow-up fails."""
     from documents.ai import AIError
 
+    frames = (frame, context[1]) if context else (frame,)
     run = active_clause.get()
     if run and run.supplied is not None and len(run.image_readings) < len(run.supplied.image_readings):
         stored = run.supplied.image_readings[len(run.image_readings)]
-        if stored.failure and stored.operation == schema.__name__ and stored.frames == (frame,) and not stored.facts:
+        if stored.failure and stored.operation == schema.__name__ and stored.frames == frames and not stored.facts:
             run.image_readings.append(stored)
             return stored.failure
     try:
-        return transcribe([image], prompt, schema, frames=(frame,))
+        return transcribe([image, context[0]] if context else [image], prompt, schema, frames=frames)
     except AIError as exc:
         failure = ReadFailure.from_code(exc.code)
         if run:
-            run.image_readings.append(ImageReading(operation=schema.__name__, frames=(frame,), facts={}, failure=failure))
+            run.image_readings.append(ImageReading(operation=schema.__name__, frames=frames, facts={}, failure=failure))
         return failure
 
 
@@ -326,7 +327,7 @@ def observe(
     from audit.engine.checkers.pdf_presence import read_pdf_presence
     from audit.engine.checkers.visual_facts import read_original_pdf_visual_facts
 
-    sources: list[EvidenceSource] = []
+    sources: dict[EvidenceSource, None] = {}
     observations: list[VisualObservation] = []
     if cache is None:
         cache = {}
@@ -340,7 +341,7 @@ def observe(
             return
         if witness is not None:
             witness(locator, value, version, visual=visual)
-        retain_source(sources, source)
+        sources[source] = None
         if visual and isinstance(field, str) and isinstance(coverage, str) and has_observation:
             observations.append(VisualObservation(field, coverage, observed_value, source))
 
@@ -354,10 +355,10 @@ def observe(
             else:
                 values = read_original_visual_facts(original, fields, observe_at, operation=operation, cache=cache, existential_fields=frozenset(existential_fields), region=region)
         except VisualFactsUnavailable as exc:
-            return VisualReading(dict.fromkeys(fields), frozenset(unreadable), tuple(sources), str(exc), tuple(item for item in observations if item.source in sources))
+            return VisualReading(dict.fromkeys(fields), frozenset(unreadable), tuple(sources), str(exc), tuple(observations))
         except Exception as exc:
             raise VisualReadError(exc, tuple(sources)) from exc
-    return VisualReading(values, frozenset(name for name in unreadable if values.get(name) is None), tuple(sources), observations=tuple(item for item in observations if item.source in sources))
+    return VisualReading(values, frozenset(name for name in unreadable if values.get(name) is None), tuple(sources), observations=tuple(observations))
 
 
 class OpticalReads:

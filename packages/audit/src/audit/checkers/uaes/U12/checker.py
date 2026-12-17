@@ -33,6 +33,11 @@ def required_record_fields() -> None:
     return None
 
 
-@clause("SCL:3", title="特殊特性与图纸、PGQP1三方一致", formats=FORMATS, obligations=FeatureMatching(names=NAMES, ordinary=frozenset(ORDINARY), levels=MappingProxyType(LEVEL)))
+@clause(
+    "SCL:3",
+    title="特殊特性与图纸、PGQP1三方一致",
+    formats=FORMATS,
+    obligations=FeatureMatching(names=NAMES, ordinary=frozenset(ORDINARY), levels=MappingProxyType(LEVEL), direction="both", exempt_unmatched_process=True),
+)
 def reciprocal_coverage() -> None:
     return None

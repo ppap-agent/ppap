@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 import fitz
+from documents.files.printed import PrintedPage, printed_table
 from documents.pdf.observations import native_form_text
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.units import pixels_to_EMU, points_to_pixels
@@ -62,15 +63,15 @@ RATING_REQUIRED = NonEmptyExpect(blank_tokens=NA_BLANK)
 DEFAULT_BLANK = ("none", "nan")
 
 PFMEA_FIELDS = {
-    "公司名称": (("公司名称", "公司名称：", "公司名称:"), 16),
-    "车型项目": (("车型项目", "车型项目：", "车型项目:"), 16),
-    "零件名称": (("零件名称", "零件名称：", "零件名称:"), 16),
-    "零件号": (("零件号", "零件号：", "零件号:"), 16),
-    "制造地址": (("制造地址", "制造地址：", "制造地址:"), 16),
-    "代码": (("代码", "代码：", "代码:"), 16),
-    "PFMEA开始日期": (("PFMEA开始日期", "PFMEA开始日期：", "PFMEA开始日期:", "pfmea开始日期"), 16),
-    "PFMEA修订日期": (("PFMEA修订日期", "PFMEA修订日期：", "PFMEA修订日期:", "pfmea修订日期"), 16),
-    "跨职能团队": (("跨职能团队", "跨职能团队：", "跨职能团队:"), 16),
+    "公司名称": (("公司名称", "公司名称：", "公司名称:"), None),
+    "车型项目": (("车型项目", "车型项目：", "车型项目:"), None),
+    "零件名称": (("零件名称", "零件名称：", "零件名称:"), None),
+    "零件号": (("零件号", "零件号：", "零件号:"), None),
+    "制造地址": (("制造地址", "制造地址：", "制造地址:"), None),
+    "代码": (("代码", "代码：", "代码:"), None),
+    "PFMEA开始日期": (("PFMEA开始日期", "PFMEA开始日期：", "PFMEA开始日期:", "pfmea开始日期"), None),
+    "PFMEA修订日期": (("PFMEA修订日期", "PFMEA修订日期：", "PFMEA修订日期:", "pfmea修订日期"), None),
+    "跨职能团队": (("跨职能团队", "跨职能团队：", "跨职能团队:"), None),
 }
 
 PFMEA_COLUMNS = {
@@ -131,7 +132,7 @@ FLOW_COLUMNS = {
 
 SPECIAL_FIELDS = {"零件名称": (("零件名称",), 4), "零件号": (("零件号", "零件编号"), 3), "供应商名称": (("供应商名称",), 6), "供应商编码": (("供应商编码",), 3)}
 
-SPECIAL_COLUMNS = {
+SPECIAL_COLUMNS_REQUIRED = {
     "过程/流程步骤": ("过程/流程步骤", "过程步骤", "工序/流程步骤"),
     "部件(来料检时涉及)": ("部件(来料检时涉及)", "部件（来料检时涉及）"),
     "客户要求/功能要求": ("客户要求/功能要求",),
@@ -150,20 +151,12 @@ SPECIAL_COLUMNS = {
     "SPC监控": ("SPC监控",),
     "SPC线上管理计划时间": ("SPC线上管理计划时间",),
     "说明（关键要求/操作参数等）": ("说明（关键要求/操作参数等）", "说明(关键要求/操作参数等)"),
+}
+
+SPECIAL_COLUMNS = {
+    **SPECIAL_COLUMNS_REQUIRED,
     "现有管理方式风险评估": ("现有管理方式风险评估", "现有管理方式风险"),
     "高风险管理项预防措施": ("高风险管理项预防措施",),
-    "序号": ("序号",),
-    "零件编号": ("零件编号", "零件号", "零件\n编号"),
-    "零件名称": ("零件名称", "零件\n名称"),
-    "特性分类": ("特性分类",),
-    "特性描述": ("特性描述",),
-    "特性值": ("特性值",),
-    "特性类别": ("特殊特性类别", "特性类别"),
-    "特殊特性种类": ("特殊特性种类",),
-    "控制方法（制造过程）": ("控制方法（制造过程）", "控制方法(制造过程)", "控制方法"),
-    "防错方案描述": ("防错方案描述",),
-    "频次": ("频次", "频率"),
-    "样本数": ("样本数", "数量"),
 }
 
 PFMEA_ANCHORS = ("过程项功能", "失效影响", "严重度", "现行探测控制", "探测度")
@@ -177,8 +170,6 @@ SPECIAL_STEP = "过程/流程步骤"
 SPECIAL_RISK = "现有管理方式风险评估"
 
 SPECIAL_PREVENTION = "高风险管理项预防措施"
-
-SPECIAL_COLUMNS_REQUIRED = tuple(SPECIAL_COLUMNS)[:18]
 
 SPECIAL_PARENT = "T1-特性监控方法"
 
@@ -251,28 +242,45 @@ class Sheet:
     def find_label(self, aliases: tuple[str, ...], max_rows: int, max_cols: int) -> tuple[int, int] | None:
         return resolver.find_field_label(self.ops, self.ws, aliases=aliases, max_row=max_rows, max_col=max_cols)
 
-    def header(self, anchors: Mapping[str, tuple[str, ...]], *, hits: int, max_rows: int, max_cols: int, compact_match: bool = True) -> int | None:
-        return resolver.find_header_row(self.ops, self.ws, keyword_map=anchors, header_hit=hits, max_row=max_rows, max_col=max_cols, compact_match=compact_match)
+    def headings(self, row: int, aliases: Mapping[str, tuple[str, ...]], *, compact_match: bool = True) -> dict[str, tuple[int, int]]:
+        return resolver.find_columns_near_header(self.ops, self.ws, header_row=row, keyword_map=aliases, band=0, max_col=self.ws.max_column, compact_match=compact_match)[0]
 
-    def original_header(self, aliases: Mapping[str, tuple[str, ...]], *, hits: int) -> int | None:
-        """Search only written cells, including header rows beyond the template's normal bounds."""
-        labels = {label_key(alias) for choices in aliases.values() for alias in choices}
-        candidates: dict[int, list[int]] = {}
-        for row, col in self.ops.iter_filled_cell_positions(self.ws, row_min=1, row_max=self.ws.max_row, col_min=1, col_max=self.ws.max_column):
-            value = label_key(self.ws.cell(row, col).value)
-            if any(label in value for label in labels):
-                candidates.setdefault(row, []).append(col)
-        best_row, best_count = None, hits - 1
-        for row, cols in candidates.items():
-            if len(cols) <= best_count:
-                continue
-            found, _ = resolver.find_columns_near_header(self.ops, self.ws, header_row=row, keyword_map=aliases, band=0, max_col=max(cols), compact_match=True)
+    def header(self, anchors: Mapping[str, tuple[str, ...]], *, hits: int, compact_match: bool = True) -> int | None:
+        """The first heading band sets the scope. A fuller repeat cannot hide earlier entries."""
+        fallback = None
+        for row in sorted(self.ops.effective_row_columns(self.ws)):
+            found = self.headings(row, anchors, compact_match=compact_match)
             count = len(set(found.values()))
-            if count > best_count:
-                best_row, best_count = row, count
-                if count == len(aliases):
+            if count >= max(2, hits):
+                return row
+            if count >= hits and fallback is None:
+                fallback = row
+        return fallback
+
+    def columns(self, header: int, aliases: Mapping[str, tuple[str, ...]], *, compact_match: bool = True) -> dict[str, tuple[int, int]]:
+        """Only adjoining header tiers may supply additional columns."""
+        found = self.headings(header, aliases, compact_match=compact_match)
+        for rows in (range(header - 1, 0, -1), range(header + 1, self.ws.max_row + 1)):
+            for row in rows:
+                if found.keys() >= aliases.keys():
+                    return found
+                tier = self.headings(row, aliases, compact_match=compact_match)
+                if not tier.keys() - found.keys():
                     break
-        return best_row
+                tier_columns = {col for _, col in tier.values()}
+                # A vertically merged heading can sit beside a second tier
+                # containing both column labels and symbol keys.
+                inside_header = any(row < resolver.data_start_row(self.ops, self.ws, *pos) for pos in found.values())
+                if not inside_header and any(col not in tier_columns and filled(raw(self.cell(row, col))) for _, col in found.values()):
+                    break
+                for name, position in tier.items():
+                    found.setdefault(name, position)
+        return found
+
+    def header_end(self, columns: Mapping[str, tuple[str, ...]]) -> int:
+        """A detail row cannot supply a missing form field."""
+        header = self.header(columns, hits=2)
+        return header - 1 if header is not None else self.ws.max_row
 
 
 def select(carrier: CarrierWorkbook, kind: PpapDocumentType, *, history: bool = False, embedded: bool = False) -> tuple[Sheet, ...]:
@@ -303,27 +311,23 @@ def select(carrier: CarrierWorkbook, kind: PpapDocumentType, *, history: bool = 
         return tuple(Sheet(carrier, ws) for ws in carrier.workbook.worksheets[:1])
     aliases: Mapping[str, tuple[str, ...]]
     if history:
-        aliases, count, limits = {"修订日期": ("修订日期",)}, 1, (120, 40)
+        return tuple(sheet for sheet in eligible if sheet.find_label(("修订日期",), sheet.ws.max_row, sheet.ws.max_column))
     elif kind == PFMEA:
         aliases = {key: PFMEA_COLUMNS[key] for key in PFMEA_ANCHORS}
-        return tuple(sheet for sheet in eligible if sheet.original_header(aliases, hits=2) is not None)
     elif kind == FLOW:
-        aliases, count, limits = {key: FLOW_COLUMNS[key] for key in FLOW_MAIN}, 2, (80, 80)
+        aliases = {key: FLOW_COLUMNS[key] for key in FLOW_MAIN}
     else:
-        aliases, count, limits = SPECIAL_COLUMNS, 2, (12, 64)
-    return tuple(sheet for sheet in eligible if sheet.header(aliases, hits=count, max_rows=limits[0], max_cols=limits[1]) is not None)
+        aliases = SPECIAL_COLUMNS
+    return tuple(sheet for sheet in eligible if sheet.header(aliases, hits=2) is not None)
 
 
-def right_fields(
-    sheet: Sheet, specs: Mapping[str, tuple[tuple[str, ...], int]], *, max_rows: int, max_cols: int, blockers: Mapping[str, tuple[tuple[str, ...], int]] | None = None
-) -> dict[str, RawFact[Any]]:
+def right_fields(sheet: Sheet, specs: Mapping[str, tuple[tuple[str, ...], int | None]], *, max_rows: int, blockers: Mapping[str, tuple[tuple[str, ...], int | None]]) -> dict[str, RawFact[Any]]:
     # One-column slots also occur vertically merged. For longer slots, a
     # following label terminates the search, including bilingual labels.
-    stop_specs = blockers if blockers is not None else specs
-    bounded = sheet.region(1, min(max_rows, sheet.ws.max_row), min(max_cols, sheet.ws.max_column))
+    bounded = sheet.region(1, max(1, max_rows))
     facts: dict[str, RawFact[Any]] = {}
     for name, (aliases, width) in specs.items():
-        label = sheet.find_label(aliases, max_rows, max_cols)
+        label = sheet.find_label(aliases, max_rows, sheet.ws.max_column) if max_rows else None
         if label is None:
             facts[name] = MissingSlot(ReadScope(total=1, checked=1, searched_sources=(bounded,)))
             continue
@@ -332,13 +336,14 @@ def right_fields(
         assert isinstance(marker, Read)
         start = sheet.right_of(row, col)
         fact: RawFact[Any] = sheet.cell(row, start, label=marker.source)
-        for candidate in range(start, min(start + width, sheet.ws.max_column + 1)):
+        end = sheet.ws.max_column + 1
+        for candidate in range(start, min(start + width, end) if width is not None else end):
             observed = sheet.cell(row, candidate, label=marker.source)
             if isinstance(observed, Unread):
                 fact = observed
                 break
             text = label_key(raw(observed)).rstrip(":：")
-            if any(text == label_key(alias).rstrip(":：") or (blockers is not None and inline_match(text, alias)) for other, (options, _) in stop_specs.items() if other != name for alias in options):
+            if any(text == label_key(alias).rstrip(":：") or inline_match(text, alias) for other, (options, _) in blockers.items() if other != name for alias in options):
                 fact = MissingSlot(ReadScope(total=1, checked=1, searched_sources=(marker.source, observed.source)))
                 break
             if word(raw(observed)):
@@ -355,15 +360,15 @@ def process_headers(carrier: CarrierWorkbook, roles: tuple[str, ...], kind: Ppap
     if kind == PFMEA:
         fields = pfmea_fields(sheets, roles)
     else:
-        specs, rows, cols = {FLOW: (FLOW_FIELDS, 80, 80), SPECIAL: (SPECIAL_FIELDS, 4, 24)}[kind]
-        fields = right_fields(sheets[0], {k: specs[k] for k in roles}, max_rows=rows, max_cols=cols, blockers=specs)
+        specs, rows = (FLOW_FIELDS, sheets[0].header_end(FLOW_COLUMNS)) if kind == FLOW else (SPECIAL_FIELDS, min(4, sheets[0].ws.max_row))
+        fields = right_fields(sheets[0], {k: specs[k] for k in roles}, max_rows=rows, blockers=specs)
     return {name: fact if isinstance(fact, Read) and carrier.source_format == "pdf" else carrier.translate_fact(fact) for name, fact in fields.items()}
 
 
 def pfmea_fields(sheets: Sequence[Sheet], names: Sequence[str]) -> dict[str, RawFact[Any]]:
     fields: dict[str, RawFact[Any]] = {}
     for sheet in sheets:
-        found = right_fields(sheet, {name: PFMEA_FIELDS[name] for name in names}, max_rows=60, max_cols=40, blockers=PFMEA_FIELDS)
+        found = right_fields(sheet, {name: PFMEA_FIELDS[name] for name in names}, max_rows=sheet.header_end(PFMEA_COLUMNS), blockers=PFMEA_FIELDS)
         for name, fact in found.items():
             previous = fields.get(name)
             if previous is None:
@@ -429,19 +434,19 @@ CHECKED = frozenset("■☑✓√✔")
 BOX = re.compile(r"([^■☑✓√✔□☐]+)([■☑✓√✔□☐])")
 
 
-def control_stages(sheet: Sheet) -> CheckedOptions | Unread | MissingSlot:
+def control_stages(sheet: Sheet, header_end: int) -> CheckedOptions | Unread | MissingSlot:
     aliases = CP_FIELDS["控制计划类型"][0]
-    position = sheet.find_label(aliases, 140, 80)
+    position = sheet.find_label(aliases, header_end, sheet.ws.max_column) if header_end else None
     if position is None:
         # A converted cell can contain both the type label and its first option.
-        for row, col in sheet.ops.iter_filled_cell_positions(sheet.ws, row_min=1, row_max=60, col_min=1, col_max=40):
+        for row, col in sheet.ops.iter_filled_cell_positions(sheet.ws, row_min=1, row_max=header_end, col_min=1, col_max=sheet.ws.max_column):
             text = str(sheet.ws.cell(row, col).value or "")
             remainder = inline_value(text, aliases)
             if remainder != label_key(text) and any(pattern.search(remainder) for pattern in STAGE.values()):
                 position = row, col
                 break
     if position is None:
-        return MissingSlot(ReadScope(total=1, checked=1, searched_sources=(sheet.region(1, min(140, sheet.ws.max_row)),)))
+        return MissingSlot(ReadScope(total=1, checked=1, searched_sources=(sheet.region(1, max(1, header_end)),)))
     start, end = max(1, position[0] - 2), min(sheet.ws.max_row, position[0] + 2)
     cells: dict[tuple[int, int], Read[Any]] = {}
     for row, col in sheet.ops.iter_filled_cell_positions(sheet.ws, row_min=start, row_max=end, col_min=1, col_max=40):
@@ -482,13 +487,14 @@ def control_headers(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[st
     if not sheets:
         return dict.fromkeys(roles, MissingSlot(ReadScope(total=1, checked=1, searched_sources=(carrier.file_scope(),))))
     sheet = sheets[0]
-    facts: dict[str, FormValue] = {"控制计划类型": control_stages(sheet)}
+    header_end = sheet.header_end(CP_COLUMNS)
+    facts: dict[str, FormValue] = {"控制计划类型": control_stages(sheet, header_end)}
     if len(roles) == 1:
         return facts
     right = {name: spec for name, spec in CP_FIELDS.items() if name not in CP_INLINE and name != "控制计划类型"}
-    facts.update(right_fields(sheet, right, max_rows=140, max_cols=80, blockers=CP_FIELDS))
+    facts.update(right_fields(sheet, right, max_rows=header_end, blockers=CP_FIELDS))
     inline: dict[str, list[RawFact[Any]]] = {name: [] for name in CP_INLINE}
-    for row, col in sheet.ops.iter_filled_cell_positions(sheet.ws, row_min=1, row_max=60, col_min=1, col_max=40):
+    for row, col in sheet.ops.iter_filled_cell_positions(sheet.ws, row_min=1, row_max=header_end, col_min=1, col_max=sheet.ws.max_column):
         cell = sheet.cell(row, col)
         assert not isinstance(cell, MissingSlot)
         text = label_key(sheet.ws.cell(row, col).value)
@@ -499,7 +505,7 @@ def control_headers(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[st
             if not any(inline_match(text, alias) for alias in labels):
                 continue
             inline[role].append(cell if isinstance(cell, Unread) else Read(inline_value(cell.raw, aliases), cell.source))
-    area = sheet.region(1, min(60, sheet.ws.max_row), min(40, sheet.ws.max_column))
+    area = sheet.region(1, max(1, header_end))
     for name, values in inline.items():
         facts[name] = tuple(values) if values else MissingSlot(ReadScope(total=1, checked=1, searched_sources=(area,)))
     return facts
@@ -511,9 +517,9 @@ def pfmea_dates(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, F
     if not sheets or not histories:
         return dict(absent_header(carrier, roles))
     history = histories[0]
-    header = history.find_label(("修订日期",), max_rows=120, max_cols=40)
+    header = history.find_label(("修订日期",), history.ws.max_row, history.ws.max_column)
     if header is None:
-        return dict(absent_header(carrier, roles, ReadScope(total=1, checked=1, searched_sources=(history.region(1, min(120, history.ws.max_row), min(40, history.ws.max_column)),))))
+        return dict(absent_header(carrier, roles, ReadScope(total=1, checked=1, searched_sources=(history.region(),))))
     header_row, column = header
     dates = []
     for row in range(resolver.data_start_row(history.ops, history.ws, header_row, column), history.ws.max_row + 1):
@@ -670,7 +676,7 @@ def _connector_endpoint_is_attached(
     return bool(0.2 <= row_offset / row_emu <= 0.8)
 
 
-def native_flow_rows(carrier: CarrierWorkbook, area: EvidenceSource) -> Iterator[dict[str, Read[str]]]:
+def native_flow_rows(carrier: CarrierWorkbook, area: EvidenceSource) -> Iterator[dict[str, Read[str] | Unread]]:
     """Read operation records from PDF geometry when conversion joined original rows."""
     fields = ("工序名称", "操作描述", "过程特殊特性")
     layout: dict[str, fitz.Rect] = {}
@@ -680,14 +686,15 @@ def native_flow_rows(carrier: CarrierWorkbook, area: EvidenceSource) -> Iterator
                 continue
             page = document[source.locator.page - 1]
             page.set_rotation(0)
-            cell_text: dict[tuple[float, ...], str] = {}
+            view = PrintedPage(page)
+            readings: dict[tuple[float, ...], Read[str] | Unread] = {}
             for table in page.find_tables().tables:
                 if table.col_count < 10:
                     continue
                 header_bottom = table.bbox[1]
                 headers: dict[str, fitz.Rect] = {}
                 categories: list[fitz.Rect] = []
-                for index, values in enumerate(table.extract()[:10]):
+                for index, values in enumerate(printed_table(page, table)[:10]):
                     for column, value in enumerate(values):
                         name = compact(value)
                         bounds = table.rows[index].cells[column]
@@ -706,23 +713,27 @@ def native_flow_rows(carrier: CarrierWorkbook, area: EvidenceSource) -> Iterator
                     if top < header_bottom - 0.1:
                         continue
                     y = top + min(0.1, (bottom - top) / 2)
-                    record: dict[str, Read[str]] = {}
+                    record: dict[str, Read[str] | Unread] = {}
+                    operation: fitz.Rect | None = None
                     for name, column in layout.items():
                         x = (column.x0 + column.x1) / 2
                         matches = [cell for cell in cells if cell.x0 < x < cell.x1 and cell.y0 < y < cell.y1]
                         bounds = min(matches, key=lambda cell: cell.get_area()) if matches else fitz.Rect(column.x0, top, column.x1, bottom)
                         bounds = bounds & fitz.Rect(column.x0, bounds.y0, column.x1, bounds.y1)
-                        if name == "操作描述" and "工序名称" in record:
-                            location = record["工序名称"].source.locator
-                            assert isinstance(location, PdfPage) and location.region is not None
-                            bounds = fitz.Rect(column.x0, location.region[1], column.x1, location.region[3])
+                        if name == "工序名称":
+                            operation = bounds
+                        elif name == "操作描述" and operation is not None:
+                            bounds = fitz.Rect(column.x0, operation.y0, column.x1, operation.y1)
                         identity = tuple(bounds)
-                        if identity not in cell_text:
-                            cell_text[identity] = page.get_text(clip=bounds).strip()
-                        original = cell_text[identity]
-                        locator = PdfPage(page=page.number + 1, region=identity)
-                        record[name] = Read(original, EvidenceSource(file_version_id=carrier.file_version_id, kind="structure", locator=locator))
-                    if record["工序名称"].raw:
+                        if identity not in readings:
+                            locator = PdfPage(page=page.number + 1, region=identity)
+                            site = EvidenceSource(file_version_id=carrier.file_version_id, kind="structure", locator=locator)
+                            obscured: list[fitz.Rect] = []
+                            original = view.text(bounds, obscured=obscured).strip()
+                            readings[identity] = Unread("原件流程图格内文字有遮挡。", site) if obscured else Read(original, site)
+                        record[name] = readings[identity]
+                    title = record["工序名称"]
+                    if isinstance(title, Unread) or title.raw:
                         yield record
 
 

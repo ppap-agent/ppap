@@ -1,31 +1,21 @@
-"""Real OpenCV detectors preserve the existing seal/signature signal boundary."""
+"""Only visible pixels of report pictures contribute to the stamp signal."""
 
-import base64
 from io import BytesIO
 
 import pytest
-from documents.images.detectors import detect_seal, detect_signature_or_stamp
+from documents.images.detectors import detect_seal
 from PIL import Image, ImageDraw
 
 
-@pytest.mark.parametrize(
-    ("image_kind", "expected"),
-    [("center-stamp", (True, True)), ("corner-stamp", (True, False)), ("blank", (False, False)), ("invalid", (False, False))],
-)
-@pytest.mark.parametrize("data_url", [True, False], ids=["data-url", "raw-base64"])
-def test_actual_detectors_distinguish_stamp_position_blank_and_invalid_images(image_kind, expected, data_url):
-    if image_kind == "invalid":
-        image_bytes = b"not an image"
-    else:
-        image = Image.new("RGB", (300, 300), "white")
-        if image_kind != "blank":
-            bounds = (100, 100, 230, 230) if image_kind == "center-stamp" else (25, 25, 155, 155)
-            ImageDraw.Draw(image).ellipse(bounds, outline=(220, 0, 0), width=18)
-        buffer = BytesIO()
-        image.save(buffer, format="PNG")
-        image_bytes = buffer.getvalue()
-    encoded = base64.b64encode(image_bytes).decode("ascii")
-    if data_url:
-        encoded = f"data:image/png;base64,{encoded}"
+@pytest.mark.parametrize(("alpha", "expected"), [(255, True), (0, False)])
+def test_only_a_visible_stamp_counts(alpha, expected):
+    image = Image.new("RGBA", (300, 300), "white")
+    ImageDraw.Draw(image).ellipse((100, 100, 230, 230), outline=(220, 0, 0, alpha), width=18)
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    assert detect_seal(buffer.getvalue()) is expected
 
-    assert (detect_seal(encoded), detect_signature_or_stamp(encoded)) == expected
+
+def test_invalid_picture_cannot_prove_no_stamp():
+    with pytest.raises(OSError):
+        detect_seal(b"not an image")

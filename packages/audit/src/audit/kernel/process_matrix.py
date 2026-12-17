@@ -161,12 +161,9 @@ def detail(
     *,
     header_anchors: Sequence[str],
     row_anchors: Sequence[str],
-    max_rows: int,
-    max_cols: int,
     min_hits: int = 2,
-    band: int = 2,
     stops: Sequence[str] = (),
-    blank_streak: int | None = None,
+    stop_after_empty: int | None = None,
     blank: Sequence[str] = DEFAULT_BLANK,
     expand: bool = True,
     section_headers: bool = False,
@@ -174,20 +171,12 @@ def detail(
     first: bool = True,
 ) -> Detail | None:
     anchor_aliases = {name: aliases[name] for name in header_anchors}
-    header = sheet.header(anchor_aliases, hits=min_hits, max_rows=max_rows, max_cols=max_cols, compact_match=compact_match)
-    region = sheet.region(1, min(max_rows, sheet.ws.max_row), min(max_cols, sheet.ws.max_column))
+    header = sheet.header(anchor_aliases, hits=min_hits, compact_match=compact_match)
+    region = sheet.region()
     if header is None:
         proof.fail("明细表表头", "提供含所需列的明细表", "未找到明细表表头", region)
         return None
-    headers, _ = resolver.find_columns_near_header(
-        sheet.ops,
-        sheet.ws,
-        header_row=header,
-        keyword_map=aliases,
-        band=band,
-        max_col=max_cols,
-        compact_match=compact_match,
-    )
+    headers = sheet.columns(header, aliases, compact_match=compact_match)
     missing = [name for name in required if name not in headers]
     if missing:
         for name in missing:
@@ -205,13 +194,15 @@ def detail(
     blank_count = 0
     row = start
     stop = tuple(label_key(value) for value in stops)
-    repeated = {name: tuple(label_key(value) for value in aliases[name]) for name in used}
+    repeated = {name: {label_key(raw(sheet.cell(*position))), *(label_key(value) for value in aliases[name])} for name, position in headers.items()}
     last = sheet.ws.max_row
 
     def is_repeat(index: int) -> bool:
-        values = {name: label_key(raw(sheet.cell(index, headers[name][1]))) for name in used}
-        matches = {name for name, value in values.items() if value and any(token == value or (len(token) >= 3 and token in value) for token in repeated[name])}
-        return bool(matches.intersection(anchor_names)) and len({headers[name][1] for name in matches}) >= min(2, len(used))
+        def matches(name: str) -> bool:
+            return bool(value := label_key(raw(sheet.cell(index, headers[name][1])))) and value in repeated[name]
+
+        anchors = {headers[name][1] for name in anchor_names if matches(name)}
+        return bool(anchors) and (len(anchors) > 1 or any(col not in anchors and matches(name) for name, (_, col) in headers.items()))
 
     def is_section(index: int) -> bool:
         return section_headers and detail_section_header_merge(sheet.ws, index, table_left=left, table_right=right) is not None
@@ -240,22 +231,18 @@ def detail(
             row += 1
             continue
         if is_stop(row):
+            if stop_after_empty is not None:
+                break
             resume = next((index for index in range(row + 1, last + 1) if is_repeat(index)), None)
             if resume is None:
                 break
             row = resume
             continue
         if not is_active(row):
-            blank_count += bool(rows)
-            if blank_streak is not None and blank_count >= blank_streak:
-                for index in range(row + 1, last + 1):
-                    if is_repeat(index) or not is_section(index) and (is_stop(index) or is_active(index)):
-                        row = index
-                        break
-                else:
-                    break
-                blank_count = 0
-                continue
+            blank_count += 1
+            if stop_after_empty is not None and blank_count >= stop_after_empty:
+                row += 1
+                break
             row += 1
             continue
         blank_count = 0
@@ -281,9 +268,6 @@ def pfmea_detail(proof: Proof, sheet: Sheet, required: Sequence[str], *, anchor:
         required,
         header_anchors=candidates,
         row_anchors=(anchor,) if anchor else (),
-        max_rows=120,
-        max_cols=40,
-        blank_streak=200,
         blank=NA_BLANK,
         expand=False,
     )
@@ -297,8 +281,6 @@ def flow_detail(proof: Proof, sheet: Sheet, required: Sequence[str], *, definiti
         required,
         header_anchors=("工序名称", *FLOW_TYPES) if definitions else FLOW_MAIN,
         row_anchors=("工序名称",),
-        max_rows=80,
-        max_cols=80,
         stops=("说明",),
         expand=not definitions,
         section_headers=True,
@@ -314,9 +296,7 @@ def special_detail(proof: Proof, sheet: Sheet, required: Sequence[str], *, risk:
         required,
         header_anchors=tuple(SPECIAL_COLUMNS),
         row_anchors=(SPECIAL_STEP, SPECIAL_RISK) if risk else (SPECIAL_STEP,),
-        max_rows=12,
-        max_cols=64,
-        blank_streak=None if risk else 8,
+        stop_after_empty=None if risk else 8,
         stops=() if risk else ("备注",),
         first=not risk,
     )
@@ -442,11 +422,11 @@ def _visual_flow_headers(
 
 def _comparison_headers(proof: Proof, sheet: Sheet, aliases: Mapping[str, tuple[str, ...]], required: Sequence[str]) -> tuple[EvidenceSource, ...]:
     """Bind column labels, independently of the data rows that the frozen clause sends for review."""
-    rows, cols = sheet.ws.max_row, sheet.ws.max_column
-    header = sheet.original_header(aliases, hits=1)
+    rows = sheet.ws.max_row
+    header = sheet.header(aliases, hits=1)
     found: dict[str, tuple[int, int]] = {}
     if header is not None:
-        found, _ = resolver.find_columns_near_header(sheet.ops, sheet.ws, header_row=header, keyword_map=aliases, band=2, max_col=cols, compact_match=True)
+        found = sheet.columns(header, aliases)
     sources: list[EvidenceSource] = []
     for field in required:
         if field in found:

@@ -14,12 +14,12 @@ from audit.checkers.uaes.U08 import checker as uaes_plan
 from audit.checkers.uaes.U12.checker import reciprocal_coverage
 from audit.contracts import AuditInput, GroupContextInput
 from audit.presets import preset_rule
-from audit.proofs import ClauseProof, ConflictDefect, ScopeDefect, SupplyDefect
+from audit.proofs import ClauseProof, ConflictDefect, ScopeDefect, SupplyDefect, UnreadGap
 from audit.tools import part_consensus
 from documents.diagnostic_actions import project_diagnostic_actions
 from documents.original import Original
 from docx import Document
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 PLAN = "控制计划"
 FLOW = "过程流程图"
@@ -49,10 +49,10 @@ def _batch(*files):
     return GroupContextInput(by_audit_id=by_id, by_doc_type=roles)
 
 
-def _verified(clause, customer, leaf, fid, batch, reader):
+def _verified(clause, customer, leaf, fid, batch, reader, *, expected="NG"):
     original = Original(fid, Path(batch.by_audit_id[fid].file_url))
     result = clause(original, batch)
-    assert result.status == "NG", result.suggestions
+    assert result.status == expected, result.suggestions
     assert isinstance(result.proof, ClauseProof)
     rule = next(row for row in preset_rule(customer, leaf).clauses if row.id == clause.identifier)
     checked = ProofChecker.verify_clause_proof(
@@ -94,7 +94,8 @@ def _assert_replacement(customer, batch, clauses, *, peer, document, own="P-100"
         proof = _verified(checker, customer, leaf, fid, batch, reader)
         (defect,) = [point for point in proof.proof_points() if isinstance(point, SupplyDefect) and point.mode == "wrong_part"]
         assert (defect.merge_scope, defect.document, defect.part_number, defect.found_part_number) == ("batch", document, own, other)
-        assert {source.file_version_id for source in defect.sources} == {peer}
+        assert {source.file_version_id for source in defect.sources} == {fid, peer}
+        assert any(source.file_version_id == fid and own in source.excerpt for source in defect.sources)
         assert not proof.relation_checks
 
         cid = checker.identifier
@@ -125,11 +126,11 @@ def _nio_list(path, *parts):
     )
 
 
-def _nio_workbooks(tmp_path, *, own="P-100", flow_part="P-100", scl_part="P-999"):
+def _nio_workbooks(tmp_path, *, own="P-100", flow_part="P-100", scl_part="P-999", plan_header=None):
     plan = _book(
         tmp_path / "attachment-1.xlsx",
         PLAN,
-        ("零件号/最新更改水平", f"{own}/A"),
+        *(plan_header or [("零件号/最新更改水平", f"{own}/A")]),
         ("零件/工序号", "工序名称", "产品", "过程", "特殊特性分类", "控制方法", "频率", "数量"),
         (10, "注塑", "直径", None, "SC", "目视", "每班", 5),
     )
@@ -148,6 +149,46 @@ def test_nio_replaces_one_wrong_list_for_three_findings(tmp_path):
     batch = _batch(*_nio_workbooks(tmp_path))
     clauses = [("plan", "N03", nio_plan.clause_8), ("plan", "N03", nio_plan.clause_10), ("flow", "N05", nio_flow.clause_9)]
     _assert_replacement("蔚来", batch, clauses, peer="scl", document=SCL)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        [("零件号/最新更改水平：P-100/A",)],
+        [("零件号/最新更改水平：", None, "P-100/A")],
+        [("零件号/最新更改水平",), ("P-100/A",)],
+    ],
+)
+def test_nio_change_level_is_separated_only_by_a_located_composite_heading(tmp_path, header):
+    batch = _batch(*_nio_workbooks(tmp_path, plan_header=header))
+    proof = _verified(nio_plan.clause_8, "蔚来", "N03", "plan", batch, _reader(batch))
+    (point,) = proof.proof_points()
+    assert isinstance(point, SupplyDefect) and point.part_number == "P-100"
+    own = [s for s in point.sources if s.file_version_id == "plan"]
+    assert any("零件号/最新更改水平" in s.excerpt and "P-100/A" in s.excerpt for s in own)
+    assert any(s.locator.kind == "xlsx_cell" and "P-100/A" in s.excerpt for s in own)
+
+
+def test_nio_merged_part_and_level_label_is_one_printed_field(tmp_path):
+    files = _nio_workbooks(tmp_path, plan_header=[("零件号/最新更改水平：", None, "P-100/A")])
+    plan = files[0][2]
+    book = load_workbook(plan)
+    book.active.merge_cells("A1:B1")
+    book.save(plan)
+    book.close()
+    batch = _batch(*files)
+    proof = _verified(nio_plan.clause_8, "蔚来", "N03", "plan", batch, _reader(batch))
+    (point,) = proof.proof_points()
+    assert isinstance(point, SupplyDefect) and point.part_number == "P-100"
+
+
+@pytest.mark.parametrize("peer", ["P-100", "P-999"])
+def test_nio_ambiguous_compound_value_cannot_prove_identity_or_replacement(tmp_path, peer):
+    batch = _batch(*_nio_workbooks(tmp_path, plan_header=[("零件号/最新更改水平", "P-100/P-200/A")], scl_part=peer))
+    proof = _verified(nio_plan.clause_8, "蔚来", "N03", "plan", batch, _reader(batch), expected="UNABLE")
+    (gap,) = proof.proof_points()
+    assert isinstance(gap, UnreadGap)
+    assert {s.file_version_id for s in gap.sources} == {"plan", "scl"}
 
 
 def test_nio_does_not_assign_a_single_wrong_part_to_a_mixed_list(tmp_path):
@@ -273,6 +314,13 @@ def test_only_native_labelled_part_numbers_corroborate_the_target(tmp_path, carr
         word.save(path)
     item = AuditInput(audit_id="support", file_url=str(path), file_metadata={"part_number": "P-999", "role": "reference"})
     assert _consensus(GroupContextInput(by_audit_id={"support": item}))
+
+
+@pytest.mark.parametrize(("value", "supports"), [("P-100／A", True), ("P-100/P-200/A", False)])
+def test_change_level_header_does_not_make_an_ambiguous_part_an_independent_witness(tmp_path, value, supports):
+    path = _book(tmp_path / "part.xlsx", "表头", ("零件号/最新更改水平", value))
+    batch = _batch(("support", PLAN, path))
+    assert _consensus(batch) is supports
 
 
 def test_ambiguous_unreadable_or_unlabelled_originals_do_not_vote(tmp_path):

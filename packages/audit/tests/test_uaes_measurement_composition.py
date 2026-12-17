@@ -26,7 +26,7 @@ def test_every_passage_the_checker_quotes_is_in_its_clause():
         ),
         "MSA:3": ("PGQP1_PLAN", "KAPPA_FILE"),
         "MSA:4": ("OUTGOING_KAPPA", "_OUTGOING_SCOPE"),
-        "MSA:5": ("CG_PAIR", "CG_LIMIT", "CG_VALUES", "CG_CONFLICT"),
+        "MSA:5": ("CG_PAIR", "CG_VALUES"),
         "MSA:6": ("SC_SOURCE", "SC_REPORT", "SC_COVERAGE"),
     }
     assert all(getattr(checker, name) in text[clause_id] for clause_id, names in quoted.items() for name in names)
@@ -109,6 +109,70 @@ def test_cgk_value_follows_a_written_equals_sign_and_a_blank_row(tmp_path, cgk, 
     result = clause_5(source(tmp_path, "study", [("统计", rows)]))
     assert result.status == expected
     assert any(getattr(src.locator, "cell", None) == "E1" for src in result.evidence.sources)
+
+
+@pytest.mark.parametrize(("last", "expected"), [("1.33", "PASS"), ("1.20", "NG"), ("〔看不清〕", "UNABLE")])
+def test_cgk_requires_every_assessment_including_inline_results(tmp_path, last, expected):
+    rows = [["第一组"], ["Cg", 1.6, "Cgk", 1.5], ["第二组"], ["Cg：1.40"], [f"Cgk = {last}"]]
+    outcome = clause_5(source(tmp_path, "study", [("能力指数", rows)]))
+    assert outcome.status == expected
+    assert {check.locator.cell for check in outcome.proof.target_checks} == {"B2", "D2", "A4", "A5"}
+    if expected == "NG":
+        (low,) = found(outcome, TargetDefect)
+        assert (low.field, low.actual, low.source.locator.cell) == ("Cgk", last, "A5")
+    elif expected == "UNABLE":
+        assert found(outcome, UnreadGap) and not found(outcome, ScopeDefect)
+
+
+def test_cgk_side_by_side_study_headings_keep_incomplete_pairs_separate(tmp_path):
+    rows = [["研究甲", None, "研究乙"], ["Cg", 1.6, "Cgk", 1.5]]
+    outcome = clause_5(source(tmp_path, "study", [("能力指数", rows)]))
+    assert outcome.status == "NG"
+    assert len(found(outcome, ScopeDefect)) == 2
+
+
+@pytest.mark.parametrize(("last", "expected"), [(1.33, "PASS"), (1.2, "NG"), ("■", "UNABLE")])
+def test_cgk_column_headings_bind_every_row_in_printed_order(tmp_path, last, expected):
+    rows = [["评定", "Cgk", "Cg"], ["甲", 1.8, 1.6], [], ["乙", last, 1.5]]
+    outcome = clause_5(source(tmp_path, "study", [("能力指数", rows)]))
+    assert outcome.status == expected
+    assert {(c.field, c.locator.cell) for c in outcome.proof.target_checks} == {("Cgk", "B2"), ("Cg", "C2"), ("Cgk", "B4"), ("Cg", "C4")}
+
+
+@pytest.mark.parametrize("middle", [["乙", None, None], [None, "#DIV/0!", "#DIV/0!"]])
+def test_missing_cgk_pair_keeps_its_sites_and_later_assessments(tmp_path, middle):
+    rows = [["评定", "Cgk", "Cg"], ["甲", 1.8, 1.6], middle, ["丙", 0, 1.7], ["审核", 0, 0]]
+    result = clause_5(source(tmp_path, "study", [("能力指数", rows)]))
+    (missing,) = found(result, ScopeDefect)
+    (low,) = found(result, TargetDefect)
+    assert {"B3", "C3"} <= {site.locator.cell for site in missing.sources}
+    assert (low.field, low.actual, low.source.locator.cell) == ("Cgk", "0", "B4")
+
+
+@pytest.mark.parametrize(("value", "expected"), [("1.33", "PASS"), ("1.21", "NG"), (None, "UNABLE")])
+def test_native_cgk_table_requires_readable_values_on_the_original_page(tmp_path, value, expected):
+    import fitz
+
+    path = tmp_path / "study.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        for x in (10, 130, 320):
+            page.draw_line((x, 10), (x, 160))
+        for y in (10, 60, 110, 160):
+            page.draw_line((10, y), (320, y))
+        for row, fields in enumerate((("Study", "Capability Index"), ("Cg", "1.5"), ("Cgk", value or "1.52"))):
+            for col, field in enumerate(fields):
+                page.insert_text((22 + 120 * col, 37 + 50 * row), field)
+        if value is None:
+            page.draw_rect((136, 117, 200, 150), fill=(0, 0, 0))
+        pdf.save(path)
+    outcome = clause_5(path)
+    assert outcome.status == expected
+    if expected == "NG":
+        (low,) = found(outcome, TargetDefect)
+        assert (low.field, low.actual, low.source.locator.page) == ("Cgk", value, 1)
+    elif expected == "UNABLE":
+        assert not found(outcome, ScopeDefect, TargetDefect)
 
 
 def test_each_plan_has_to_pass_once_when_another_has_no_outgoing_inspection(tmp_path):
@@ -370,7 +434,7 @@ def test_statement_timeout_is_not_a_supplier_defect_or_a_reason_to_drop_other_fi
     assert result.status == expected
     (receipt,) = result.proof.text_readings
     assert receipt.failure is ReadFailure.TIMEOUT
-    assert [s.locator.cell for gap in found(result, UnreadGap) if "超时" in gap.reason for s in gap.sources] == ["B5"]
+    assert [s.locator.cell for gap in found(result, UnreadGap) if gap.failure is ReadFailure.TIMEOUT for s in gap.sources] == ["B5"]
     if expected == "NG":
         assert "大于30%" in result.suggestions
         assert result.evidence and any(src.excerpt == "45" for src in result.evidence.sources)
@@ -653,6 +717,39 @@ def test_suite_clause_takes_the_part_number_the_suite_writes_for_a_file_without_
     listing = source(tmp_path, "list", [("特殊特性清单", rows)])
     outcome = clause_6(target, group(("测量系统分析评价", [target, grr]), ("过程特殊特性清单", [listing])))
     assert outcome.status == status, outcome.suggestions
+    if status == "PASS":
+        witnesses = {(site.file_version_id, getattr(site.locator, "cell", None)) for point in outcome.proof.outcomes if point.kind == "met" for site in point.witnesses}
+        assert {("list", "A2"), ("list", "B2"), ("list", "D2"), ("grr", "B2"), ("grr", "B4"), ("grr", "B5"), ("grr", "B6"), ("grr", "B7")} <= witnesses
+        assert ("list", "D3") not in witnesses
+
+
+@pytest.mark.parametrize("same_sheet", [True, False])
+def test_feature_studies_use_each_lists_own_heading_and_part_column(tmp_path, same_sheet):
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    study = [["重复性与再现性"], ["零件号", "AB-4"], ["量具名称", "卡尺"], ["测量参数", "壁厚"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]
+    target = source(tmp_path, "study", [("GRR", study)])
+    first = [["零件号", "特殊特性名称", "测量设备"], ["AB-4", "壁厚", "卡尺"], ["备注", "符号说明", "其他"]]
+    second = [["特性名称", "测量设备", "产品名称/零件号\nName / Code"], ["长度", None, "组件 AB-4"], ["审核", None, "AB-4"]]
+    sheets = [("主表", first + second)] if same_sheet else [("主表", first), ("附表", [[]] * 12 + second)]
+    listing = source(tmp_path, "list", sheets)
+    result = clause_6(target, group(("测量系统分析评价", [target]), ("过程特殊特性清单", [listing])))
+    (missing,) = found(result, ScopeDefect)
+    expected = ("主表", "B5") if same_sheet else ("附表", "B14")
+    assert expected in {(s.locator.sheet, s.locator.cell) for s in missing.sources}
+
+
+def test_equipment_column_absent_only_in_one_section_keeps_another_sections_defect(tmp_path):
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    target = source(tmp_path, "study", [("Cgk", [["零件号", "AB-4"], ["Cg", 1.7], ["Cgk", 1.8]])])
+    rows = [["零件号", "特性名称", "测量设备"], ["AB-4", "壁厚", None], ["零件号", "特性名称"], ["AB-4", "长度"]]
+    listing = source(tmp_path, "list", [("清单", rows)])
+    result = clause_6(target, group(("测量系统分析评价", [target]), ("过程特殊特性清单", [listing])))
+    (missing,) = found(result, ScopeDefect)
+    (pending,) = found(result, UnreadGap)
+    assert "C2" in {s.locator.cell for s in missing.sources}
+    assert "控制计划" in pending.reason and "B4" in {s.locator.cell for s in pending.sources}
 
 
 def test_a_counting_gauge_without_any_kappa_study_naming_it_fails_even_with_an_unknown_plan_part(tmp_path):
@@ -756,6 +853,8 @@ def test_a_plan_header_part_number_serves_a_table_without_a_part_column(tmp_path
     assert outcome.status == status, outcome.suggestions
     if status == "UNABLE":
         assert "计划的零件号定不下来" in outcome.suggestions
+        gaps = found(outcome, UnreadGap)
+        assert gaps and all({("计划", header), ("统计", code), ("计划", "卡尺"), ("统计", "卡尺")} <= {(s.locator.sheet, s.excerpt) for s in gap.sources} for gap in gaps)
     if status == "NG":
         assert "报告零件号与每一个都不同" in outcome.suggestions
         point = next(p for p in found(outcome, ScopeDefect) if p.point_id.endswith("/part"))
@@ -1380,6 +1479,51 @@ def test_kappa_values_apply_to_the_study_and_only_its_conclusion_to_counting_gau
     assert not found(cov, TargetDefect)
 
 
+@pytest.mark.parametrize(("feature", "expected"), [(None, "UNABLE"), ("〔看不清〕", "UNABLE"), ("孔距", "PASS")])
+def test_counting_study_conclusion_cannot_replace_the_second_feature_match(tmp_path, feature, expected):
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    def study(name, parameter):
+        return source(tmp_path, name, [("Kappa", [["Kappa分析"], ["零件号", "AB-4"], ["量具名称", "塞规"], ["测量参数", parameter], ["结论", "Acceptable"], ["Kappa", 0.9]])])
+
+    first, second = study("a", "壁厚"), study("b", feature)
+    rows = [["Part No/零件号:", "AB-4"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["壁厚", "SC", "塞规"], ["孔距", "SC", "塞规"]]
+    pg = source(tmp_path, "pg", [("PGQP1", rows)])
+    result = clause_6(first, group(("测量系统分析评价", [first, second]), ("E12", [pg])))
+    assert result.status == expected
+    if expected == "UNABLE":
+        assert "孔距" in result.suggestions and not found(result, ScopeDefect, SupplyDefect)
+
+
+@pytest.mark.parametrize(("parts", "expected"), [(("AB-4",), "PASS"), (("AB-5",), "UNABLE"), (("AB-4", "AB-5"), "UNABLE")])
+def test_pgqp_and_study_cannot_substitute_another_planned_part(tmp_path, parts, expected):
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    rows = [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], *[[i, part, "壁厚", "塞规", "S-1", "Kappa"] for i, part in enumerate(parts, 1)]]
+    plan = source(tmp_path, "plan", [("计划", rows)])
+    study = source(tmp_path, "study", [("Kappa", [["Kappa分析"], ["零件号", "AB-4"], ["量具名称", "塞规"], ["测量参数", "壁厚"], ["结论", "Acceptable"], ["Kappa", 0.9]])])
+    pg = source(tmp_path, "pg", [("PGQP1", [["Part No/零件号:", "AB-4"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["壁厚", "SC", "塞规"]])])
+    result = clause_6(study, group(("测量系统分析评价", [plan, study]), ("E12", [pg])))
+    assert result.status == expected
+    if expected == "UNABLE":
+        assert "AB-5" in result.suggestions and not found(result, ScopeDefect, SupplyDefect)
+
+
+@pytest.mark.parametrize(("heading", "score", "overall", "expected"), [("A*Ref", 0.8, None, "PASS"), ("A*Ref", 0.7, None, "NG"), ("A*标准", 0.7, 0.8, "PASS"), (None, 0.8, None, "PASS")])
+def test_kappa_reminder_depends_on_the_appraiser_role_not_the_number_of_values(tmp_path, heading, score, overall, expected):
+    plan = [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "AB-4", "壁厚", "塞规", "S1", "Kappa"]]
+    row = ["Kappa", score] if overall is None else ["总体 Kappa", overall, "Kappa", score]
+    header = [None, heading] if overall is None else [None, None, None, heading]
+    rows = [["Kappa分析"], ["零件号", "AB-4"], ["量具名称", "塞规"], ["测量参数", "壁厚"], ["结论", "可接受"], header, row]
+    result = clause_2(source(tmp_path, "study", [("Kappa", rows), ("计划", plan)]))
+    assert result.status == expected
+    assert [point.locator.cell for point in result.proof.target_checks] == ["B7"]
+    reminders = "".join(result.proof.notes)
+    assert ("补充总体Kappa" in reminders) == (heading is not None and overall is None)
+    if overall is not None:
+        assert "分项值" in reminders and "D7" in reminders and "0.7" in reminders
+
+
 @pytest.mark.parametrize(("overall", "status", "cells"), [(None, "NG", {"B6", "C6"}), (0.75, "PASS", {"B7"}), (0.74, "NG", {"B7"})])
 def test_kappa_points_follow_overall_precedence_and_individual_source_positions(tmp_path, monkeypatch, overall, status, cells):
     from audit.kernel import measurement_system as checker
@@ -1471,12 +1615,14 @@ def test_passed_kappa_operand_survives_an_independent_failure(tmp_path):
     assert any(isinstance(outcome, Met) and any(getattr(source.locator, "cell", None) == "B6" and source.excerpt == "0.8" for source in outcome.witnesses) for outcome in result.proof.outcomes)
 
 
-@pytest.mark.parametrize(("state", "expected"), [("accept", "PASS"), ("reject", "NG"), ("unknown", "UNABLE")])
+@pytest.mark.parametrize(("state", "expected"), [("accept", "PASS"), ("reject", "NG"), ("unknown", "UNABLE"), ("not_sent", "UNABLE"), ("receipt_unknown", "UNABLE")])
 def test_msa_suite_reads_the_matching_reports_original_conclusion(tmp_path, monkeypatch, state, expected):
     import json
     from types import SimpleNamespace
 
     from audit.checkers.uaes.U05.checker import clause_6
+    from audit.proofs import ReadFailure
+    from documents.ai import AIError
 
     text = "本次综合评估结果需结合附件理解"
     study = source(tmp_path, "study", [("GRR", [["重复性与再现性"], ["零件号", "AB-4"], ["量具名称", "卡尺"], ["测量参数", "壁厚"], ["结论", text], ["%GRR", 5], ["ndc", 6]])])
@@ -1485,6 +1631,8 @@ def test_msa_suite_reads_the_matching_reports_original_conclusion(tmp_path, monk
     def read(task, *, prompt, **kwargs):
         fields = json.loads(prompt)
         assert list(fields.values()) == [text]
+        if state in {"not_sent", "receipt_unknown"}:
+            raise AIError(state)
         return SimpleNamespace(output={key: {"state": state} for key in fields})
 
     monkeypatch.setattr("audit.tools.text.get_runtime", lambda: SimpleNamespace(allow_model_tools=True))
@@ -1492,6 +1640,38 @@ def test_msa_suite_reads_the_matching_reports_original_conclusion(tmp_path, monk
     result = clause_6(study, group(("测量系统分析评价", [study]), ("E12", [pgqp1])))
     assert result.status == expected, result.suggestions
     assert len(result.proof.text_readings) == 1
+    if expected == "UNABLE":
+        (gap,) = found(result, UnreadGap)
+        if state == "unknown":
+            assert gap.failure is None
+        else:
+            assert gap.failure is ReadFailure(state)
+            assert [site.locator.cell for site in gap.sources] == ["B5"]
+
+
+def test_msa_suite_keeps_a_failed_own_report_read_separate_from_a_peer_defect(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from audit.checkers.uaes.U05.checker import clause_6
+    from audit.proofs import ReadFailure
+    from documents.ai import AIError
+
+    def report(key, gauge, text, grr):
+        return source(tmp_path, key, [("GRR", [["重复性与再现性"], ["零件号", "AB-4"], ["量具名称", gauge], ["测量参数", "壁厚"], ["结论", text], ["%GRR", grr], ["ndc", 6]])])
+
+    def fail(*args, **kwargs):
+        raise AIError("receipt_unknown")
+
+    monkeypatch.setattr("audit.tools.text.get_runtime", lambda: SimpleNamespace(allow_model_tools=True))
+    monkeypatch.setattr("documents.ai.run_json", fail)
+    study = report("study", "卡尺", "本次综合评估结果需结合附件理解", 5)
+    other = report("other", "千分尺", "可接受", 45)
+    pg = source(tmp_path, "pg", [("PGQP1", [["Part No/零件号:", "AB-4"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["壁厚", "SC", "千分尺"]])])
+    result = clause_6(study, group(("测量系统分析评价", [study, other]), ("E12", [pg])))
+    assert result.status == "UNABLE", result.suggestions
+    (gap,) = found(result, UnreadGap)
+    assert gap.failure is ReadFailure.RECEIPT_UNKNOWN
+    assert [(site.file_version_id, site.locator.cell) for site in gap.sources] == [("study", "B5")]
 
 
 def test_a_special_characteristic_report_that_fails_its_data_is_a_defect_of_the_suite_clause(tmp_path):
@@ -1508,6 +1688,20 @@ def test_a_special_characteristic_report_that_fails_its_data_is_a_defect_of_the_
     assert (grr.source.file_version_id, grr.source.locator.sheet, grr.source.locator.cell) == ("study", "GRR", "B6")
 
 
+def test_both_gauge_indices_share_the_same_frozen_boundary():
+    from dataclasses import replace
+    from decimal import Decimal
+
+    from audit.clauses import ClauseReadError, check_rule_binding
+
+    plan = clause_5.obligations
+    rule = next(row["rule_to_check"] for row in leaf_rules("UAES", "U05")["rules"] if row["id"] == "MSA:5")
+    with pytest.raises(ClauseReadError):
+        check_rule_binding(plan, rule.replace("1.33", "1.335", 1))
+    with pytest.raises(ValueError):
+        replace(plan, fields={**plan.fields, "Cgk": plan.fields["Cgk"].model_copy(update={"lower": Decimal("1.67")})})
+
+
 def test_a_conflicting_cgk_requirement_line_is_a_rule_gap_for_the_customer(tmp_path):
     result = clause_5(source(tmp_path, "record", [("研究", [["Cg", 1.6], ["Cgk", 1.7], ["要求：Cg 和 Cgk ≥ 2"]])]))
     assert result.status == "UNABLE"
@@ -1516,6 +1710,62 @@ def test_a_conflicting_cgk_requirement_line_is_a_rule_gap_for_the_customer(tmp_p
     assert [(src.locator.cell, src.excerpt) for src in gap.sources] == [("A3", "要求：Cg 和 Cgk ≥ 2")]
     assert result.proof.target_checks == ()
     assert gap.mode == "review" and not result.clarifications
+
+
+@pytest.mark.parametrize(
+    ("method", "expected"),
+    [("不做 GR&R", "NG"), ("待定（Kappa）", "NG"), ("非线性", "NG"), ("重复性与再现性", "PASS"), ("不做 GR&R，改用 Kappa", "PASS")],
+)
+def test_plan_distinguishes_a_selected_method_from_an_example_or_exclusion(tmp_path, method, expected):
+    rows = [["序号", "零件号", "量具名称", "量具编号", "测量项目", "计划分析类型"], [1, "Valve-A", "卡尺", "G-1", "长度", method]]
+    target = source(tmp_path, "measurement", [("计划", rows)])
+    cp = source(tmp_path, "plan", [("控制计划", [["零件号", "Valve-A"], ["工序名称/操作描述", "评价/测量技术"], ["成型", "卡尺"]])])
+    result = clause_1(target, group(("控制计划", [cp])))
+    assert result.status == expected
+    if expected == "NG":
+        (point,) = found(result, ScopeDefect)
+        assert point.sources[0].locator.cell == "F2"
+
+
+@pytest.mark.parametrize(("name", "expected"), [("终检及包装", "NG"), ("非终检", "PASS"), ("终检前搬运", "PASS"), ("GP120标签", "PASS")])
+def test_only_the_inspection_operation_itself_requires_a_personnel_study(tmp_path, name, expected):
+    target = source(tmp_path, "study", [("说明", [["研究资料"]])])
+    cp = source(tmp_path, "plan", [("控制计划", [["零件号", "AB-1"], ["工序名称/操作描述", "评价/测量技术"], [name, "人工"]])])
+    result = clause_4(target, group(("控制计划", [cp])))
+    assert result.status == expected
+    assert [doc for doc, _ in supplies(result)] == (["Kappa报告"] if expected == "NG" else [])
+
+
+def test_cgk_printed_requirement_binds_the_adjacent_number_and_excludes_revision_numbers(tmp_path):
+    block = [["Cg", 1.5], ["Cgk", 1.5]]
+    conflict = clause_5(source(tmp_path, "split", [("统计", [*block, ["要求：Cg、Cgk ≥", 1.67]])]))
+    (gap,) = found(conflict, RuleGap)
+    assert conflict.status == "UNABLE" and "1.67" in gap.question
+    assert [src.locator.cell for src in gap.sources] == ["A3", "B3"]
+    same = clause_5(source(tmp_path, "version", [("统计", [*block, ["要求：Cg、Cgk ≥ 1.33（第 2 版）"]])]))
+    assert same.status == "PASS"
+    unread = clause_5(source(tmp_path, "obscured", [("统计", [*block, ["要求：Cg、Cgk ≥", "〔看不清〕"]])]))
+    assert unread.status == "UNABLE" and found(unread, UnreadGap)
+
+
+def test_cgk_each_declared_rating_is_compared_to_its_own_measurements(tmp_path):
+    rows = [["组别", "Cg", "Cgk", "判定"], ["甲", 1.5, 1.5, "NG"], ["乙", 1.1, 1.5, "OK"], ["丙", 1.1, 1.5, "NG"]]
+    target = source(tmp_path, "study", [("分组", rows), ("单项", [["Cg", 1.6], ["Cgk", 1.5], ["判定", "NG"]]), ("勾选", [["Cg", 1.4], ["Cgk", 1.5], ["是否合适", "是 Yes", "✓", "否 No"]])])
+    result = clause_5(target)
+    assert result.status == "NG"
+    assert {point.source.locator.cell for point in found(result, TargetDefect)} == {"B3", "B4"}
+    notes = [note for note in result.proof.notes if "登记冲突" in note]
+    assert len(notes) == 4 and all(any(site in note for note in notes) for site in ("“分组”B2", "“分组”B3", "“单项”A1", "“勾选”A1"))
+    assert {("分组", "D2"), ("分组", "D3"), ("单项", "B3"), ("勾选", "C3"), ("勾选", "D3")} <= {
+        (s.locator.sheet, s.locator.cell) for s in result.proof.scope.searched_sources if s.locator.kind == "xlsx_cell"
+    }
+
+
+def test_cgk_assessment_is_identified_by_its_role_not_a_plan_method_or_title_row_number(tmp_path):
+    plan = [["序号", "零件号", "量具名称", "量具编号", "测量项目", "计划分析类型"], [1, "Valve-A", "卡尺", "G-1", "长度", "Cgk"]]
+    assert clause_5(source(tmp_path, "plan", [("计划", plan)])).status == "NA"
+    report = clause_5(source(tmp_path, "study", [("统计", [[], [], [], [], [], ["能力指数"]])]))
+    assert report.status == "NG" and found(report, ScopeDefect)[0].sources[0].locator.cell == "A6"
 
 
 def test_msa_uncertain_feature_list_asks_once_at_the_unresolved_point(tmp_path):
@@ -1579,6 +1829,20 @@ def test_missing_feature_study_needs_the_entire_candidate_inventory(tmp_path):
     assert check(second, study("d", None)).status == "UNABLE"
 
 
+def test_unresolved_study_keeps_the_requested_feature_and_the_candidate_gauge(tmp_path):
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    target = source(tmp_path, "msa", [("GRR", [["重复性与再现性"], ["零件号", None], ["量具名称", "卡尺"], ["测量参数", "壁厚"], ["结论", "可接受"]])])
+    plan = source(tmp_path, "plan", [("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "AB-4", "壁厚", "卡尺", "G1", "GR&R"]])])
+    pg = source(tmp_path, "feature", [("PGQP1", [["Part No/零件号:", "AB-4"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["壁厚", "SC", "卡尺"]])])
+    result = clause_6(target, group(("测量系统分析评价", [target, plan]), ("E12", [pg])))
+    assert result.status == "UNABLE"
+    (gap,) = found(result, UnreadGap)
+    positions = {(s.file_version_id, getattr(s.locator, "cell", None)) for s in gap.sources}
+    assert {("feature", "B1"), ("feature", "A3"), ("feature", "C3"), ("msa", "B3"), ("msa", "B4")} <= positions
+    assert ("msa", "B5") not in positions
+
+
 @pytest.mark.parametrize("gap", [None, "outside", "hidden", "uncached", "large"])
 def test_only_a_fully_identified_appraiser_study_can_exclude_an_unnamed_gauge(tmp_path, gap):
     from io import BytesIO
@@ -1634,7 +1898,11 @@ def test_only_a_fully_identified_appraiser_study_can_exclude_an_unnamed_gauge(tm
     assert review(appraiser_heading="不存在的评价者栏") is None
     proof = review()
     assert proof.status == "NG"
-    (defect,) = proof.proof_points()
+    # MSA:6 takes the suite's part numbers from its reports when it has no
+    # plan. Closing AB-4's exclusion still leaves the other parts unscoped.
+    (defect,) = [p for p in proof.proof_points() if isinstance(p, ScopeDefect)]
+    (pending,) = [p for p in proof.proof_points() if isinstance(p, UnreadGap)]
+    assert "AB-2" in pending.reason and "AB-3" in pending.reason
     assert frame in defect.sources
     assert {s.locator.cell for s in defect.sources if s.file_version_id == "gauge"} == {"B2", "B3"}
 

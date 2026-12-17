@@ -14,6 +14,7 @@ from ..excel.writer import (
     place_image_bytes_to_sheet,
     save_workbook,
 )
+from ..files.printed import printed_text
 from .observations import is_table_ruling
 from .result import GroupExtraction
 from .spec import OutputMode, OutputSpec, SheetNameMode
@@ -96,6 +97,7 @@ def _attach_pdf_embedded_images(
                 group,
                 max_per_sheet=max_per_sheet,
                 min_bytes=min_bytes,
+                max_width=max_width,
                 embedded_images=output.preserve_pdf_embedded_images,
                 vector_dpi=output.vector_graphic_dpi if output.rasterize_vector_graphics else None,
             )
@@ -136,6 +138,7 @@ def _collect_group_image_placements(
     *,
     max_per_sheet: int,
     min_bytes: int,
+    max_width: int,
     embedded_images: bool = True,
     vector_dpi: int | None = None,
 ) -> tuple[list[tuple[float, float, float, float, bytes]], list[bytes]]:
@@ -145,8 +148,6 @@ def _collect_group_image_placements(
 
     placements: list[tuple[float, float, float, float, bytes]] = []
     fallback_images: list[bytes] = []
-    extracted_by_xref: dict[int, bytes] = {}
-    seen_occurrences: set[tuple[int, int, int, int, int, int]] = set()
     image_count = 0
 
     for page_index in group.pages:
@@ -157,67 +158,9 @@ def _collect_group_image_placements(
 
         page = doc[page_index]
         layout = page_layouts.get(page_index)
-        rects_by_xref: dict[int, list[Any]] = {}
-        candidates: list[tuple[float, int, Any | None, bytes]] = []
-        for image_meta in page.get_images(full=True) if embedded_images else ():
-            if not image_meta:
-                continue
 
-            xref = int(image_meta[0])
-            image_bytes = extracted_by_xref.get(xref)
-            if image_bytes is None:
-                image_dict = doc.extract_image(xref)
-                image_bytes = image_dict.get("image")
-                if not image_bytes or len(image_bytes) < min_bytes:
-                    continue
-                extracted_by_xref[xref] = image_bytes
-
-            rects = rects_by_xref.get(xref)
-            if rects is None:
-                rects = _safe_get_image_rects(page, xref)
-                rects_by_xref[xref] = rects
-            if not rects:
-                candidates.append((0.0, xref, None, image_bytes))
-                continue
-
-            for rect in rects:
-                area = max(0.0, (float(rect.x1) - float(rect.x0)) * (float(rect.y1) - float(rect.y0)))
-                candidates.append((area, xref, rect, image_bytes))
-
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        for _area, xref, rect, image_bytes in candidates:
-            if image_count >= max_per_sheet:
-                break
-            if rect is None or layout is None:
-                fallback_images.append(image_bytes)
-                image_count += 1
-                continue
-
-            occurrence_key = (
-                page_index,
-                xref,
-                int(round(float(rect.x0) * 10)),
-                int(round(float(rect.y0) * 10)),
-                int(round(float(rect.x1) * 10)),
-                int(round(float(rect.y1) * 10)),
-            )
-            if occurrence_key in seen_occurrences:
-                continue
-            seen_occurrences.add(occurrence_key)
-
-            geometry = _map_rect_to_sheet_geometry(rect, layout)
-            if geometry is None:
-                fallback_images.append(image_bytes)
-                image_count += 1
-                continue
-            row_start, col_start, row_end, col_end = geometry
-            placements.append((row_start, col_start, row_end, col_end, image_bytes))
-            image_count += 1
-
-        # A page without a text layer is not read; its words may be drawn as paths, which are no marks.
-        if vector_dpi is None or not page.get_text().strip():
-            continue
-        for rect, image_bytes in _render_vector_graphics(page, dpi=vector_dpi, limit=max_per_sheet - image_count):
+        def place(rect: Any, image_bytes: bytes) -> None:
+            nonlocal image_count
             geometry = _map_rect_to_sheet_geometry(rect, layout) if layout is not None else None
             if geometry is None:
                 fallback_images.append(image_bytes)
@@ -225,8 +168,35 @@ def _collect_group_image_placements(
                 placements.append((*geometry, image_bytes))
             image_count += 1
 
+        if embedded_images:
+            for rect, picture in _render_embedded(page, max_width, min_bytes, max_per_sheet - image_count):
+                place(rect, picture)
+
+        # Text converted to outlines must not supply a picture on an unread page.
+        if vector_dpi is not None and printed_text(page).strip():
+            for rect, picture in _render_vector_graphics(page, dpi=vector_dpi, limit=max_per_sheet - image_count):
+                place(rect, picture)
+
     placements.sort(key=lambda item: (item[0], item[1]))
     return (placements, fallback_images)
+
+
+def _render_embedded(page: Any, max_width: int, min_bytes: int, limit: int):
+    """Only the composited page shows the mask, clipping and overlays at each occurrence."""
+    import fitz
+
+    occurrences = {}
+    for image in page.get_image_info():
+        box = fitz.Rect(image["bbox"]) * page.rotation_matrix & page.rect
+        if not box.is_empty and image["size"] >= min_bytes:
+            occurrences[box] = max(image["width"], image["height"])
+    if not occurrences:
+        return
+    display = page.get_displaylist()
+    for box in sorted(occurrences, key=abs, reverse=True)[:limit]:
+        scale = min(max_width, occurrences[box]) / max(box.width, box.height)
+        pixels = display.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=box, alpha=False)
+        yield box, pixels.tobytes("png")
 
 
 def _render_vector_graphics(page: Any, *, dpi: int, limit: int) -> list[tuple[Any, bytes]]:
@@ -304,19 +274,6 @@ def _build_group_page_layouts(group: GroupExtraction) -> dict[int, dict[str, int
         row_offset += max(0, row_count - skip_rows)
 
     return layouts
-
-
-def _safe_get_image_rects(page: Any, xref: int) -> list[Any]:
-    try:
-        rects = page.get_image_rects(xref)
-    except Exception:
-        return []
-    valid_rects: list[Any] = []
-    for rect in rects:
-        if float(rect.x1) <= float(rect.x0) or float(rect.y1) <= float(rect.y0):
-            continue
-        valid_rects.append(rect)
-    return valid_rects
 
 
 def _map_rect_to_sheet_geometry(rect: Any, layout: dict[str, int | list[float]]) -> tuple[float, float, float, float] | None:

@@ -30,7 +30,7 @@ from audit.models import Locator, PdfBlock, PdfCell, PdfPage
 from audit.proofs import BoundObligation
 
 from agent.execution.checker_runtime import CheckerRuntime, verification_runtime
-from agent.execution.checkpoints import Steps
+from agent.execution.checkpoints import ReceiptUnknown, Steps
 from agent.execution.secure_files import OriginalFiles
 
 MAX_RESULT_BYTES = 16 * 1024 * 1024
@@ -208,7 +208,11 @@ def run_audit(
                         if check is None:
                             continue
                         slot = f"check:{index}:{len(results)}"
-                        if steps and (saved := steps.load(slot)) is not None:
+                        try:
+                            saved = steps.load(slot) if steps else None
+                        except ReceiptUnknown:
+                            saved = _evidence_references(_error(clause, "deep_receipt_unknown"), target.file_version_id)
+                        if saved is not None:
                             if saved.get("clause_id") != clause:
                                 raise AuditRunError("audit_checkpoint_clause_mismatch")
                             results.append(saved)

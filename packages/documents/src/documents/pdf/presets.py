@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from .spec import (
     ColumnPolicy,
     CrossCellTextSplitScope,
@@ -19,15 +21,27 @@ from .spec import (
     TitleSectionRule,
 )
 
+_PROJECT_CODE = r"[a-z]+[0-9]+"
+_FIXTURE_PREFIX = rf"(?:(?P<instance>{_PROJECT_CODE}) ?)?"
+
+
+def _guide(title: str) -> re.Pattern[str]:
+    return re.compile(rf"(?:填写指南 ?{title}|{title} ?填写指南)")
+
+
 PPAP_4_CHECKING_FIXTURE_APPROVAL_REPORT_SPEC = PdfSpec(
     grouping=GroupingSpec(
         mode=GroupingMode.TITLE_SECTIONS,
         section_rules=(
-            TitleSectionRule(label="填写指南-检具清单", all_of=("项目检具清单", "检具号/检具名称可与理想主管tpm进行确认")),
-            TitleSectionRule(label="填写指南-检具认可报告", all_of=("检 具 认 可 报 告", "gd&t图号处填写图")),
+            TitleSectionRule(label="填写指南-检具清单", heading=_guide(rf"(?:{_PROJECT_CODE} ?)?(?:项目)?检具清单")),
+            TitleSectionRule(label="填写指南-检具认可报告", heading=_guide("检具认可报告")),
+            TitleSectionRule(label="填写指南-检具清单", all_of=("检具清单", "检具号/检具名称可与理想主管tpm进行确认")),
+            TitleSectionRule(label="填写指南-检具认可报告", all_of=("检具认可报告", "gd&t图号处填写图")),
             TitleSectionRule(label="填写指南-检具制造认可检查表", all_of=("检具制造认可检查表-b表", "评审证据")),
-            TitleSectionRule(label="检具清单", any_of=("项目检具清单",)),
-            TitleSectionRule(label="检具认可报告", any_of=("检 具 认 可 报 告",)),
+            TitleSectionRule(label="检具清单", heading=re.compile(_FIXTURE_PREFIX + "项目检具清单")),
+            TitleSectionRule(label="检具认可报告", heading=re.compile("检具认可报告"), restart_all_of=("零件号", "检具号", "所附文件", "结论")),
+            # The report also names the fixture list among its attachments.
+            TitleSectionRule(label="检具清单", heading=re.compile(_FIXTURE_PREFIX + "检具清单"), all_of=("序号", "零件号", "检具号", "检具名称")),
             TitleSectionRule(label="检具设计认可检查表-A表", all_of=("检具设计认可检查表", "a表")),
             TitleSectionRule(label="检具制造认可检查表-B表", all_of=("检具制造认可检查表", "b表")),
         ),
@@ -121,7 +135,7 @@ PPAP_2_2_DPVR_SPEC = PdfSpec(
         section_rules=(
             TitleSectionRule(
                 label="DPVR报告",
-                any_of=("试 验 报 告", "试验报告", "TEST REPORT"),
+                any_of=("试验报告", "TEST REPORT"),
                 all_of=("编号",),
             ),
             TitleSectionRule(

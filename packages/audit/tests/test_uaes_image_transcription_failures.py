@@ -111,6 +111,7 @@ def test_reused_pdf_picture_keeps_the_dimension_at_each_placement(tmp_path, monk
     import fitz
     from audit.checker_lib.uaes.evidence import OriginalReads
     from audit.checker_lib.uaes.fmea import Rows
+    from audit.clause_execution import ClauseExecution, active_clause
     from audit.contracts import AuditInput, GroupContextInput
     from documents.original import Original
     from PIL import Image
@@ -121,9 +122,9 @@ def test_reused_pdf_picture_keeps_the_dimension_at_each_placement(tmp_path, monk
     with fitz.open() as pdf:
         page = pdf.new_page()
         page.insert_text((160, 40), "特殊特性符号", fontname="china-s")
-        for y in (100, 200):
+        for y in (100, 200, 300, 400):
             page.insert_text((170, y + 4), "SC")
-        for y, number in [(100, "10"), (200, "20")]:
+        for y, number in [(100, "10"), (200, "20"), (300, "10")]:
             page.insert_image(fitz.Rect(55, y - 15, 145, y + 15), stream=image.getvalue())
             page.insert_text((80, y + 4), number, color=(1, 0, 0) if number == "20" else (0, 0, 0))
         pdf.save(path)
@@ -135,9 +136,26 @@ def test_reused_pdf_picture_keeps_the_dimension_at_each_placement(tmp_path, monk
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", observe)
     target = AuditInput(audit_id="list", file_url=str(path))
-    doc = Original("list", path)
-    rows = Rows(doc, GroupContextInput(by_audit_id={"list": target}), SimpleNamespace(scope=None, reads=OriginalReads(doc)))
-    assert [r[2] for r in rows.drawn_list_rows(target)] == ["10", "20"]
+    doc = Original("study", tmp_path / "study.xlsx")
+    study = AuditInput(audit_id="study", file_url=str(doc.path))
+    rows = Rows(doc, GroupContextInput(by_audit_id={"list": target, "study": study}), SimpleNamespace(scope=None, reads=OriginalReads(doc)))
+    run = ClauseExecution("MSA:6", None, "study")
+    token = active_clause.set(run)
+    try:
+        features, unpictured = rows.drawn_list_rows(target)
+    finally:
+        active_clause.reset(token)
+    (missing,) = unpictured
+    assert missing.file_version_id == "list" and missing.excerpt == "SC" and missing.locator.region[1] > 350
+    assert [row.dimension for row in features] == ["10", "20", "10"]
+    frames = [frame for reading in run.image_readings for frame in reading.frames]
+    for frame, row in zip(frames, features, strict=True):
+        (image,) = (s for s in row.sources if s.kind == "visual")
+        (symbol,) = (s for s in row.sources if s.kind == "structure")
+        assert frame.file_version_id == image.file_version_id == symbol.file_version_id == "list"
+        assert frame.locator == image.locator
+        assert symbol.excerpt == "SC" and symbol.locator != image.locator
+    assert len({frame.locator for frame in frames}) == 3
 
 
 def test_warrant_region_only_accepts_located_fields_missing_from_native_text(monkeypatch):

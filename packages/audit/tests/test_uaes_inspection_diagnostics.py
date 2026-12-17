@@ -64,7 +64,7 @@ def test_same_number_drawing_inscription_mismatch_preserves_both_originals(tmp_p
             "subject_bbox": [650, 750, 950, 950],
             "drawing": True,
             "fully_examined": True,
-            "entries": [{"index": "1", "requirement": "25±2", "bbox": [200, 300, 500, 400]}],
+            "entries": [{"index": "1", "requirement": "25±2", "cavity": None, "geometry": None, "datum": None, "bbox": [200, 300, 500, 400]}],
         },
     )
     peer = AuditInput(audit_id="drawing", file_url=str(pdf_path))

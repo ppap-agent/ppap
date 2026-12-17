@@ -12,6 +12,7 @@ from audit.checker_lib.nio.proof_shard_c import (
     CP_HEADER_COLS,
     CP_HEADER_ROWS,
     CP_PFMEA_FIELDS,
+    CP_REQUIRED_HEADINGS,
     CP_RIGHT_HEADINGS,
     PFMEA,
     PFMEA_HEADER_PATTERNS,
@@ -69,6 +70,7 @@ from audit.tools.carrier_proofs import (
 )
 from audit.tools.compare import contains_match, normalized_text_key
 from audit.tools.layout_extractors import DetailRow
+from audit.tools.scan_transcription import UNREADABLE
 
 _SPECIAL_MARK = re.compile(r"\b(CC|SC|KPC|KCC)\b|[★☆◇◆●]", re.IGNORECASE)
 
@@ -204,7 +206,10 @@ def _pfmea_comparison(proof: Proof, batch: GroupContextInput, *, measures: bool)
         pfmea_ws = pfmea_sheet(reference, fallback=False)
         plan_ws = cp_sheet(carrier)
         if measures and (pfmea_ws is None or plan_ws is None):
-            proof.miss("缺少PFMEA，请补充" if pfmea_ws is None else "缺少控制计划，请补充", file_source(reference))
+            if pfmea_ws is None:
+                proof.missing_sheet(reference, "缺少PFMEA，请补充")
+            if plan_ws is None:
+                proof.missing_sheet(carrier, "缺少控制计划，请补充")
             return proof.finish()
         aliases = PFMEA_MEASURE_FIELDS if measures else {**CP_PFMEA_FIELDS, "special_char": ["特殊特性", "Special Characteristic"]}
         pfmea = cross_rows(reference, aliases, ("process_step",), sheets=(pfmea_ws,) if pfmea_ws is not None else None)
@@ -260,7 +265,7 @@ def _lists(proof: Proof, batch: GroupContextInput, comparison: RelationCriterion
             return proof.finish()
         sheet = cp_sheet(carrier)
         if sheet is None:
-            proof.miss("缺少控制计划，请补充")
+            proof.missing_sheet(carrier, "缺少控制计划，请补充")
             return proof.finish()
         plan = cross_rows(carrier, CP_FIELDS, _OPERATION_FIELDS, sheets=(sheet,))
         if not plan.rows or comparison is None:
@@ -270,6 +275,8 @@ def _lists(proof: Proof, batch: GroupContextInput, comparison: RelationCriterion
         for reference in references:
             reference_sheet = scl_sheet(reference)
             if reference_sheet is None:
+                if reference.source_format == "pdf":
+                    proof.missing_sheet(reference, "缺少特殊特性清单，请补充")
                 continue
             if part_identity(proof, reference, (sheet,), (reference_sheet,), batch=batch, target_role="控制计划", peer_doc_type=SCL):
                 lists.append(cross_rows(reference, SCL_FIELDS, ("char_description",), sheets=(reference_sheet,)))
@@ -410,12 +417,23 @@ def _compare_scl_measures(proof: Proof, plan: Rows, lists: list[Rows], entries: 
                     proof.outcomes.append(Violated(defect=relation.violation()))
 
 
+def _unread_stage(cells: tuple[tuple[int, int, str], ...], options: list[tuple[int, int, str]], distance: int = 4) -> bool:
+    """Only uncertainty in an option or its neighbouring mark affects the selection."""
+    unread = {(r, c) for r, c, text in cells if UNREADABLE in text}
+    if not unread:
+        return False
+    anchors = {(r, c) for r, c, _ in options} | {(r, c) for r, c, text in cells if _STAGE in text}
+    others = {(r, c) for r, c, text in cells if any(label in text for role, labels in CP_REQUIRED_HEADINGS.items() if role != _STAGE for label in labels)}
+    return any(row == r and abs(c - col) <= distance and not any((r, step) in others for step in range(min(c, col) + 1, max(c, col))) for row, col in unread for r, c in anchors)
+
+
 def stage(query: SearchInput[StageSelection]) -> ClauseProof | PreparedProof:
     with read_clause(query.doc, query.rule, PLAN, "在表头勾选生产、批量生产、量产或SOP") as proof:
         carrier = proof.carrier
         if carrier.issue is not None:
             return proof.finish()
-        unpaired: list[EvidenceSource] = []
+        examined: list[EvidenceSource] = []
+        unread = [EvidenceSource(file_version_id=carrier.file_version_id, kind="visual", locator=PdfPage(page=n)) for n in carrier.unread_pages]
         for sheet in workbook(carrier).worksheets:
             cells = stage_cells(sheet, range(1, min(CP_HEADER_ROWS, sheet.max_row) + 1), max_columns=CP_HEADER_COLS)
             chosen, stray, options = selected_stages(cells, max_distance=query.obligation.max_distance)
@@ -423,33 +441,25 @@ def stage(query: SearchInput[StageSelection]) -> ClauseProof | PreparedProof:
                 proof.met(*(cell(carrier, sheet, row, col).source for row, col in chosen[query.obligation.stage]), summary="生产阶段已勾选")
                 return proof.finish()
             area = span(carrier, sheet, end=min(CP_HEADER_ROWS, sheet.max_row), right=min(CP_HEADER_COLS, sheet.max_column))
-            if chosen:
-                proof.miss("只勾选了非生产/SOP阶段", area, *(cell(carrier, sheet, row, col).source for positions in chosen.values() for row, col in positions))
+            # Absence needs every candidate sheet. One verified selection is sufficient.
+            examined.append(area)
+            graphic = stage_graphic(carrier, sheet, options, query.optical) if options and not chosen else None
+            if graphic and graphic[0] is True:
+                proof.met(*graphic[1], summary="原件生产阶段勾选已确认")
                 return proof.finish()
-            if not options:
-                if stray:
-                    unpaired.append(area)
-                continue
-            graphic = stage_graphic(carrier, sheet, options, query.optical)
-            if graphic is not None:
+            if _unread_stage(cells, options, query.obligation.max_distance):
+                unread.append(area)
+            elif graphic:
                 selected, sources = graphic
-                if selected is True:
-                    proof.met(*sources, summary="原件生产阶段勾选已确认")
-                elif selected is False:
-                    proof.miss("原件生产/SOP阶段未勾选", *sources)
-                else:
-                    proof.gap("原件阶段区域中的生产/SOP勾选无法确认", *sources)
-            elif carrier.source_format == "pdf":
-                proof.gap("尚未从PDF原件确认实际阶段勾选", area)
-            elif stray:
-                proof.gap("表头有勾选符号，但旁边没有可识别的控制计划类型文字", area)
-            else:
-                proof.miss("未勾选任何控制计划类型", area)
-            return proof.finish()
-        if unpaired:
-            proof.gap("表头有勾选符号，但旁边没有可识别的控制计划类型文字", *unpaired)
+                (examined if selected is False else unread).extend(sources)
+            elif stray or (options and not chosen and carrier.source_format == "pdf"):
+                unread.append(area)
+            elif chosen:
+                examined.extend(cell(carrier, sheet, row, col).source for positions in chosen.values() for row, col in positions)
+        if unread:
+            proof.gap("控制计划类型或相邻勾选未读清，无法确认生产阶段是否勾选", *unread)
         else:
-            proof.miss("未检测到任何适用阶段信息", *(span(carrier, sheet, end=min(CP_HEADER_ROWS, sheet.max_row)) for sheet in workbook(carrier).worksheets))
+            proof.miss("表头中未找到已勾选的生产或SOP阶段", *examined)
         return proof.finish()
 
 
@@ -465,9 +475,12 @@ def headers(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, FormV
         elif role == _STAGE:
             stage_row, _ = locations[role][0]
             cells = stage_cells(sheet, range(stage_row - 1, stage_row + 3), max_columns=sheet.max_column)
-            choices, _, _ = selected_stages(cells, header_check=True)
+            choices, _, options = selected_stages(cells, header_check=True)
             area = span(carrier, sheet, start=max(1, stage_row - 1), end=min(sheet.max_row, stage_row + 2))
-            result[role] = CheckedOptions({_STAGES[name]: tuple(cell(carrier, sheet, r, c).source for r, c in positions) for name, positions in choices.items()}, area)
+            if len(choices) < 2 and _unread_stage(cells, options):
+                result[role] = Unread("控制计划类型或相邻勾选未读清，无法确认是否只勾选一项", area)
+            else:
+                result[role] = CheckedOptions({_STAGES[name]: tuple(cell(carrier, sheet, r, c).source for r, c in positions) for name, positions in choices.items()}, area)
         else:
             facts = []
             for r, c in locations[role]:

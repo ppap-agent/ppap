@@ -53,6 +53,27 @@ def form(request, tmp_path):
     return save
 
 
+def test_unclassified_content_read_failure_does_not_hide_missing_signoff(form, monkeypatch):
+    from types import SimpleNamespace
+
+    from audit.proofs import ReadFailure
+    from documents.ai import AIError
+
+    def fail(task, **kwargs):
+        assert task == "uaes_packaging_body_facts"
+        raise AIError("not_sent")
+
+    monkeypatch.setattr("audit.tools.text.get_runtime", lambda: SimpleNamespace(allow_model_tools=True))
+    monkeypatch.setattr("documents.ai.run_json", fail)
+    path = form(["包装方案", "避免零件边缘相互挤压"])
+    result = required_content_and_marks(path)
+    assert result.status == "NG"
+    points = verified(result, path).proof_points()
+    (gap,) = [p for p in points if isinstance(p, UnreadGap)]
+    assert gap.failure is ReadFailure.NOT_SENT
+    assert {p.point_id for p in points if isinstance(p, ScopeDefect)} == {"slot:编制", "slot:审核", "slot:批准"}
+
+
 def test_missing_content_and_missing_signoff_are_both_reported(form):
     path = form(["包装方案"])
     result = required_content_and_marks(path)

@@ -10,6 +10,7 @@ from typing import Any, NamedTuple, TypeVar, overload
 
 from documents.excel.emf import placed_inscriptions
 from documents.excel.visual import cells_only_workbook
+from documents.images import visible_rgb
 from documents.original import Original
 from documents.table.address import ref
 
@@ -35,6 +36,13 @@ class StampReading(NamedTuple):
     sources: tuple[EvidenceSource, ...]
 
 
+def controlled_inscriptions(doc: Original, *, whole_picture: bool = False):
+    """Only the complete legend, not a control-related word inside a longer caption."""
+    for table, visual, text in placed_inscriptions(doc.path, doc.snapshot, whole_picture=whole_picture):
+        if "".join(unicodedata.normalize("NFKC", text).split()).casefold() in {"受控", "controlled"}:
+            yield table, visual, text
+
+
 def controlled_stamp(doc: Original, item: AuditInput, reads: OriginalReads, *, field: str = "controlled_stamp", verify_illegible: bool = True) -> StampReading:
     """Check for a placed stamp inscription or a visual witness. Only an inspected, illegible mark can fail for illegibility."""
     try:
@@ -43,10 +51,9 @@ def controlled_stamp(doc: Original, item: AuditInput, reads: OriginalReads, *, f
             if sheets and all(not sheet.get("visual_evidence") for sheet in sheets):
                 sources = tuple(reads.record(ExcelSheet(sheet=sheet["id"]), "") for sheet in sheets)
                 return StampReading("absent", f"已核对全部{len(sheets)}张工作表，原件没有可承载印章的图形或图片。", sources)
-        for table, visual, text in placed_inscriptions(doc.path, doc.snapshot):
+        for table, visual, text in controlled_inscriptions(doc):
             area = visual.get("range") or visual.get("bounds") or ([visual["from"]["row"], visual["from"]["column"]] * 2 if "from" in visual else None)
-            legend = "".join(unicodedata.normalize("NFKC", text).split()).casefold()
-            if legend in {"受控", "controlled"} and area:
+            if area:
                 first_row, first_column, last_row, last_column = area
                 source = reads.record({"kind": "xlsx_range", "sheet": table["id"], "start": ref(first_row, first_column), "end": ref(last_row, last_column)}, text, visual=True)
                 return StampReading("present", "原件中盖有受控章（图片内文字“" + text.strip() + "”）。", (source,))
@@ -89,7 +96,7 @@ def picture_png(data: bytes | None) -> bytes | None:
     output = BytesIO()
     try:
         with Image.open(BytesIO(data)) as image:
-            image.convert("RGB").save(output, format="PNG")
+            visible_rgb(image).save(output, format="PNG")
         return output.getvalue()
     except (ValueError, OSError):
         pass
@@ -102,7 +109,7 @@ def picture_png(data: bytes | None) -> bytes | None:
         try:
             rendered = convert_office(data, source_suffix="emf" if is_emf else "wmf", target_suffix="png", output_filter="png", label="Picture")
             with Image.open(BytesIO(rendered)) as image:
-                image.convert("RGB").save(output, format="PNG")
+                visible_rgb(image).save(output, format="PNG")
             return output.getvalue()
         except (LegacyDocConversionError, ValueError, OSError):
             return None
@@ -185,9 +192,9 @@ def dimension_text(fact: DrawnDimension) -> str | None:
     return text + ("Ⓔ" if fact.envelope else "")
 
 
-def read_dimension(page: Any, area: Any, cache: dict[bytes, DrawnDimension]) -> DrawnDimension:
-    """Reuse the transcription of identical rendered pixels only, never the first occurrence of an image object."""
+def read_dimension(page: Any, area: Any, *, version: str) -> tuple[DrawnDimension, PdfPage]:
+    """The runtime reuses identical pixels. Each placement still needs its own original and frame."""
+    area = area & page.rect
+    location = PdfPage(page=page.number + 1, region=tuple(area))
     image = page.get_pixmap(clip=area, dpi=min(600, int(1200 * 72 / max(area.width, 1.0)))).tobytes("png")
-    if image not in cache:
-        cache[image] = transcribe_field(image, DIMENSION_PROMPT, DrawnDimension, f"第{page.number + 1}页的尺寸图片", location=PdfPage(page=page.number + 1, region=tuple(area)))
-    return cache[image]
+    return transcribe_field(image, DIMENSION_PROMPT, DrawnDimension, f"第{location.page}页的尺寸图片", location=location, version=version), location

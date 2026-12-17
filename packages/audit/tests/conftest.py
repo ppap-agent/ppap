@@ -35,7 +35,10 @@ def frozen_uaes_proofs(monkeypatch):
         doc = Original(source.name, source) if isinstance(source, Path) else source
         paths = {key: Path(value.file_url) for key, value in group.by_audit_id.items()}
         paths[doc.file_version_id] = doc.path
-        text = preset_clause_text("UAES", self.identifier)
+        if group.rules_by_id:
+            text = next(row["rule_to_check"] for row in group.rules_by_id[doc.file_version_id].rules if row["id"] == self.identifier)
+        else:
+            text = preset_clause_text("UAES", self.identifier)
         checked = ProofChecker.verify_clause_proof(
             item.proof,
             target_version=doc.file_version_id,

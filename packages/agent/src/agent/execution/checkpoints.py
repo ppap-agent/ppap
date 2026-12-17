@@ -13,6 +13,10 @@ STEP_PATH = "/v1/ppap/checkpoint"
 MAX_STEP = 16 * 1024 * 1024
 
 
+class ReceiptUnknown(ValueError):
+    """The same model request is already reserved without a confirmed response."""
+
+
 class Steps(Protocol):
     def load(self, slot: str) -> dict[str, Any] | None: ...
     def save(self, slot: str, data: dict[str, Any]) -> None: ...
@@ -42,6 +46,8 @@ class GuestSteps:
             conn.request("POST", STEP_PATH, body, {"Authorization": "Bearer " + self.token})
             response = conn.getresponse()
             raw = response.read(MAX_STEP + 1)
+            if response.status == 409:
+                raise ReceiptUnknown("audit_model_receipt_unknown")
             if response.status != 200 or len(raw) > MAX_STEP:
                 raise ValueError("audit_checkpoint_unavailable")
             return json.loads(raw)

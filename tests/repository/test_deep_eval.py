@@ -43,6 +43,32 @@ def _report(tmp_path, lines, meta=None, *, check=True):
     return json.loads((tmp_path / "summary.json").read_text(encoding="utf-8")) if check else done
 
 
+def test_usage_belongs_to_the_actual_send_after_a_connection_failure_or_restore(monkeypatch):
+    import runpy
+    from uuid import uuid4
+
+    from agent.execution.gateway import Grants
+
+    bench = runpy.run_path(str(ROOT / "bench/deep-audit/deep_eval.py"))
+    requests, timeline = bench["_Requests"](), bench["_Timeline"]()
+    requests.install(monkeypatch)
+    grants = Grants("model")
+    token = grants.issue(uuid4())
+    for target, finish in [("unavailable", grants.finish_not_sent), ("reused", grants.finish_duplicate)]:
+        timeline({"stage": "check", "target": target})
+        lease, _ = grants.authorize(token, {"model": "model", "input": target}, 100)
+        finish(lease)
+    timeline({"stage": "check", "target": "actual"})
+    lease, _ = grants.authorize(token, {"model": "model", "input": "sent"}, 100)
+    grants.record_usage(lease, {"input_tokens": 5, "output_tokens": 3}, failure={"transport_error": "ProviderStatus", "provider_status": 200, "last_event": "response.failed"})
+    lease, _ = grants.authorize(token, {"model": "model", "input": "sent", "reasoning": {"effort": "high"}}, 100)
+    grants.record_usage(lease, {"input_tokens": 25, "output_tokens": 10})
+    failed, request = requests.take(timeline)
+    assert (failed["failure"], failed["input_tokens"], failed["output_tokens"]) == ("response.failed", 5, 3)
+    assert request["failure"] is None
+    assert (request["target"], request["effort"], request["input_tokens"], request["output_tokens"]) == ("actual", "high", 25, 10)
+
+
 def test_review_outcomes_are_set_against_the_reference_over_every_expected_row(tmp_path):
     batch, rows, ng = _ng_rows()
     lines = [

@@ -19,6 +19,7 @@ from audit.checker_lib.uaes.capability import (
     REPORT_LAYOUTS,
     Report,
     ReportTableReads,
+    SampleCount,
     StudyRegion,
     _placed,
     column_rows,
@@ -28,14 +29,16 @@ from audit.checker_lib.uaes.capability import (
     metric,
     read_named_parameters,
     solid_fill,
+    summary_cell,
+    summary_headers,
     target_table_rows,
 )
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts
 from audit.checker_lib.uaes.materials import drawing_identity as drawing_identity_of
 from audit.checker_lib.uaes.materials import layout_id, untyped_drawings
-from audit.checker_lib.uaes.process_capability_rules import _MIN_READINGS, _STATISTICS
-from audit.checker_lib.uaes.resources.capability import _NAME, _PROC, DRAWING_SECTION, DRAWING_TABLE, MEASURED_FIELDS, PLAN_SECTION, SUMMARY_FIELDS, SUMMARY_SECTION
+from audit.checker_lib.uaes.process_capability_rules import _STATISTICS, PPK_MISSING, SUMMARY_CPK_BLANK, SUMMARY_PPK_BLANK, SUMMARY_REQUIRED, SUMMARY_ROW
+from audit.checker_lib.uaes.resources.capability import _NAME, _PROC, DRAWING_SECTION, DRAWING_TABLE, MEASURED_FIELDS, PLAN_SECTION, SUMMARY_FIELDS
 from audit.clause_execution import active_clause
 from audit.contracts import AuditInput
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet
@@ -77,14 +80,6 @@ _YELLOW = {"FFFFFF00", "00FFFF00"}
 _MARK = {"√", "✓", "x", "*", "是", "yes", "sc", "cc", "kc", "k", "g", "s", "★", "●"}
 
 # Exact passages of the frozen clause texts (preset_rules.json); a proof may only quote the rule it was made for.
-SAMPLE_LIMIT = "样本数量不少于 125"
-CPK_LIMIT = "即 Cpk ≥ 1.33"
-PPK_LIMIT = "即 Ppk ≥ 1.67"
-PPK_MISSING = "任一报告只给出 Cpk、没有给出 Ppk 值的，本条不通过"
-SUMMARY_REQUIRED = "文件必须包含能力值汇总清单"
-SUMMARY_ROW = "若有任一结果值低于目标值，则该行“反应计划”或“备注”必须有内容"
-SUMMARY_CPK_BLANK = "该行反应计划和备注都空白的，本条不通过"
-SUMMARY_PPK_BLANK = "清单中某一行 CPK 达标、PPK 结果留空，且该行反应计划和备注也空白的，本条不通过"
 DIRECTORY_PAGE = "过程能力分析报告必须包含目录页"
 STUDY_COMPLETE = "目录有记录、报告内无对应研究页或研究页无可读能力值的，按“报告未齐套”判不通过"
 DRAWING_COVERAGE = "均须能在能力研究报告中找到对应研究页；缺失即不通过"
@@ -113,21 +108,32 @@ def _plain(amount: Fraction) -> str:
     return format((Decimal(amount.numerator) / Decimal(amount.denominator)).normalize(), "f")
 
 
-_METRIC_QUOTES = {"读数次数": SAMPLE_LIMIT, "Cpk": CPK_LIMIT, "Ppk": PPK_LIMIT}
-
-
-def _metric_proof(read: ReportTableReads, report: Report, field: str, criterion: BoundsCriterion) -> ClauseProof:
-    quote = _METRIC_QUOTES[field]
+def _metric_proof(read: ReportTableReads, report: Report, field: str, plan: ProcessLimits | PerformanceLimit) -> ClauseProof:
+    criterion = plan.fields[field]
+    if field == "读数次数" and isinstance(plan, ProcessLimits):
+        quote = f"样本数量{plan.count_term} {criterion.lower}"
+    else:
+        quote = f"即 {field} {'≥' if criterion.lower_inclusive else '>'} {criterion.lower}"
     point_id = f"{report.where}/{field}"
     value = report.values.get(field)
     source = read.metric_source(report, field)
 
-    if field == "读数次数" and report.bounded and value is not None:
-        # The number of tokens bounds the number of populated cells. It cannot prove sufficiency.
-        if not criterion.accepts(str(value)):
-            observation = f"{report.where}实测结果区域有读数的单元格最多{value}个，少于{criterion.lower}"
-            return ClauseProof(outcomes=(observed_defect(point_id, f"样本数不少于{criterion.lower}", observation, quote, (source,)),))
-        return ClauseProof(outcomes=(_gap(point_id, field, "有读数单元格的上限不能证明实测样本数"),))
+    samples = read.measured_count(report) if field == "读数次数" else None
+    if samples is not None:
+        sources = samples.sources + ((source,) if source else ())
+        if samples.maximum is None or not samples.sources:
+            return ClauseProof(outcomes=(_gap(point_id, field, "实测区域未读清或无法唯一对应本报告。", sources),))
+        enough_possible = criterion.accepts(str(samples.maximum))
+        enough_confirmed = criterion.accepts(str(samples.minimum))
+        if not enough_possible and (value != samples.maximum or source is None):
+            observation = f"{report.where}实测结果区域有读数的单元格最多{samples.maximum}个，不满足“{quote}”"
+            return ClauseProof(outcomes=(observed_defect(point_id, quote, observation, quote, sources),))
+        if value is not None and samples.excludes(value):
+            return ClauseProof(outcomes=(_gap(point_id, field, f"{report.where}统计读数{value}与实测区域计数不符，需核实统计范围。", sources),))
+        if value is None and enough_confirmed:
+            return ClauseProof(outcomes=(Met(witnesses=samples.sources, summary=f"{report.where}实测区域至少有{samples.minimum}个读数。"),))
+        if enough_possible and not enough_confirmed:
+            return ClauseProof(outcomes=(_gap(point_id, field, "有读数单元格的上限不能证明实测样本数。", sources),))
     if field == "Ppk" and report.only_cpk and value is None:
         return ClauseProof(outcomes=(observed_defect(point_id + "/missing", "报告给出Ppk实测值", "只列出Cpk，没有给出Ppk值", PPK_MISSING, (report.ppk_scope,)),))
 
@@ -147,7 +153,11 @@ def _metric_proof(read: ReportTableReads, report: Report, field: str, criterion:
         reason = report.gaps.get(field, f"{field}未能定位到原件中可核验的数值。")
         fact = Unread(read.named(_placed(f"{report.where}：{reason}", reason, report.where)), source)
         point_id += "/unread"
-    return check_scalar(fact, criterion, point_id=point_id, field=field, rule_quote=quote)
+    proof = check_scalar(fact, criterion, point_id=point_id, field=field, rule_quote=quote)
+    if samples is not None and isinstance(met := proof.outcomes[0], Met):
+        counted = Met(point_id=point_id, witnesses=(*met.witnesses, *samples.sources), summary=met.summary)
+        return ClauseProof(outcomes=(counted,), target_checks=proof.target_checks)
+    return proof
 
 
 def _report_proof(read: ReportTableReads, parts: list[ClauseProof], notes: Iterable[str] = ()) -> ClauseProof:
@@ -155,44 +165,48 @@ def _report_proof(read: ReportTableReads, parts: list[ClauseProof], notes: Itera
 
 
 def minimum_count_and_value(read: ReportTableReads, requirement: ProcessLimits) -> ClauseProof:
-    return _report_proof(read, [_metric_proof(read, report, field, criterion) for report in read.read_reports(read.scope) for field, criterion in requirement.fields.items()])
+    return _report_proof(read, [_metric_proof(read, report, field, requirement) for report in read.read_reports(read.scope) for field in requirement.fields])
 
 
-def count_reminders(read: ReportTableReads, reports) -> list[str]:
+def count_reminders(read: ReportTableReads, reports, minimum: int) -> list[str]:
     """Compare a stated plan with the count in exactly the same physical report."""
     reminders = []
-    for sheet, plans in counted_fields(read.scope):
-        related = [report for report in reports if str(report.where) == f"“{sheet.title}”"]
-        if len(related) != 1 or related[0].bounded:
+    by_sheet = {sheet.title: plans for sheet, plans in counted_fields(read.scope)}
+    for report in reports:
+        samples = read.measured_count(report)
+        if samples is None:
+            stated = report.values.get("读数次数")
+            source = read.metric_source(report, "读数次数")
+            if source is None or stated is None or stated != stated.to_integral_value() or stated < 0:
+                continue
+            samples = SampleCount((source,), int(stated), int(stated))
+        if samples.maximum is None or not samples.sources:
             continue
-        readings = related[0].values.get("读数次数")
-        if readings is None:
-            continue
+        ref = report.cells.get("读数次数")
+        plans = by_sheet.get(ref[0].title, {}) if ref else {}
+        planned = None
         if len(plans) == 1:
             planned, cell = next(iter(plans.items()))
-            if planned != readings:
-                read.cite(sheet, cell.row, cell.column)
-                reminders.append(f"提醒：“{sheet.title}”{cell.coordinate}规定样本数{planned}与本表实际读数{readings}不符")
+            if ref and samples.excludes(planned):
+                read.cite(ref[0], cell.row, cell.column)
+                count = samples.minimum if planned < samples.minimum else samples.maximum
+                bound = "" if samples.minimum == samples.maximum else "至少" if planned < samples.minimum else "最多"
+                reminders.append(f"提醒：{report.where}{cell.coordinate}规定样本数{planned}与本表实际读数{bound}{count}不符")
         elif plans:
-            reminders.append(f"“{sheet.title}”载明多个不同规定样本数，不能确定计划与实际读数是否相符")
+            reminders.append(f"{report.where}载明多个不同规定样本数，不能确定计划与实际读数是否相符")
+        if samples.maximum < minimum and planned != minimum:
+            bound = "" if samples.minimum == samples.maximum else "最多"
+            reminders.append(f"提醒：{report.where}规定样本数{minimum}与实际读数{bound}{samples.maximum}不符")
     return reminders
 
 
 def explicit_minimum_value(read: ReportTableReads, requirement: PerformanceLimit) -> ClauseProof:
-    reminders_here: list[str] = []
     reports = read.indexed_reports(read.scope)
-    parts = [_metric_proof(read, report, field, limit) for report in reports for field, limit in requirement.fields.items()]
-    for report in reports:
-        # The sample size is PCE:1's count; this clause sets none of its own and only reminds where the
-        # prescribed 125 and the readings actually taken differ.
-        readings = report.values.get("读数次数")
-        if readings is not None and readings < _MIN_READINGS:
-            count = f"最多{readings}" if report.bounded else str(readings)
-            reminders_here.append(f"提醒：{report.where}规定样本数125与实际读数{count}不符")
-    reminders = count_reminders(read, reports)
+    parts = [_metric_proof(read, report, field, requirement) for report in reports for field in requirement.fields]
+    reminders = count_reminders(read, reports, requirement.reminder_count)
     if read.unreadable_pdf():
         parts.append(ClauseProof(outcomes=(_gap("ppk-unobserved", "相关页的Ppk", "另有未读页面，其Ppk未核实。"),)))
-    return _report_proof(read, parts, reminders[:3] + reminders_here[:3])
+    return _report_proof(read, parts, reminders)
 
 
 def target_overrides(read: ReportTableReads, part: str | None) -> tuple[dict[tuple[str, str], Decimal | None], dict[tuple[str, str], list[EvidenceSource]], list[str]]:
@@ -204,16 +218,13 @@ def target_overrides(read: ReportTableReads, part: str | None) -> tuple[dict[tup
         try:
             with read.reading(item, PLAN_LAYOUTS, ("PGQP1",)):
                 for sheet in worksheets(read.scope):
-                    if compact(sheet.title) != "pgqp1":
+                    other = single(tuple(read.identities(sheet, PART_LABELS, full_sheet=True)))
+                    if part and other and part != other:
                         continue
-                    for name, key, cell in target_table_rows(read, sheet, SUMMARY_SECTION, ("tCpk", "tPpk")):
-                        other = read.identity(sheet, PART_LABELS)
+                    for name, key, cell, wanted in target_table_rows(read, sheet):
                         if not part or not other:
                             gaps.append(f"{name_of_source}列有能力目标，但零件号未能唯一核实")
                             break
-                        if part != other:
-                            continue
-                        wanted = metric(cell.value, target=True)
                         rec = (name, key)
                         locations.setdefault(rec, []).append(read.facts.cite(sheet, cell.row, cell.column))
                         targets[rec] = None if rec in targets and targets[rec] != wanted else wanted
@@ -245,9 +256,6 @@ def _blank(value: object) -> str:
 def _bare(error: object) -> str:
     """A read error as the original shows it, without the converted row it was found on."""
     return re.sub(r"（第\d+行）", "", str(error))
-
-
-_ON_TARGET = "CPK、PPK结果都填写且不低于目标值（目标以PGQP1为准，其次报告自带；都未载明的按Cpk≥1.33、Ppk≥1.67），否则在该行反应计划或备注写明内容"
 
 
 _CPK_HINT = "请在汇总清单填入该特性的CPK目标值和研究页的实测CPK，低于目标的写明反应计划；确实不填CPK的，在反应计划或备注写明原因。"
@@ -352,6 +360,11 @@ def _summary_inventory(read: ReportTableReads) -> list[PointOutcome]:
     return gaps or [observed_defect("summary-missing", "文件包含能力值汇总清单", "文件中没有能力值汇总清单。", SUMMARY_REQUIRED, sites)]
 
 
+def _written_target(value: Decimal | None) -> BoundsCriterion | None:
+    """The rule compares declared goals inclusively. Only an absent goal uses the frozen default."""
+    return BoundsCriterion(unit="无量纲", lower=value, require_number=True) if value is not None else None
+
+
 def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], notes: list[str], requirement: ResultsOrPlan) -> str:
     """The rows' defects and open readings go to ``outcomes``; the summary a passing list earns is returned."""
     ctx = read.scope
@@ -361,55 +374,73 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
     if ctx.workbook is None:
         outcomes.append(_gap("summary-unread", "能力值汇总清单", "原件汇总清单未能读出。"))
         return ""
-    for sheet in worksheets(ctx):
+
+    def sections():
+        for sheet in worksheets(ctx):
+            headings = list(summary_headers(sheet, _STATISTICS))
+            if not headings:
+                if "汇总" in compact(sheet.title):
+                    opens.append(_gap(f"{sheet.title}/summary-open", "能力汇总的表头", f"“{sheet.title}”疑似能力汇总，但未能核实结果列。"))
+                continue
+            targets = target_overrides(read, single(tuple(read.identities(sheet, PART_LABELS, full_sheet=True))))
+            for band, end in headings:
+                try:
+                    columns = band.columns(sheet)
+                except ReadAbort as stop:
+                    if not stop.unread:
+                        raise
+                    opens.append(_gap(f"{sheet.title}/{band.rows.start}/summary-open", "能力汇总的表头", stop.message))
+                    continue
+                yield sheet, band.rows, end, columns, targets
+
+    for sheet, heading, end, cols, (overrides, target_sources, target_gaps) in sections():
         ws = sheet.ws
-        # Four target/result columns themselves establish a summary, independent of its title.
-        try:
-            table = declared_header(sheet, SUMMARY_SECTION, "name", "Cpk", "Ppk") or declared_header(sheet, SUMMARY_SECTION, "name", "Ppk") or declared_header(sheet, SUMMARY_SECTION, "name", "Cpk")
-        except ReadAbort as stop:
-            if not stop.unread:
-                raise
-            opens.append(_gap("summary-open", "能力汇总的表头", stop.message))
-            continue
-        if not table:
-            if "汇总" in compact(ws.title):
-                opens.append(_gap("summary-open", "能力汇总的表头", f"“{ws.title}”疑似能力汇总，但未能核实结果列。"))
-            continue
         saw_summary = True
-        start, cols = table
-        overrides, target_sources, target_gaps = target_overrides(read, read.identity(sheet, PART_LABELS))
-        candidates, unread = read.characteristic_rows(sheet, start, cols["name"])
+        candidates, unread = read.characteristic_rows(sheet, heading[-1], cols["name"], stop=end)
         rows = []
+        results = [cols[key] for key in _STATISTICS if key in cols]
+        measurements = results + [cols["t" + key] for key in _STATISTICS if "t" + key in cols]
+        independent: dict[int, int] = {}
         for r in candidates:
-            cell = ws.cell(r, cols["name"])
-            name = compact(cell.value)
-            if cell.data_type == "e" or (name in _EMPTY and unread(r, cell.column)):
-                site = read.facts.cite(sheet, r, cell.column)
-                opens.append(_gap(f"{ws.title}/{r}/name", "能力汇总的特性名称", f"{read.place(sheet, r, cell.column)}特性名称未能核实。", (site,)))
+            cell = summary_cell(sheet, r, cols, "name", candidates)
+            name = compact(cell.value) if cell is not None else ""
+            # A merged name alone does not create another record in an empty template.
+            if cell is not None and cell.row != r:
+                marker = next((col for col in measurements if ws.cell(r, col).value not in (None, "") or unread(r, col)), None)
+                if marker is None:
+                    continue
+                independent[r] = marker
+            orphaned = [col for col in results if name in _EMPTY and metric(ws.cell(r, col).value) is not None]
+            if cell is None or orphaned or cell.data_type == "e" or (name in _EMPTY and unread(cell.row, cell.column)):
+                sites = [read.facts.cite(sheet, r, col) for col in (cols["name"], *orphaned)]
+                opens.append(_gap(f"{ws.title}/{r}/name", "能力汇总的特性名称", f"{read.place(sheet, r, cols['name'])}特性名称未能核实。", sites))
             elif name not in _EMPTY | _NAME:
                 rows.append(r)
         # A reaction-plan or remark column the PDF conversion did not keep is read under its printed header (574's 备注).
-        marks = {key: read.pdf_column_marks(sheet, start, cols, rows, SUMMARY_FIELDS[key]) for key in requirement.alternatives if key not in cols}
+        marks = {key: read.pdf_column_marks(sheet, heading, cols, rows, SUMMARY_FIELDS[key]) for key in requirement.alternatives if key not in cols}
         # A completely read header without a CPK column: the list writes no CPK result on any row (m6 PCE-3 review).
-        cpk_absent = "Cpk" not in cols and not header_mentions(sheet, start, cols, "cpk")
+        cpk_absent = "Cpk" not in cols and not header_mentions(sheet, heading, cols, "cpk")
         for r in rows:
-            raw = {key: ws.cell(r, col).value for key, col in cols.items()}
+            cells = {key: summary_cell(sheet, r, cols, key, candidates, rows) for key in cols}
+            raw = {key: cell.value if cell is not None else None for key, cell in cells.items()}
+            unknown = {key for key, cell in cells.items() if cell is None or (compact(cell.value) in _EMPTY and unread(cell.row, cell.column))}
             name = compact(raw.get("name"))
             at = read.place(sheet, r, cols["name"])
-            identity = read.facts.cite(sheet, r, cols["name"])
-            row_evidence = [identity]
+            identity = [read.facts.cite(sheet, r, cols["name"])]
+            if r in independent:
+                identity.append(read.facts.cite(sheet, r, independent[r]))
+            row_evidence = list(identity)
             pending_reaction = False
             reactions: list[EvidenceSource] = []
             written_plans: list[EvidenceSource] = []
             for key in requirement.alternatives:
                 if key in cols:
-                    cell = ws.cell(r, cols[key])
-                    record = read.facts.cite(sheet, r, cell.column)
-                    if compact(cell.value) in _EMPTY and unread(r, cell.column):
+                    record = read.facts.cite(sheet, r, cols[key])
+                    if key in unknown:
                         pending_reaction = True
                         reactions.append(record)
                         continue
-                    written = cell.data_type != "e" and compact(cell.value) not in _EMPTY
+                    written = cells[key].data_type != "e" and compact(raw[key]) not in _EMPTY
                 elif (marked := marks.get(key)) is not None:
                     if (mark := marked[r]) is None:
                         pending_reaction = True
@@ -423,9 +454,9 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
                     written_plans.append(record)
             planned = True if written_plans else None if pending_reaction else False
 
-            def established() -> None:
-                # Only the satisfied branch supplies witnesses. Other reads remain search locations.
-                witnesses = (identity, *written_plans) if planned else tuple(row_evidence)
+            def established(on_target: bool | None) -> None:
+                # A plan is an alternative, not the evidence for a claim that both values met their targets.
+                witnesses = tuple(row_evidence) if on_target else (*identity, *written_plans)
                 outcomes.append(Met(point_id=f"{ws.title}/{r}/results-or-reaction", witnesses=witnesses))
 
             def failed_row(reason: str, observation: str, *operands: EvidenceSource, hint: str = "", named: bool = True, quote: str = SUMMARY_ROW) -> None:
@@ -433,10 +464,12 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
                 # measured Cpk, or present the alternative "reaction plan / explanation" as two missing fields.
                 seen = f"“{raw['name']}”{observation}" if named else observation
                 notes.append(reason + hint)
-                outcomes.append(observed_defect(f"{ws.title}/{r}/results-or-reaction", _ON_TARGET, seen, quote, (*operands, *row_evidence, *reactions)))
+                condition = "不低于目标值" if requirement.cpk.lower_inclusive else "满足目标要求"
+                target = f"CPK、PPK结果都填写且{condition}（目标以PGQP1为准，其次报告自带；都未载明的按{requirement.default_limits}），否则在该行反应计划或备注写明内容"
+                outcomes.append(observed_defect(f"{ws.title}/{r}/results-or-reaction", target, seen, quote, (*operands, *row_evidence, *reactions)))
 
             # No CPK result is not a result at or above its target, whatever the target: the row is not on target.
-            cpk_blank = cpk_absent or ("Cpk" in cols and compact(raw.get("Cpk")) in {"", "/"} and not unread(r, cols["Cpk"]))
+            cpk_blank = cpk_absent or ("Cpk" in cols and compact(raw.get("Cpk")) in {"", "/"} and "Cpk" not in unknown)
             if cpk_blank and planned is False:
                 operand = read.facts.cite(sheet, r, cols["Cpk"] if "Cpk" in cols else cols["name"])
                 failed_row(unwritten_cpk(at, raw["name"], cpk_absent), unwritten_cpk_seen(raw.get("Cpk"), cpk_absent), operand, hint=_CPK_HINT, named=not cpk_absent, quote=SUMMARY_CPK_BLANK)
@@ -447,10 +480,10 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
                 # neither establish default compliance nor disprove it.
                 if planned is not True:
                     reason = f"{at}客户能力目标未核全：" + "；".join(dict.fromkeys(target_gaps))
-                    opens.append(_gap(f"{ws.title}/{r}/target", "能力汇总的客户目标", reason, (identity, *reactions)))
+                    opens.append(_gap(f"{ws.title}/{r}/target", "能力汇总的客户目标", reason, (*identity, *reactions)))
                 else:
                     covered_without_comparison += 1
-                    established()
+                    established(None)
                 continue
             below, unresolved = [], []
             comparisons: list[bool | None] = []
@@ -460,29 +493,33 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
                     continue
                 target_key = "t" + key
                 if (name, target_key) in overrides:
-                    target = overrides[(name, target_key)]
+                    target = _written_target(overrides[(name, target_key)])
                     row_evidence.extend(target_sources[(name, target_key)])
                 else:
                     stated = raw.get(target_key)
                     column = cols.get(target_key)
-                    if column is not None and (compact(stated) not in _EMPTY or unread(r, column)):
-                        row_evidence.append(read.facts.cite(sheet, r, column))
-                        target = metric(stated, target=True)
+                    if column is not None and (compact(stated) not in _EMPTY or target_key in unknown):
+                        if column != independent.get(r):
+                            row_evidence.append(read.facts.cite(sheet, r, column))
+                        target = None if target_key in unknown else _written_target(metric(stated, target=True))
                     else:
                         target = default
-                actual = metric(raw.get(key))
-                if key in cols:
+                error = cells.get(key) is not None and cells[key].data_type == "e"
+                actual = None if error or key in unknown else metric(raw.get(key))
+                if key in cols and cols[key] != independent.get(r):
                     row_evidence.append(read.facts.cite(sheet, r, cols[key]))
                 if target is None or actual is None:
-                    unresolved.append(key)
+                    unresolved.append(f"{key}结果显示 Excel 错误 {raw[key]}" if error else f"{key}目标或结果")
                     comparisons.append(None)
                 else:
-                    comparisons.append(actual >= target)
-                    if actual < target:
-                        below.append((key, actual, target))
+                    accepted = target.accepts(str(actual))
+                    comparisons.append(accepted)
+                    if not accepted:
+                        reason = f"低于目标{target.lower}" if target.lower_inclusive else f"未满足 {key} > {target.lower}"
+                        below.append(f"{key}为{actual}，{reason}")
             # A blank Ppk result, or one that only writes "/", is left empty, not an unread value: with Cpk on
             # target and neither a reaction plan nor a remark on the row, the row fails.
-            ppk_blank = "Ppk" in cols and compact(raw.get("Ppk")) in {"", "/"} and not unread(r, cols["Ppk"])
+            ppk_blank = "Ppk" in cols and compact(raw.get("Ppk")) in {"", "/"} and "Ppk" not in unknown
             if ppk_blank and comparisons[0] is True and planned is False:
                 operand = read.facts.cite(sheet, r, cols["Ppk"])
                 failed_row(
@@ -493,12 +530,13 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
                     quote=SUMMARY_PPK_BLANK,
                 )
                 continue
-            row_state = any_of((all_of(comparisons), planned))
+            on_target = all_of(comparisons)
+            row_state = any_of((on_target, planned))
             if row_state is False:
                 if not below:
                     failed_row(unwritten_cpk(at, raw["name"], cpk_absent), unwritten_cpk_seen(raw.get("Cpk"), cpk_absent), hint=_CPK_HINT, named=not cpk_absent, quote=SUMMARY_CPK_BLANK)
                 else:
-                    measured = "；".join(f"{k}为{a}，低于目标{t}" for k, a, t in below)
+                    measured = "；".join(below)
                     failed_row(f"能力汇总{at}“{raw['name']}”{measured}，同行没有反应计划或备注。", f"{measured}，没有反应计划或备注")
                 continue
             if below:
@@ -508,9 +546,9 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
             elif unresolved and row_state:
                 covered_without_comparison += 1
             if row_state is True:
-                established()
+                established(on_target)
             else:
-                fields = [f"{key}目标或结果" for key in unresolved]
+                fields = list(unresolved)
                 if pending_reaction:
                     fields.append("反应计划或备注")
                 label = "、".join(fields)
@@ -531,7 +569,8 @@ def check_summary_rows(read: ReportTableReads, outcomes: list[PointOutcome], not
     if covered_without_comparison:
         return f"能力汇总共核对{checked}行，其中{covered_without_comparison}行结果或目标未核全，但已有反应计划或备注。其他行达到目标或已有反应计划。"
     if low_rows or unwritten_rows:
-        counted = "、".join(part for part in (f"{low_rows}行低于目标" if low_rows else "", f"{unwritten_rows}行未写CPK结果" if unwritten_rows else "") if part)
+        shortfall = "低于目标" if requirement.cpk.lower_inclusive else "未达目标"
+        counted = "、".join(part for part in (f"{low_rows}行{shortfall}" if low_rows else "", f"{unwritten_rows}行未写CPK结果" if unwritten_rows else "") if part)
         return f"能力汇总共核对{checked}行，{counted}，均有反应计划或备注。"
     return f"能力汇总共核对{checked}行，全部达标，反应计划不适用。"
 

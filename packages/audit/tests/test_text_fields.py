@@ -140,6 +140,61 @@ def test_independent_observations_are_bound_to_the_full_originals_in_reading_ord
         active_clause.reset(token)
 
 
+@pytest.mark.parametrize(("text", "presence", "method"), [("操作员每班人工抽样检查", "present", "manual_spot"), ("未设探测控制", "absent", "absent")])
+def test_deep_checks_the_method_without_contradicting_a_literal_absence(monkeypatch, text, presence, method):
+    from audit.checker_lib.uaes.fmea import Item, Rows, ScoreLayout
+    from audit.checker_lib.uaes.score_descriptions import read_categories
+    from audit.models import EvidenceSource, ExcelCell
+    from audit.tools.audit_ir import Unread
+    from openpyxl import Workbook
+
+    sheet = SimpleNamespace(ctx=SimpleNamespace(ops=None), ws=Workbook().active)
+    for row in (2, 3, 4):
+        sheet.ws.cell(row, 1, text)
+    layout = ScoreLayout(1, {DETECT: 1}, {})
+    first, second, third = (Item(sheet, row, columns=layout.current, scan_layout=layout) for row in (2, 3, 4))
+
+    def cite(sheet, row, col):
+        return EvidenceSource(file_version_id="study", kind="structure", locator=ExcelCell(sheet="PFMEA", cell=f"A{row}"), excerpt=sheet.ws.cell(row, col).value)
+
+    calls = []
+
+    def respond(task, *, prompt, **kwargs):
+        fields = json.loads(prompt)
+        calls.append(list(fields.values()))
+        return SimpleNamespace(output={key: {"state": "present" if key.startswith("有无探测") else "manual_spot"} for key in fields})
+
+    def inspect(run, *, supplement):
+        reader = Rows(SimpleNamespace(file_version_id="study"), SimpleNamespace(by_audit_id={"study": None}), SimpleNamespace(scope=None, cite=cite))
+        token = active_clause.set(run)
+        try:
+            with bind_runtime(SimpleNamespace(allow_model_tools=True)):
+                prior = read_categories(reader, [(second, [DETECT], False)])
+                assert prior(second, DETECT).raw == presence
+                if supplement:
+                    return read_categories(reader, [(first, [DETECT], True), (second, [DETECT], False), (third, [DETECT], False)])
+        finally:
+            active_clause.reset(token)
+
+    monkeypatch.setattr(ai, "run_json", respond)
+    initial = ClauseExecution("PFMEA:2", None)
+    inspect(initial, supplement=False)
+    baseline = FrozenObservations(tuple(initial.text_readings), ())
+    deep = ClauseExecution("PFMEA:2", None, supplied=baseline, inspect_gaps=True)
+    lookup = inspect(deep, supplement=True)
+    assert lookup(first, DETECT).raw == method
+    assert lookup(third, DETECT).raw == presence and lookup(third, DETECT).source.locator.cell == "A4"
+    assert deep.text_readings[:1] == initial.text_readings
+    checked = inspect(ClauseExecution("PFMEA:2", None, supplied=FrozenObservations(tuple(deep.text_readings), ())), supplement=True)
+    assert checked(first, DETECT) == lookup(first, DETECT)
+    unverified = inspect(ClauseExecution("PFMEA:2", None, supplied=baseline), supplement=True)
+    if presence == "absent":
+        assert unverified(first, DETECT).raw == "absent" and not calls
+    else:
+        assert isinstance(unverified(first, DETECT), Unread)
+        assert calls == [[text], [text]]
+
+
 def test_an_oversized_cell_does_not_hide_the_next_field(monkeypatch):
     def respond(task, *, prompt, **kwargs):
         assert len(prompt) <= 6000
@@ -188,7 +243,13 @@ def test_whitespace_equivalent_cells_deduplicate_and_partial_batch_timeout_isola
 
 @pytest.mark.parametrize(
     ("deadline", "code", "failure"),
-    [(20, "timeout", ReadFailure.NOT_STARTED), (100, "provider_status", ReadFailure.FAILED), (100, "queue_timeout", ReadFailure.QUEUE_TIMEOUT), (100, "receipt_unknown", ReadFailure.RECEIPT_UNKNOWN)],
+    [
+        (20, "timeout", ReadFailure.NOT_STARTED),
+        (100, "provider_status", ReadFailure.FAILED),
+        (100, "queue_timeout", ReadFailure.QUEUE_TIMEOUT),
+        (100, "not_sent", ReadFailure.NOT_SENT),
+        (100, "receipt_unknown", ReadFailure.RECEIPT_UNKNOWN),
+    ],
 )
 def test_absolute_deadline_prevents_sending_but_retains_each_request(monkeypatch, deadline, code, failure):
     calls = []

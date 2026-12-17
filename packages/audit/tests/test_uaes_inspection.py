@@ -7,7 +7,7 @@ import pytest
 from audit.checker_core import ProofChecker, ScalarObservation, review_observations
 from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.checkers.uaes.U01.checker import clause_1, clause_2, clause_3, clause_4
-from audit.contracts import AuditInput, GroupContextInput
+from audit.contracts import AuditInput, GroupContextInput, RuleInput
 from audit.kernel.inspection import READ
 from audit.presets import customer_presets
 from audit.proofs import ClauseProof, ConflictDefect, InSetExpect, Met, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap, ValueComparison
@@ -372,6 +372,38 @@ def test_engineer_countersignature_is_bound_to_the_row_declaring_the_excess(tmp_
     assert sound(clause_2(path), path).status == "NG"
 
 
+def release_group(tmp_path, release_spec):
+    release = tmp_path / "顾客工程批准.xlsx"
+    book = Workbook()
+    book.active.append(["UAES", "A1", "1", release_spec, "同意本次超差放行"])
+    book.save(release)
+    book.close()
+    item = AuditInput(audit_id="release", file_url=str(release))
+    return GroupContextInput(by_doc_type={"顾客工程批准": [item]}, by_audit_id={"release": item})
+
+
+@pytest.mark.parametrize("code", ["not_sent", "receipt_unknown"])
+def test_unresolved_release_read_is_a_technical_gap_not_a_missing_release(tmp_path, monkeypatch, code):
+    from types import SimpleNamespace
+
+    from audit.proofs import ReadFailure
+    from documents.ai import AIError
+
+    def fail(task, **kwargs):
+        assert task == "uaes_ir_release"
+        raise AIError(code)
+
+    monkeypatch.setattr("audit.tools.text.get_runtime", lambda: SimpleNamespace(allow_model_tools=True))
+    monkeypatch.setattr("documents.ai.run_json", fail)
+    path = original(tmp_path, values=(10, 11, 10))
+    group = release_group(tmp_path, "10±0.2")
+    proof = sound(clause_1(path, group), path, group)
+    assert proof.status == "UNABLE"
+    (gap,) = proof.proof_points()
+    assert isinstance(gap, UnreadGap) and gap.failure is ReadFailure(code)
+    assert [reading.failure for reading in proof.text_readings] == [gap.failure]
+
+
 @pytest.mark.parametrize("release_spec, status", [("20±0.2", "PASS"), (None, "UNABLE")])
 @pytest.mark.parametrize("customer", [False, True])
 def test_shared_number_requires_item_specific_release_and_never_waives_report_results(tmp_path, monkeypatch, release_spec, status, customer):
@@ -387,13 +419,7 @@ def test_shared_number_requires_item_specific_release_and_never_waives_report_re
         sheet["D4"], sheet["F4"], sheet["G4"], sheet["H4"] = 20, 20, 21, "OK"
     book.save(path)
     book.close()
-    release = tmp_path / "顾客工程批准.xlsx"
-    book = Workbook()
-    book.active.append(["UAES", "A1", "1", release_spec, "同意本次超差放行"])
-    book.save(release)
-    book.close()
-    item = AuditInput(audit_id="release", file_url=str(release))
-    group = GroupContextInput(by_doc_type={"顾客工程批准": [item]}, by_audit_id={"release": item})
+    group = release_group(tmp_path, release_spec)
 
     def observe(task, *, sources, result, **kwargs):
         def field(value):
@@ -551,7 +577,7 @@ def test_dimension_section_requires_an_unambiguous_heading(tmp_path, caption, ex
         ("RZmax1.6丨F", 1.6, "PASS"),
         ("Ra max 1.6 且 Rz max 1.2", 1.6, "UNABLE"),
         (10, 10, "PASS"),
-        (10, "/", "UNABLE"),
+        (10, "/", "NG"),
         ("10 （ 0.1/-0.2 ）", 9.8, "PASS"),
         ("10 （ 0.1/-0.2 ）", 9.79, "NG"),
         ("10 （ 0.1/0 ）mm", 10.11, "NG"),
@@ -612,8 +638,13 @@ def test_explicit_limits_and_checked_result_use_their_own_cells(tmp_path, low, h
             assert {"F8", "Q8", "D6" if low else "E6", "D8" if low else "E8"} <= {source.locator.cell for source in conflict.sources}
 
 
-def test_checked_dimension_without_readings_needs_an_actual_measurement(tmp_path):
+@pytest.mark.parametrize("requirement", ["10±0.2", "⌀10", 10])
+def test_checked_dimension_without_readings_needs_an_actual_measurement(tmp_path, requirement):
     path = original(tmp_path, values=(None, "/", None))
+    book = load_workbook(path)
+    book["尺寸报告"]["B3"] = requirement
+    book.save(path)
+    book.close()
     proof = sound(clause_2(path), path)
     assert proof.status == "NG"
     (point,) = points(proof, "measurement-missing")
@@ -622,6 +653,18 @@ def test_checked_dimension_without_readings_needs_an_actual_measurement(tmp_path
     assert not points(proof, "measurement-outside")
     assert {s.locator.sheet for s in point.sources} == {"尺寸报告"}
     assert {g.sources[0].locator.sheet for g in points(proof, "measurement-unread")} == set(TITLES[1:])
+
+
+def test_uncomputed_measurement_cannot_prove_an_empty_dimension(tmp_path):
+    path = original(tmp_path)
+    book = load_workbook(path)
+    sheet = book.active
+    sheet["B3"], sheet["C3"], sheet["D3"], sheet["E3"] = 10, "=5+5", None, None
+    book.save(path)
+    book.close()
+    proof = sound(clause_2(path), path)
+    assert proof.status == "UNABLE"
+    assert not points(proof, "measurement-missing")
 
 
 def cavity_report(tmp_path):
@@ -656,8 +699,7 @@ def test_numbered_cavity_report_uses_signed_offsets_and_both_parties(tmp_path):
             assert ("供应商实测值" in item.observation and "G7" in sources) or ("客户实测值" in item.observation and "O7" in sources)
 
 
-@pytest.mark.parametrize("instruction", [True, False])
-def test_shared_measurement_grid_requires_the_actual_assignment_note(tmp_path, instruction):
+def shared_grid(tmp_path, instruction):
     from openpyxl.comments import Comment
 
     path = original(tmp_path)
@@ -680,6 +722,12 @@ def test_shared_measurement_grid_requires_the_actual_assignment_note(tmp_path, i
             sheet.cell(row, col, 11 if row == 9 and col in (10, 11) else 10)
     book.save(path)
     book.close()
+    return path
+
+
+@pytest.mark.parametrize("instruction", [True, False])
+def test_shared_measurement_grid_requires_the_actual_assignment_note(tmp_path, instruction):
+    path = shared_grid(tmp_path, instruction)
     for clause in (clause_1, clause_2):
         proof = sound(clause(path), path)
         outside = points(proof, "measurement-outside")
@@ -693,6 +741,31 @@ def test_shared_measurement_grid_requires_the_actual_assignment_note(tmp_path, i
         else:
             assert sum("共用实测区" in gap.reason for gap in points(proof, "measurement-unread")) == 1
             assert not outside
+
+
+@pytest.mark.parametrize(("instruction", "last", "status"), [(True, None, "NG"), (True, 10, "UNABLE"), (False, None, "UNABLE")])
+def test_missing_shared_dimension_requires_a_whole_known_empty_group(tmp_path, instruction, last, status):
+    path = shared_grid(tmp_path, instruction)
+    book = load_workbook(path)
+    sheet = book.active
+    sheet["B7"] = 10
+    for row in sheet["F7:O9"]:
+        for cell in row:
+            cell.value = None
+    sheet["O9"] = last
+    book.save(path)
+    book.close()
+    result = clause_2(path)
+    assert result.status == status, result.suggestions
+    proof = sound(result, path)
+    assert not points(proof, "measurement-outside")
+    if status == "NG":
+        (point,) = points(proof, "measurement-missing")
+        assert any(getattr(s.locator, "start", None) == "F7" and s.locator.end == "O9" for s in point.sources)
+        assert {"B7", "P7", "P8", "P9"} <= {getattr(s.locator, "cell", None) for s in point.sources}
+        assert not points(proof, "measurement-unread")
+    else:
+        assert not points(proof, "measurement-missing")
 
 
 def test_native_pdf_preserves_both_measurement_bands_and_original_regions(tmp_path):
@@ -876,7 +949,10 @@ def drawing_comparison(tmp_path, monkeypatch, inscription, report, *additional, 
             "subject_bbox": [650, 750, 950, 950],
             "drawing": True,
             "fully_examined": True,
-            "entries": [{"index": str(i), "requirement": text, "bbox": [200, 200 + 100 * i, 500, 300 + 100 * i]} for i, text in enumerate((inscription, *additional), 1)],
+            "entries": [
+                {"index": str(i), "cavity": None, "geometry": None, "datum": None, "bbox": [200, 200 + 100 * i, 500, 300 + 100 * i], **(text if isinstance(text, dict) else {"requirement": text})}
+                for i, text in enumerate((inscription, *additional), 1)
+            ],
         },
     )
     result = clause_4(report, drawing_group(pdf_path))
@@ -977,6 +1053,58 @@ def test_drawing_compares_each_signed_deviation_against_the_split_columns(tmp_pa
         assert any(source.file_version_id == "drawing" for source in conflict.sources)
 
 
+@pytest.mark.parametrize(("second", "first_tolerance", "expected"), [("2", "10±0.2", "PASS"), ("3", "10±0.2", "UNABLE"), ("3", "10±0.3", "NG")])
+def test_repeated_bubble_uses_only_the_drawing_mark_for_that_cavity(tmp_path, monkeypatch, second, first_tolerance, expected):
+    report = original(tmp_path)
+    book = load_workbook(report)
+    sheet = book.active
+    sheet["G2"], sheet["G3"], sheet["B3"] = "穴号", "1", first_tolerance
+    sheet.insert_rows(4)
+    for col, value in enumerate([1, "10±0.6", 10, 10, 10, "OK", second], 1):
+        sheet.cell(4, col, value)
+    book.save(report)
+    book.close()
+    result, drawing = drawing_comparison(tmp_path, monkeypatch, {"index": "1", "cavity": "2", "requirement": "10±0.6"}, report, {"index": "1", "cavity": "1", "requirement": "10±0.2"})
+    assert result.status == expected, result.suggestions
+    proof = sound(result, report, drawing_group(drawing))
+    assert [(r.right_source.locator.cell, r.left_value) for r in proof.relation_checks] == [("B3", "10±0.2")] + ([("B4", "10±0.6")] if second == "2" else [])
+    if second == "3":
+        (gap,) = points(proof, "cavity")
+        assert "G4" in {getattr(s.locator, "cell", None) for s in gap.sources}
+
+
+def test_blank_optional_controls_do_not_hide_or_invent_drawing_marks(tmp_path, monkeypatch):
+    report = original(tmp_path)
+    book = load_workbook(report)
+    book.active["G2"], book.active["H2"] = "几何公差", "基准"
+    book.save(report)
+    book.close()
+    result, drawing = drawing_comparison(tmp_path, monkeypatch, "10±0.2", report)
+    assert sound(result, report, drawing_group(drawing)).status == "PASS"
+
+
+@pytest.mark.parametrize(("geometry", "datum", "status"), [("⊥0.1", "A|B", "PASS"), ("⊥0.2", "B|A", "NG"), ("", "B|A", "NG"), (None, "A|B", "UNABLE")])
+def test_drawing_geometric_controls_have_their_own_sources(tmp_path, monkeypatch, geometry, datum, status):
+    report = original(tmp_path)
+    book = load_workbook(report)
+    sheet = book.active
+    sheet["G2"], sheet["H2"], sheet["G3"], sheet["H3"] = "形位公差", "基准", "⊥0.10", "A|B"
+    book.save(report)
+    book.close()
+    result, drawing = drawing_comparison(tmp_path, monkeypatch, {"requirement": "10±0.2", "geometry": geometry, "datum": datum}, report)
+    assert result.status == status, result.suggestions
+    proof = sound(result, report, drawing_group(drawing))
+    if datum == "B|A":
+        (conflict,) = points(proof, "datum")
+        assert isinstance(conflict, ScopeDefect)
+        assert {"H2", "H3"} <= {getattr(s.locator, "cell", None) for s in conflict.sources}
+        assert any(s.file_version_id == "drawing" and "B|A" in s.excerpt for s in conflict.sources)
+    if geometry != "⊥0.1":
+        (point,) = points(proof, "geometry")
+        assert isinstance(point, ScopeDefect if geometry else UnreadGap)
+        assert {"G2", "G3"} <= {getattr(s.locator, "cell", None) for s in point.sources}
+
+
 def test_repeated_bubble_without_cavity_mapping_preserves_the_independent_conflict(tmp_path, monkeypatch):
     report = original(tmp_path)
     book = load_workbook(report)
@@ -1027,7 +1155,7 @@ def test_a_title_block_for_another_part_is_a_conflict_between_the_two_originals(
             "subject_bbox": [650, 750, 950, 950],
             "drawing": True,
             "fully_examined": True,
-            "entries": [{"index": "1", "requirement": "10±0.2", "bbox": [200, 300, 500, 400]}],
+            "entries": [{"index": "1", "requirement": "10±0.2", "cavity": None, "geometry": None, "datum": None, "bbox": [200, 300, 500, 400]}],
         },
     )
     result = clause_4(report, drawing_group(pdf_path))
@@ -1123,7 +1251,7 @@ def test_bubble_inventory_includes_final_scanned_page(tmp_path, monkeypatch, las
             "subject_bbox": [50, 40, 240, 130],
             "drawing": True,
             "fully_examined": True,
-            "entries": [{"index": next(observed), "requirement": "10±0.2", "bbox": [40, 70, 500, 150]}],
+            "entries": [{"index": next(observed), "requirement": "10±0.2", "cavity": None, "geometry": None, "datum": None, "bbox": [40, 70, 500, 150]}],
         }
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", observe)
@@ -1146,3 +1274,66 @@ def test_drawing_response_cannot_supply_a_verdict(tmp_path, monkeypatch):
     peer = AuditInput(audit_id="drawing", file_url=str(drawing))
     result = clause_4(report, GroupContextInput(by_doc_type={"气泡图": [peer]}, by_audit_id={"drawing": peer}))
     assert result.status == "ERR" and result.proof is None
+
+
+def test_frozen_sample_quantifier_and_counting_unit_govern_the_same_report(tmp_path):
+    from dataclasses import replace
+
+    path = original(tmp_path)
+    text = rule_text("IR:1")
+
+    def run(clause, rule):
+        frozen = RuleInput(rule_id="U01", rules=[dict(id="IR:1", rule_to_check=rule)])
+        return clause(path, GroupContextInput(rules_by_id={path.name: frozen}))
+
+    revised = text.replace("3 或 3", "2 或 2")
+    assert run(clause_1, revised).status == "ERR"
+    assert run(clause_1, text.replace("列数按", "列数逐个模穴按")).status == "ERR"
+    by_two = replace(clause_1, obligations=replace(clause_1.obligations, multiple=2))
+    answer = run(by_two, revised)
+    assert answer.status == "NG"
+    (point,) = points(answer.proof, "measurement-column-count")
+    assert "2 或 2" in point.rule_quote and point.rule_quote in revised
+
+
+def test_six_filled_columns_do_not_prove_three_samples_in_each_cavity(tmp_path):
+    path = original(tmp_path)
+    workbook = load_workbook(path)
+    sheet = workbook["尺寸报告"]
+    sheet.unmerge_cells("C2:E2")
+    sheet["F2"] = None
+    sheet.merge_cells("C2:H2")
+    sheet["I2"], sheet["I3"] = "Evaluation", "OK"
+    for column, cavity in enumerate((1, 1, 1, 1, 2, 2), 3):
+        sheet.cell(1, column, f"样件号{column - 2} 穴号{cavity}")
+        sheet.cell(3, column, 10)
+    workbook.save(path)
+    workbook.close()
+
+    result = clause_1(path)
+    assert result.status == "PASS"
+    previous = sound(result, path)
+    revised = rule_text("IR:1") + "\n\n- 在前述实测值列数要求之外，两穴零件每一模穴至少须有三件独立样件的合格读数。"
+    frozen = RuleInput(rule_id="U01", rules=[dict(id="IR:1", rule_to_check=revised)])
+    group = GroupContextInput(rules_by_id={path.name: frozen})
+    assert clause_1(path, group).status == "ERR"
+    assert not ProofChecker.verify_clause_proof(previous, **{**verification(path, clause_1, group), "rule_text": revised}).ok
+
+
+@pytest.mark.parametrize(
+    ("clause", "was", "now"),
+    [
+        (clause_1, "列数与测量件数分开核对", "各模穴另须逐件计数"),
+        (clause_2, "所有实测值须", "至少一个实测值须"),
+        (clause_3, "合计有一处有效印章即可，不要求每份报告各盖一处", "每份报告均须各盖一处有效印章"),
+        (clause_4, "气泡图上每一个气泡号，ISIR 中须有对应尺寸项", "气泡图上多出的气泡号不必核对"),
+    ],
+)
+def test_installing_new_rule_text_does_not_translate_a_new_inspection_scope(monkeypatch, clause, was, now):
+    from audit.checker_lib.uaes import inspection_rules
+    from audit.clauses import ClauseReadError, check_rule_binding
+
+    revised = rule_text(clause.identifier).replace(was, now)
+    monkeypatch.setattr(inspection_rules, "preset_clause_text", lambda customer, identifier: revised)
+    with pytest.raises(ClauseReadError):
+        check_rule_binding(clause.obligations, revised)

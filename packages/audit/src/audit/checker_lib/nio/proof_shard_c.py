@@ -847,7 +847,29 @@ def find_label(sheet: Worksheet, aliases: Sequence[str], *, rows: int = 120, col
     return None
 
 
+def printed_sheets(carrier: CarrierWorkbook, names: Sequence[str]) -> tuple[Worksheet, ...]:
+    """Match a printed heading, never a conversion tab or a reference in the body."""
+    headings = {normalize_key(name) for name in names}
+
+    def matches(sheet: Worksheet) -> bool:
+        for row in sheet.values:
+            words = {normalize_key(value) for value in row if value}
+            if words:
+                # The same title cell may start with a part number. Do not infer or validate that number here.
+                return any(word == name or (word.endswith(name) and re.fullmatch(r"[a-z0-9]*\d[a-z0-9]*", word.removesuffix(name))) for word in words for name in headings)
+        return False
+
+    return tuple(sheet for sheet in workbook(carrier).worksheets if matches(sheet))
+
+
+def _printed_sheet(carrier: CarrierWorkbook, names: Sequence[str]) -> Worksheet | None:
+    candidates = printed_sheets(carrier, names)
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def pfmea_sheet(carrier: CarrierWorkbook, *, fallback: bool = True) -> Worksheet | None:
+    if carrier.source_format == "pdf":
+        return _printed_sheet(carrier, ("PFMEA", "过程FMEA"))
     sheets = workbook(carrier).worksheets
     exact = next((sheet for sheet in sheets if sheet.title.strip().casefold() == "pfmea"), None)
     if exact is not None:
@@ -875,6 +897,8 @@ PFMEA_HEADINGS = {
 
 
 def flow_sheet(carrier: CarrierWorkbook) -> Worksheet | None:
+    if carrier.source_format == "pdf":
+        return _printed_sheet(carrier, FLOW_NAMES)
     sheets = workbook(carrier).worksheets
     for names in (("过程流程图",), ("pfd", "pfc"), ("process flow",)):
         match = next((s for s in sheets if any(token in s.title.casefold() for token in names)), None)
@@ -892,6 +916,8 @@ def cp_sheet(carrier: CarrierWorkbook) -> Worksheet | None:
 
 
 def scl_sheet(carrier: CarrierWorkbook) -> Worksheet | None:
+    if carrier.source_format == "pdf":
+        return _printed_sheet(carrier, ("特殊特性清单",))
     return next((s for s in workbook(carrier).worksheets if "特殊特性清单" in s.title), None)
 
 

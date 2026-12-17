@@ -183,14 +183,30 @@ def reference(path, kind):
     return GroupContextInput(by_doc_type={kind: [item]}, by_audit_id={item.audit_id: item})
 
 
-def test_drawing_joins_the_unique_part_before_checking_name(tmp_path):
+def verified_drawing(form, path):
     from audit.checkers.uaes.U04.checker import clause_3
 
+    group = reference(path, "图纸")
+    files = {form.name: form, "counterpart": path}
+    result = clause_3(form, group)
+    checked = ProofChecker.verify_clause_proof(
+        result.proof,
+        target_version=form.name,
+        allowed_versions=files,
+        rule_text=rule_text(result.clause_id),
+        text_reader=proof_text_reader(files, group=group),
+        field_criteria=clause_3.criteria_at(group.audit_at, form.suffix),
+    )
+    assert checked.ok, checked.errors
+    return result
+
+
+def test_drawing_joins_the_unique_part_before_checking_name(tmp_path):
     form = workbook(tmp_path / "item.xlsx", "装配件 材料及分供方清单", [["UAES项目编号：\nUAES Project No.:", "P75"], ["零件名称:\nPart Name:", "衬套"], ["零件号:\nPart No:", "b75-X"]])
     for number, status in (("b 75-X", "PASS"), ("B75-X", "NG")):
         path = workbook(tmp_path / "ref.xlsx", "原图", [["图纸"], ["项目", "P75"], ["零件号", number], ["名称", "衬套"]])
-        result = clause_3(form, reference(path, "图纸"))
-        proof = sound(result, "item.xlsx")
+        result = verified_drawing(form, path)
+        proof = result.proof
         assert result.status == status, result.suggestions
         if status == "NG":
             (point,) = proof.proof_points()
@@ -200,6 +216,34 @@ def test_drawing_joins_the_unique_part_before_checking_name(tmp_path):
             assert not proof.proof_points() and isinstance(proof.outcomes[0], Met)
         sources = {(s.file_version_id, s.excerpt) for s in result.evidence.sources}
         assert ("item.xlsx", "b75-X") in sources and ("counterpart", number) in sources
+
+
+@pytest.mark.parametrize("missing", ["list", "drawing", "different-field", "second-drawing"])
+def test_unverified_number_is_not_a_wrong_or_missing_drawing(tmp_path, monkeypatch, missing):
+    from audit.kernel import material_list
+
+    form = workbook(tmp_path / "item.xlsx", "装配件 材料及分供方清单", [["零件号:\nPart No:", "P-100"]])
+    path = workbook(tmp_path / "ref.xlsx", "原图", [["图纸"], ["零件号", "P-200"], ["图号", "P-200-X"]])
+    if missing == "list":
+        monkeypatch.setattr(material_list, "cell_site", lambda *_: None)
+    else:
+        if missing == "second-drawing":
+            book = load_workbook(path)
+            book.copy_worksheet(book.active)["B2"] = "P-300"
+            book.save(path)
+            book.close()
+        original = material_list.MaterialList.identity_fields
+
+        def read(*args):
+            drawings = original(*args)
+            sites = drawings[-1]["sites"]
+            sites["part_number"] = sites["number"] if missing == "different-field" else None
+            return drawings
+
+        monkeypatch.setattr(material_list.MaterialList, "identity_fields", read)
+    result = verified_drawing(form, path)
+    (point,) = result.proof.proof_points()
+    assert result.status == "UNABLE" and isinstance(point, UnreadGap)
 
 
 def test_trace_both_directions_with_an_unseen_material(tmp_path):
@@ -469,6 +513,39 @@ def test_own_flow_scope_excludes_a_confirmed_different_part(tmp_path):
     assert joined.status == "PASS", joined.suggestions
     assert "电镀" not in joined.suggestions and not sound(joined, "list.xlsx").proof_points()
     assert check(own, unresolved).status == "NG"  # No definitive identity excludes this candidate.
+
+
+def test_unresolved_flow_identity_cannot_supply_a_match_or_an_extra_operation(tmp_path):
+    from audit.checkers.uaes.U04.checker import clause_4
+    from audit.contracts import AuditInput, GroupContextInput
+
+    record = ["序号", "零件可视图", "材料名称和材料牌号", "外协工序", "来源"]
+    target = workbook(tmp_path / "list.xlsx", "整机 材料及分供方清单", [["零件号:\nPart No:", "P1"], record, [1, None, "测试合金 C912Q"]])
+
+    def chart(name, headers, *steps):
+        path = workbook(tmp_path / f"{name}.xlsx", "工艺", [*headers, ["工序名称"], *([entry] for entry in steps)])
+        return AuditInput(audit_id=name, file_url=str(path))
+
+    def check(*items):
+        group = GroupContextInput(by_doc_type={"过程流程图": list(items)}, by_audit_id={item.audit_id: item for item in items})
+        return sound(clause_4(target, group), target.name)
+
+    metal = "核心原材料入库：C912Q"
+    blank = chart("blank", [["零件号", None, "P1"]], metal)
+    mixed = chart("mixed", [["零件号", "P1"], ["零件号", "P2"]], "外协：电镀")
+    own = chart("own", [["零件号", "P1"]], metal)
+    assert check(blank).status == "UNABLE"
+    disputed = check(own, mixed)
+    assert disputed.status == "UNABLE"
+    (point,) = disputed.proof_points()
+    assert isinstance(point, UnreadGap) and {s.excerpt for s in point.sources} == {"P1", "P2"}
+    confirmed = chart("confirmed", [["零件号", "P1"]], metal, "外协：电镀")
+    retained = check(confirmed, blank)
+    assert retained.status == "NG"
+    assert {type(p) for p in retained.proof_points()} == {ScopeDefect, UnreadGap}
+
+    workbook(target, "整机 材料及分供方清单", [record, [1, None, "测试合金 C912Q"]])
+    assert check(own, chart("other", [["零件号", "P2"]], metal)).status == "UNABLE"
 
 
 def test_pdf_role_sources_use_native_unrotated_coordinates_or_the_real_page(tmp_path):

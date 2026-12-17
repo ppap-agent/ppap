@@ -12,7 +12,7 @@ from audit.checkers.uaes.U12 import checker as scl
 from audit.checkers.uaes.U17 import checker as psw
 from audit.contracts import AuditInput, GroupContextInput
 from audit.customer_leaves import leaf_rules
-from audit.proofs import ClauseProof, ConflictDefect, ScopeDefect, TargetDefect, UnreadGap
+from audit.proofs import ClauseProof, ConflictDefect, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
 from documents.original import Original
 from openpyxl import Workbook
 
@@ -160,6 +160,50 @@ def test_mismatched_psw_name_is_located_at_both_original_values_without_guessing
     assert (left["file_version_id"], left["kind"], left["page"]) == ("W", "pdf_page", 1)
     assert point.left_source.excerpt.endswith("Valve")
     assert (right["file_version_id"], right["cell"]) == ("CP", "B2")
+
+
+def test_repeated_warrant_part_cites_each_page_and_the_control_plan(tmp_path):
+    doc = Original("W", tmp_path / "pages.pdf")
+    with fitz.open() as pdf:
+        for n in (1, 2):
+            page = pdf.new_page()
+            for i, line in enumerate(("Part Submission Warrant", f"Page {n} of 2", "Customer Part Number: Ab-12", "Part Name: Valve"), 1):
+                page.insert_text((30, 28 * i), line)
+        pdf.save(doc.path)
+    plan = AuditInput(audit_id="CP", file_url=str(workbook(tmp_path / "plan.xlsx", "CP", [("Part No.: AB-12",), ("零件名称", "Valve"), ("工序名称", "产品特性")])))
+    result = psw.clause_7(doc, submit(doc, plan, "控制计划"))
+    (point,) = checked_proof(result, doc, plan).proof_points()
+    assert isinstance(point, SupplyDefect) and (point.mode, point.part_number, point.found_part_number) == ("wrong_part", "Ab-12", "AB-12")
+    assert {s.locator.page for s in point.sources if s.file_version_id == "W"} == {1, 2}
+    assert [s.locator.cell for s in point.sources if s.file_version_id == "CP"] == ["A1"]
+
+
+def test_unlocated_warrant_part_does_not_prove_a_mismatch(tmp_path, monkeypatch):
+    doc = warrant(tmp_path, "Customer Part Number: A-1", "Part Name: Valve")
+    plan = AuditInput(audit_id="CP", file_url=str(workbook(tmp_path / "plan.xlsx", "CP", [("零件号", "A-2"), ("零件名称", "Valve"), ("工序名称", "产品特性")])))
+    sources = native_warrant.WarrantFacts.sources_for
+    monkeypatch.setattr(native_warrant.WarrantFacts, "sources_for", lambda self, key: () if key == "customer_part_number" else sources(self, key))
+    result = psw.clause_7(doc, submit(doc, plan, "控制计划"))
+    (point,) = checked_proof(result, doc, plan).proof_points()
+    assert result.status == "UNABLE" and isinstance(point, UnreadGap)
+
+
+def test_split_xls_customer_part_stops_before_supplier_number(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import xlrd
+
+    row = ("零件名称", "Valve", "客户零件号 Customer Part Number：", "Ab-", "12", "供应商零件号", "AB-12")
+    sheet = SimpleNamespace(name="PSW", nrows=1, ncols=len(row), merged_cells=[], cell_value=lambda r, c: row[c], cell=lambda r, c: xlrd.sheet.Cell(xlrd.XL_CELL_TEXT, row[c]))
+    monkeypatch.setattr(xlrd, "open_workbook", lambda *args, **kwargs: SimpleNamespace(nsheets=1, sheets=lambda: [sheet], datemode=0))
+    doc = Original("W", tmp_path / "split.xls")
+    doc.path.touch()
+    plan = AuditInput(audit_id="CP", file_url=str(workbook(tmp_path / "plan.xlsx", "CP", [("零件号", "AB-12"), ("零件名称", "Valve"), ("工序名称", "产品特性")])))
+    result = psw.clause_7(doc, submit(doc, plan, "控制计划"))
+    (point,) = checked_proof(result, doc, plan).proof_points()
+    assert isinstance(point, SupplyDefect) and "".join(point.part_number.split()) == "Ab-12"
+    (source,) = (s for s in point.sources if s.file_version_id == "W")
+    assert (source.locator.start, source.locator.end) == ("C1", "E1")
 
 
 @pytest.mark.parametrize(

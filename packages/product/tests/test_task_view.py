@@ -858,6 +858,30 @@ def test_running_progress_counts_only_reviews_that_have_ended(deep, stage, ended
     assert [row["run_state"] for row in view["files"]] == ["processing", "prepared" if not ended else "done"]
 
 
+@pytest.mark.parametrize(
+    "review",
+    [
+        {"decision": "confirmed"},
+        {"decision": "rejected", "rejection": "inspection_failed", "pi_unreviewed": "未核对参照件 B3"},
+        {"decision": "corrected", "status": "NG", "interruption": "inspection_timeout", "pi_unreviewed": "未核对参照件 B3"},
+    ],
+)
+def test_partial_review_exposes_progress_without_quoting_an_uncited_reference(review):
+    from documents.diagnostic_actions import interrupted_review
+
+    data = checked_round()
+    data["inputs"].append({"file_version_id": "version-ref", "role": "reference", "rule": None})
+    data["findings"][0]["locator"]["semantic"]["deep_review"] = {**review, "program_status": "NG", "reason": "参照件 B2 是每周"}
+    partial = round_file_audits(data, {"version-a"})["version-a"]["checks"][0]["finding"]
+    full = round_file_audits(data, {"version-a", "version-ref"})["version-a"]["checks"][0]["finding"]
+    assert "参照件" not in str(partial) and "参照件 B2" in str(full)
+    assert partial["status"] == full["status"] == "NG"
+    assert partial["locator"]["semantic"]["deep_review"]["decision"] == review["decision"]
+    assert interrupted_review(partial) == interrupted_review(full) == ("pi_unreviewed" in review)
+    if "pi_unreviewed" in review:
+        assert review["pi_unreviewed"] in full["locator"]["semantic"]["deep_review"]["reason"]
+
+
 def test_public_finding_strips_schema_v2_proof_operands_and_redacts_hidden_cross_file_values():
     from product.store.task_view import public_finding
 

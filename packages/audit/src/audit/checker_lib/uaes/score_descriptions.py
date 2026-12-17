@@ -3,7 +3,7 @@
 import re
 from typing import Literal
 
-from audit.checker_lib.uaes.fmea import placeholder
+from audit.checker_lib.uaes.fmea import explicit_absence, placeholder, written_instruction
 from audit.proofs import ReadFailure
 from audit.tools.audit_ir import Read, Unread
 from audit.tools.scan_transcription import UNREADABLE
@@ -14,8 +14,8 @@ EFFECT, PREVENT, DETECT = "失效后果", "预防控制", "探测控制"
 
 _LABELS = {
     EFFECT: {"安全": "safety", "法规": "safety", "轻微外观": "minor_only"},
-    PREVENT: {"物理防错": "physical", "全自动锁死": "auto_lock", "作业指导书": "instruction_only", "无预防措施": "absent"},
-    DETECT: {"人工抽检": "manual_spot", "自动防错": "automatic_poka", "无法探测": "absent", "无探测措施": "absent"},
+    PREVENT: {"物理防错": "physical", "全自动锁死": "auto_lock", "作业指导书": "instruction_only"},
+    DETECT: {"人工抽检": "manual_spot", "自动防错": "automatic_poka"},
 }
 
 
@@ -79,6 +79,8 @@ def _supported(field: str, state: str, source: str) -> bool:
 
 def _literal_description(field, source):
     label = source.rstrip("。")
+    if field == PREVENT and written_instruction(label):
+        return "instruction_only"
     if field == PREVENT and re.fullmatch(
         r"(?:operators? follow (?:the )?(?:wi|work instructions?)(?: to [a-z]+ (?:the )?(?:products?|parts?|work|process|operation))?[.。]? ?)?"
         r"(?:作业员|操作员|操作人员|员工|人员)?(?:按照|按|依据|依照|执行)(?:作业指导书|操作指导书)(?:作业|操作|执行)?",
@@ -91,6 +93,9 @@ def _literal_description(field, source):
 def _sources(reader, item, fields):
     for field in fields:
         if field not in item.columns:
+            continue
+        if field in item.score_sites:
+            yield field, item.score_sites[field].excerpt
             continue
         col, row = item.columns[field], item.row
         merge = item.sheet.ctx.ops.get_detailed_merge_info(item.sheet.ws, row, col) if item.sheet.ctx.ops else None
@@ -128,10 +133,15 @@ def _read_descriptions(texts):
             texts[k] = state
 
 
+def _absent(field: str, source: str) -> bool:
+    return not source or explicit_absence(source) or (field != EFFECT and _supported(field, "absent", source))
+
+
 def read_categories(reader, rows):
     from audit.checker_lib.uaes.diagnostic_sites import cell_site
 
-    texts = {}
+    texts = reader.score_descriptions
+    fresh = {}
     occurrences = {}
     for item, fields, needs_method in rows:
         for field, source in _sources(reader, item, fields):
@@ -141,18 +151,20 @@ def read_categories(reader, rows):
             # Whether a control exists and what method it uses are independent questions.
             key = (_PRESENCE if field == DETECT and not needs_method else field, source)
             occurrences[id(item), field] = key
-            if key not in texts:
-                if not source or source.casefold() in {"无", "none"}:
-                    texts[key] = "absent" if field != EFFECT else "unknown"
+            if key not in texts and key not in fresh:
+                if _absent(field, source):
+                    fresh[key] = "absent" if field != EFFECT else "unknown"
                 elif placeholder(source):
-                    texts[key] = "unknown"  # A reference such as "see attachment" doesn't establish absence.
+                    fresh[key] = "unknown"  # A reference such as "see attachment" doesn't establish absence.
                 else:
-                    texts[key] = _literal_description(field, source)
-    _read_descriptions(texts)
+                    fresh[key] = _literal_description(field, source)
+    if fresh:
+        _read_descriptions(fresh)
+        texts.update(fresh)
 
     def lookup(item, field) -> Read[str] | Unread:
         # Equal descriptions share a reading, never the first occurrence's location.
-        site = cell_site(reader, item.sheet, item.row, item.columns.get(field))
+        site = item.score_sites.get(field) or cell_site(reader, item.sheet, item.row, item.columns.get(field))
         if site is None:
             return Unread("未能定位对应原件")
         key = occurrences.get((id(item), field))
@@ -162,7 +174,7 @@ def read_categories(reader, rows):
             return Unread("原文未能读清", site)
         kind = texts[key]
         if isinstance(kind, ReadFailure):
-            return Unread(kind.reason, site)
+            return Unread(kind.reason, site, failure=kind)
         if kind is None or kind == "unknown":
             return Unread("描述含义尚未核实", site)
         return Read(kind, site)
@@ -171,5 +183,4 @@ def read_categories(reader, rows):
 
 
 def written_absent(reader, item, field) -> bool:
-    """The row's own cell states no control at all (blank or 无), read without a model; anything else is not absent."""
-    return any(isinstance(source, str) and (not source or source.casefold() in {"无", "none"}) for _, source in _sources(reader, item, (field,)))
+    return any(isinstance(source, str) and _absent(field, source) for _, source in _sources(reader, item, (field,)))

@@ -305,6 +305,28 @@ def test_review_shares_only_identical_readings_and_applies_each_clause_independe
         assert findings["file-b", clause].locator["semantic"]["deep_review"]["decision"] == "confirmed"
 
 
+def test_unfinished_review_preserves_a_verified_sibling_without_confirming_the_remainder(stage_reads, tmp_path, monkeypatch):
+    snapshot, sources, spec, suite = signer_round(stage_reads, agree=True)
+
+    def partial(target, rows, stage):
+        (stage / "review-scope.json").write_text(json.dumps({"A": "主表签名", "B": "附页签名"}))
+        reviews = correct_first([signers("张三")])(target, rows, stage)
+        if target == "file-a":
+            reviews[1].update(decision="unreviewed", reason="剩余时间不足以核对附页")
+        return reviews
+
+    controlled_pi(monkeypatch, partial)
+    result = run(tmp_path, snapshot, sources, spec, suite)
+    found = by_clause(result)
+    assert found["file-a", "A"].status == "PASS"
+    pending = found["file-a", "B"]
+    assert pending.status == "UNABLE" and pending.locator["semantic"]["deep_review"]["decision"] == "rejected"
+    assert "附页" in pending.locator["semantic"]["deep_review"]["reason"]
+    assert pending.locator["semantic"]["deep_review"]["planned_scope"] == "附页签名"
+    states = {target["file_version_id"]: target["deep_review"]["state"] for target in result.coverage.checker_execution["targets"]}
+    assert states == {"file-a": "degraded", "file-b": "completed"}
+
+
 def test_review_keeps_an_unread_range_and_blank_signature_without_offering_single_values_or_edits(tmp_path):
     from audit.proofs import ReportSignatures
     from audit.tools.audit_ir import Read, Unread
@@ -486,20 +508,44 @@ def test_a_relation_requires_both_frozen_operands(stage_reads, tmp_path, monkeyp
     assert item.locator["semantic"]["deep_review"]["decision"] == "rejected"
 
 
-def test_a_verified_ng_correction_projects_a_diagnostic_action(stage_reads, tmp_path, monkeypatch):
+def test_review_verifies_all_registered_rows_and_projects_the_missing_last_value(stage_reads, tmp_path, monkeypatch):
+    from audit.models import ExcelCell
+    from audit.proofs import proof_all
+    from audit.tools.audit_ir import Unread
     from documents.diagnostic_actions import project_diagnostic_actions
+    from openpyxl import Workbook
 
-    rule = "工序代码必须填写"
-    snapshot, sources, spec, suite = build(checker_code=pending_scalar_checker(stage_reads, "工序代码", "A3", NonEmptyExpect()), rule_a=rule)
-    defect = target_defect("工序代码", cell_source("A3", ""), "", {"kind": "non_empty"}, rule)
-    controlled_pi(monkeypatch, correct_first([scalar(defect["actual"]) if defect["kind"] == "target_defect" else signers("李四")]))
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "CP"
+    sheet.append(["工序号", "工序代码"])
+    observations = []
+    for i in range(1, 21):
+        value = f"OP{i}" if i < 20 else ""
+        sheet.append([i, value])
+        observations.append(scalar(value, f"step-{i}"))
+    content = io.BytesIO()
+    book.save(content)
+
+    def check(doc, batch, requirement):
+        if doc.file_version_id != "file-a":
+            return check_scalar(Unread("待核"), NonEmptyExpect(), point_id="other", field="工序代码", rule_quote=requirement)
+        checks = []
+        for i in range(1, 21):
+            source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell=f"B{i + 1}"))
+            checks.append(check_scalar(Unread("待核", source), NonEmptyExpect(), point_id=f"step-{i}", field="工序代码", rule_quote=requirement))
+        return proof_all(*checks)
+
+    snapshot, sources, spec, suite = build(target_bytes=content.getvalue(), checker_code=stage_reads(check), rule_a="工序代码必须填写")
+    controlled_pi(monkeypatch, correct_first(observations))
     finding = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")].model_dump()
     semantic = finding["locator"]["semantic"]
     if finding["status"] != "NG" or semantic["diagnostic_schema_version"] != "2":
         pytest.fail("The correction did not publish a typed NG")
     evidence = semantic["sources"]
     actions = project_diagnostic_actions({"finding": finding, "evidence": evidence}, visible_file_ids=set(sources), target_file_version_id="file-a")
-    assert [action["point_id"] for action in actions] == [defect["point_id"]]
+    assert [action["point_id"] for action in actions] == ["step-20"]
+    assert {s["locator"]["cell"] for s in evidence} == {f"B{i}" for i in range(2, 22)}
     assert (actions[0]["problem"], actions[0]["fix"]) == ("“工序代码”没有填写", "需要：“工序代码”填写实际内容。")
 
 
@@ -668,6 +714,8 @@ def test_a_target_whose_review_fails_or_differs_keeps_its_program_result_and_say
     def write(target, rows, stage):
         calls.append(target)
         if target == "file-a":
+            if calls.count(target) == 1:
+                (stage / "review-scope.json").write_text(json.dumps({"A": "主表", "B": "附页"}))
             return confirm(target, rows, stage)[:1]  # One clause missing, twice.
         raise TimeoutError("Model stage deadline exceeded")
 
@@ -677,7 +725,11 @@ def test_a_target_whose_review_fails_or_differs_keeps_its_program_result_and_say
     targets = {row["file_version_id"]: row["deep_review"] for row in result.coverage.checker_execution["targets"]}
     assert targets == {"file-a": {"state": "degraded", "reason": "deep_review_invalid"}, "file-b": {"state": "degraded", "reason": "deep_timeout"}}
     assert {row.status for row in result.findings} == {"UNABLE"}
-    assert all("deep_review" not in row.locator["semantic"] for row in result.findings)
+    found = by_clause(result)
+    for clause, scope in (("A", "主表"), ("B", "附页")):
+        rejected = found["file-a", clause].locator["semantic"]["deep_review"]
+        assert rejected["planned_scope"] == scope and rejected["decision"] == "rejected"
+        assert "deep_review" not in found["file-b", clause].locator["semantic"]
 
 
 @pytest.mark.parametrize("malformed", ["artifact", "schema"])
@@ -966,10 +1018,9 @@ def typed_program(snapshot, *, range_left: bool = False, extra=()):
     if extra:
         proof = ClauseProof.model_validate({**proof.model_dump(), "outcomes": (*proof.outcomes, met(*extra))})
     # A stored baseline for the point-edit protocol. The reviewer reads the workbook afresh.
-    common = {"classification": "rule", "priority": "P0"}
     items = [
-        AuditResultItem(**common, clause_id="A", item="A", **proof_result_fields(proof, source_format="xlsx", clause_id="A")),
-        AuditResultItem(**common, clause_id="B", item="B", status="ERR", suggestions="checker_result_missing"),
+        AuditResultItem(classification="rule", priority="P0", clause_id="A", item="A", **proof_result_fields(proof, source_format="xlsx", clause_id="A")),
+        AuditResultItem(classification="rule", priority="P0", clause_id="B", item="B", status="ERR", suggestions="checker_result_missing"),
     ]
     return {"findings": [{**item.model_dump(mode="json", exclude={"severity_reason"}), "file_version_id": "file-a", "evidence_file_version_ids": ["file-a"]} for item in items]}
 
@@ -1003,6 +1054,42 @@ def test_point_edit_counts_only_new_evidence_in_a_large_proof(tmp_path):
     assert len(result["findings"][0]["evidence"]["sources"]) == 13
     edit = {"point_id": "version", "source_index": 1, "action": "replace_excerpt", "excerpt": "OP10"}
     assert point_review(tmp_path, snapshot, sources, result, [edit])[0]["decision"] == "amended"
+
+
+def test_deep_retracts_only_the_disproved_defect(tmp_path, controlled_host):
+    from agent.deep_review import check_review, merge_reviews
+    from openpyxl import load_workbook
+
+    book = load_workbook(io.BytesIO(workbook()))
+    book["CP"]["D2"] = "2026-03-10"
+    data = io.BytesIO()
+    book.save(data)
+    snapshot, sources, *_ = build(data.getvalue(), rule_a="版本须一致，日期须填写")
+    result = typed_program(snapshot)
+    program = {item["clause_id"]: item for item in result["findings"]}
+    stage_review(tmp_path, snapshot, sources, snapshot.targets[0], program, frozenset(), criteria={})
+    assert review_plan(tmp_path)["clauses"]["A"]["observations"]["date"] == "scalar"
+    review = DeepReview.model_validate(
+        {
+            "file_version_id": "file-a",
+            "reviews": [
+                {"clause_id": "A", "decision": "corrected", "reason": "日期已填写", "observations": [scalar("2026-03-10", "date")]},
+                {"clause_id": "B", "decision": "confirmed", "reason": "无可补读位置"},
+            ],
+        }
+    )
+    reader = OriginalReader(snapshot, sources, tmp_path)
+    records = check_review(review, target=snapshot.targets[0], program=program, reader=reader, unavailable=frozenset(), send_delta=True)
+    raw = {"file-a": {"state": "completed", "reviews": records}, "file-b": {"state": "degraded", "reason": "deep_input_missing"}}
+    merged, _, decisions = merge_reviews(snapshot, result, raw, reader, criteria=controlled_host(snapshot, {}, None))
+    proof = ClauseProof.model_validate(merged["findings"][0]["proof"])
+    decision = decisions["file-a", "A"]
+    assert decision["decision"] == "corrected"
+    assert decision["program_status"] == proof.status == "NG"
+    assert [point.point_id for point in proof.proof_points()] == ["version"]
+    assert decision["retracted_point_ids"] == ["date"]
+    assert [proof.cited_sources()[idx].excerpt for idx in decision["added_source_indices"]] == ["2026-03-10"]
+    assert [point.point_id for point in ClauseProof.model_validate(program["A"]["proof"]).proof_points()] == ["version", "date"]
 
 
 @pytest.mark.parametrize("action", ["replace_excerpt", "add_excerpt"])
@@ -1057,7 +1144,7 @@ def test_point_review_refuses_whole_clause_override_and_stale_baseline(tmp_path)
     snapshot, sources, *_ = build()
     result = typed_program(snapshot)
     [record, _] = point_review(tmp_path, snapshot, sources, result, [], decision="corrected")
-    assert record["rejection"] == "independent_points_require_scoped_review"
+    assert record["rejection"] == "unbound_review_obligation"
     [record, _] = point_review(tmp_path, snapshot, sources, result, [], receipt="borrowed")
     assert record["rejection"] == "stale_baseline"
 
@@ -1193,7 +1280,10 @@ def test_v2_clause_with_wrong_part_and_missing_date_preserves_missing_date_when_
                 part_number="P-WRONG",
                 found_part_number="P-REF",
                 checked_versions=(doc.file_version_id, "reference"),
-                sources=(EvidenceSource(file_version_id="reference", kind="structure", locator=PdfPage(page=1), excerpt="P-REF"),),
+                sources=(
+                    EvidenceSource(file_version_id="reference", kind="structure", locator=PdfPage(page=1), excerpt="P-REF"),
+                    EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="A2"), excerpt="P-WRONG"),
+                ),
             )
         )
         date_defect = TargetDefect(
@@ -1219,7 +1309,7 @@ def test_v2_clause_with_wrong_part_and_missing_date_preserves_missing_date_when_
     rejected_sem = rejected_finding["locator"]["semantic"]
     assert rejected_finding["status"] == "NG"
     assert rejected_sem["deep_review"]["decision"] == "rejected"
-    assert rejected_sem["deep_review"]["rejection"] == "independent_points_require_scoped_review"
+    assert rejected_sem["deep_review"]["rejection"] == "unbound_review_obligation"
     rejected_actions = project_diagnostic_actions({"finding": rejected_finding, "evidence": rejected_sem["sources"]}, visible_file_ids=set(sources), target_file_version_id="file-a")
     assert [action["point_id"] for action in rejected_actions] == ["part", "date"]
     assert rejected_actions[1]["problem"] == "“编制日期”没有填写"
@@ -1238,8 +1328,7 @@ def test_v2_clause_with_wrong_part_and_missing_date_preserves_missing_date_when_
             actions = review_plan(stage)["clauses"]["A"]
             assert patches[0]["source_index"] in actions["amend_evidence"]["part"]
             assert "date" not in actions["amend_evidence"]
-            if actions.get("observations"):
-                assert set(actions["together"]) == {"part", "date"}
+            assert actions["observations"]["date"] == "scalar"
             reviews[0].update(decision="amend_evidence", base_receipt=rows[0]["base_receipt"], reason="仅核实件号定位摘录", patches=patches)
         return reviews
 
@@ -1258,6 +1347,7 @@ def test_v2_clause_with_wrong_part_and_missing_date_preserves_missing_date_when_
         assert all(src["locator"] != {"kind": "xlsx_range", "sheet": "CP", "start": "A2", "end": "B2"} for src in pub_sem["sources"])
     else:
         assert pub_sem["proof_points"][0]["sources"][0]["excerpt"] == "件号：P-REF"
+        assert pub_sem["proof_points"][0]["sources"][1]["excerpt"] == "P-WRONG"
         assert [src["excerpt"] for src in pub_sem["sources"] if src["file_version_id"] == "reference"] == ["件号：P-REF"]
 
 
@@ -1290,7 +1380,7 @@ def test_value_from_another_operation_cannot_overturn_a_target_defect(stage_read
 @pytest.mark.parametrize(
     ("case_kind", "expected_decision", "expected_rejection"),
     [
-        ("defect_and_unread", "rejected", "independent_points_require_scoped_review"),
+        ("defect_and_unread", "rejected", "unbound_review_obligation"),
         ("rule_gap", "rejected", "unresolved_obligations"),
         ("blocked_gap", "rejected", "unresolved_obligations"),
         ("unread_only", "rejected", "unbound_review_obligation"),
@@ -1411,7 +1501,7 @@ def test_v2_two_unread_gaps_out_of_bounds_blank_and_unrelated_overturn_are_rejec
     controlled_pi(monkeypatch, correct_first([scalar("OP10", "station")], "仅核实签字"))
     finding = by_clause(run(tmp_path, snapshot, dict(sources), spec, suite))[("file-a", "A")].model_dump()
     assert finding["status"] == "UNABLE"
-    assert finding["locator"]["semantic"]["deep_review"]["rejection"] == "independent_points_require_scoped_review"
+    assert finding["locator"]["semantic"]["deep_review"]["rejection"] == "unbound_review_obligation"
 
     # 2. Fabricating a blank TargetDefect at F40 far outside the 2-row sheet is rejected.
     snapshot2, sources2, spec2, suite2 = build(rule_a="工序代码必须填写")
@@ -2319,6 +2409,265 @@ def test_interrupted_survey_retains_only_verified_sheet_coverage(tmp_path, monke
         assert checked["findings"] == initial["findings"]
 
 
+def test_split_review_renews_time_only_for_new_addresses_on_the_requested_panel(monkeypatch):
+    import fitz
+    from agent.deep_review import _ReviewWindow
+    from audit.clause_execution import ClauseExecution, FrozenObservations, active_clause
+    from audit.engine.runtime import bind_clause_deadline, bind_runtime
+    from audit.tools import scan_transcription as scan
+    from documents.ai import AIError
+    from documents.pdf.scan_grid import ScanGrid
+
+    clock = SimpleNamespace(now=0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr("agent.deep_review.time", clock)
+    monkeypatch.setattr("audit.engine.runtime.time", clock)
+    grids = tuple(ScanGrid(tuple(range(0, width * 60 + 1, 60)), (y, y + 40, y + 80), tuple((r, c, r + 1, c + 1) for r in range(2) for c in range(width))) for width, y in ((2, 0), (4, 100)))
+    reading = scan._project(grids, {0: "A", 4: "B"})
+    pair = scan.ScanPair(rotation=0, dpis=(150, 200), readings=(reading, reading), grids=grids)
+    sheet = scan.TranscribedPage(1, pair, (), ({}, {}))
+    window = _ReviewWindow(60)
+
+    def poll(grid, column):
+        def read(**_):
+            nonlocal count
+            count += 1
+            if count == 1:
+                raise AIError("token_limit")
+            if count == 2:
+                # An explicit null is an inspected address. Only 20s remain before the idle deadline.
+                clock.now += 40
+                return {"cells": [{"row": 1, "column": column, "text": None}]}
+            return {"cells": [{"row": 2, "column": 1, "text": "B"}]}
+
+        count = 0
+        runtime = SimpleNamespace(allow_model_tools=True, read_ocr_visual_facts=read)
+        run = ClauseExecution("PFMEA:2", None, "v", FrozenObservations((), ()), inspect_gaps=True)
+        token = active_clause.set(run)
+        try:
+            with fitz.open() as pdf, bind_runtime(runtime), bind_clause_deadline(window.deadline):
+                wanted = {(r + 1, c + 1) for r, c, *_ in grid.spans}
+                view = sheet.context_view(pdf.new_page(width=160, height=120), "v", grid, wanted, schema=scan.GridSurvey)
+                return next(scan.read_grid_views([view], review=True))
+        finally:
+            active_clause.reset(token)
+
+    top, bottom = grids
+    assert poll(bottom, 4) == {(2, 1): "B"}  # Outside the first grid, valid on the second.
+    assert poll(top, 2) == {(2, 1): "B"}
+    assert poll(bottom, 2) == {(2, 1): "B"}  # The other panel's address is still new.
+    assert poll(bottom, 2) == {}  # Re-reading it cannot extend the deadline again.
+    window = _ReviewWindow(60)
+    assert poll(top, 4) == {}  # An out-of-range reply cannot buy time.
+
+
+@pytest.fixture
+def scan_panels():
+    import fitz
+    from audit.tools import scan_transcription as scan
+
+    with fitz.open() as pdf, fitz.open() as template:
+        page = pdf.new_page()
+        panel = template.new_page(width=595, height=400)
+        for x in range(10, 571, 70):
+            panel.draw_line((x, 20), (x, 370))
+        for y in range(20, 371, 70):
+            panel.draw_line((10, y), (570, y))
+        for y in (0, 440):
+            if y:
+                panel.insert_text((14, 45), "Second panel")
+            page.insert_image((0, y, 595, y + 400), stream=panel.get_pixmap(dpi=150).tobytes("png"))
+        snapshot, sources, programs = frozen_original("uaes/U07", "PFMEA:2", pdf.tobytes(), "study.pdf")
+        grids = scan.ruled_grids(page, 0, scan._render(pdf, 0, 150, 0))
+        blank = [""] * 8
+        headings = ["Failure Mode", "Potential Cause", "Sev", "Occ", "Det", "RPN", "Recommendation", "Action Taken"]
+
+        def reading(value):
+            # The printed risk triggers action independently of the disputed severity.
+            tables = [{"title": None, "columns": blank, "rows": [headings, [name, "B", score, "2", "6", "108", "", ""], *[blank] * 4]} for name, score in (("A", value), ("C", "9"))]
+            return {"title": None, "header": [], "tables": tables}
+
+        yield snapshot, sources, programs, pdf, grids, reading
+
+
+@pytest.mark.parametrize("occurrence", ["2", None])
+def test_fresh_scan_review_clears_only_the_interruption_at_a_confirmed_cell(scan_panels, tmp_path, monkeypatch, occurrence):
+    from contextlib import nullcontext
+    from datetime import datetime
+
+    from agent.deep_review import merge_reviews, review_targets
+    from agent.execution.audit_runtime import _host_criteria, run_audit
+    from agent.execution.checker_runtime import CheckerRuntime
+    from audit.proofs import ReadFailure
+    from audit.tools import scan_transcription as scan
+
+    snapshot, sources, programs, pdf, grids, reading = scan_panels
+    runtime = CheckerRuntime()
+    runtime.readable_pdf = lambda path: (str(path), scan.Manifest())
+    now = datetime.now()
+    initial = run_audit(snapshot, sources, programs, runtime=runtime, audit_at=now)
+    assert not initial["findings"][0]["proof"].get("image_readings")
+
+    # Deep builds the first inventory. Two tiles fail independently on the same page.
+    first = reading(None)
+    first["tables"][0]["rows"][1][3] = None
+    anchors = [(r, c) for r, c, *_ in grids[0].spans]
+    missing = tuple(scan.GridMiss(dpi=150, cells=(anchors.index((2, col)),), failure=failure) for col, failure in [(2, ReadFailure.RECEIPT_UNKNOWN), (3, ReadFailure.TIMEOUT)])
+    pair = scan.ScanPair(rotation=0, dpis=(150, 200), readings=(first, reading("9")), grids=grids, missed=missing)
+    copy = tmp_path / "copy.pdf"
+    manifest = scan._draw_scans(pdf, copy, {1: pair}, {1: "model_failed:receipt_unknown"}, {})
+    monkeypatch.setattr(CheckerRuntime, "readable_pdf", lambda self, path: (str(copy), manifest))
+    values = {(2, 2): "9", (2, 3): occurrence}
+    cells = [{"row": r + 1, "column": c + 1, "text": values.get((r, c))} for r, c in anchors]
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **kw: {"cells": cells})
+    review = DeepReview.model_validate({"file_version_id": "file-a", "reviews": [{"clause_id": "PFMEA:2", "decision": "confirmed", "reason": "核实评分"}]})
+    runner = SimpleNamespace(input_tokens=0, output_tokens=0, grant=SimpleNamespace(access_scope=nullcontext, record_calls=nullcontext), run=lambda *_: review)
+    raw = review_targets(snapshot, sources, programs, initial["findings"], runner_for=lambda _: runner, audit_at=now, work=tmp_path, unavailable=frozenset(), review_seconds=60)
+    item = raw["file-a"]["reviews"][0]
+    assert item.pop("interruption", None) == ("inspection_timeout" if occurrence is None else None)
+    # The host must derive the same remaining gap from the receipts alone.
+    reader = OriginalReader(snapshot, sources, tmp_path, audit_at=now)
+    checked, states, _ = merge_reviews(snapshot, initial, raw, reader, criteria=_host_criteria(snapshot, programs, now))
+    proof = ClauseProof.model_validate(checked["findings"][0]["proof"])
+    assert proof.execution_gap == (ReadFailure.TIMEOUT.reason if occurrence is None else None)
+    assert states["file-a"] == ({"state": "degraded", "reason": "deep_timeout"} if occurrence is None else {"state": "completed"})
+
+
+def test_scan_review_owes_each_printed_address_even_when_the_verdict_stands(scan_panels, tmp_path, monkeypatch, caplog):
+    from contextlib import nullcontext
+    from datetime import datetime
+
+    from agent.deep_review import merge_reviews, review_targets
+    from agent.execution.audit_runtime import _host_criteria, run_audit
+    from agent.execution.checker_runtime import CheckerRuntime
+    from audit.tools import scan_transcription as scan
+
+    snapshot, sources, programs, pdf, grids, reading = scan_panels
+    pair = scan.ScanPair(rotation=0, dpis=(150, 200), readings=(reading(None), reading("9")), grids=grids)
+    copy = tmp_path / "copy.pdf"
+    manifest = scan._draw_scans(pdf, copy, {1: pair}, {}, {})
+    runtime = CheckerRuntime()
+    runtime.readable_pdf = lambda path: (str(copy), manifest)
+    runtime.read_ocr_visual_facts = None
+    now = datetime.now()
+    initial = run_audit(snapshot, sources, programs, runtime=runtime, audit_at=now)
+    assert initial["findings"][0]["status"] == "NG"
+    review = DeepReview.model_validate({"file_version_id": "file-a", "reviews": [{"clause_id": "PFMEA:2", "decision": "confirmed", "reason": "核实评分"}]})
+    runner = SimpleNamespace(input_tokens=0, output_tokens=0, grant=SimpleNamespace(access_scope=nullcontext, record_calls=nullcontext), run=lambda *_: review)
+    cells = [{"row": r + 1, "column": c + 1, "text": None} for r, c, *_ in grids[0].spans]
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **kw: {"cells": cells})
+    raw = review_targets(snapshot, sources, programs, initial["findings"], runner_for=lambda _: runner, audit_at=now, work=tmp_path, unavailable=frozenset(), review_seconds=60)
+    reader = OriginalReader(snapshot, sources, tmp_path, audit_at=now)
+    criteria = _host_criteria(snapshot, programs, now)
+
+    def merge():
+        checked, states, decisions = merge_reviews(snapshot, initial, raw, reader, criteria=criteria)
+        return checked["findings"][0], states["file-a"]["state"], decisions["file-a", "PFMEA:2"]
+
+    # Explicit nulls mean that the location was inspected, with no new observation.
+    finding, state, decision = merge()
+    assert state == "completed" and decision["decision"] == "confirmed"
+    assert finding["status"] == "NG" and finding["proof"]["outcomes"] == initial["findings"][0]["proof"]["outcomes"]
+    assert all(p["checked"] == p["unclear"] == p["total"] == len(cells) for p in decision["scan_scope"])
+    # All addresses were read, but Pi can still have unreviewed obligations.
+    complete, confirmed = raw, review
+    review = DeepReview.model_validate({"file_version_id": "file-a", "reviews": [{"clause_id": "PFMEA:2", "decision": "unreviewed", "reason": "未复核下表的措施"}]})
+    raw = review_targets(snapshot, sources, programs, initial["findings"], runner_for=lambda _: runner, audit_at=now, work=tmp_path / "partial", unavailable=frozenset(), review_seconds=60)
+    retained, state, stopped = merge()
+    assert state == "degraded" and stopped["decision"] == "rejected"
+    assert stopped["pi_unreviewed"] == "未复核下表的措施" and stopped["scan_scope"] == decision["scan_scope"]
+    assert retained["proof"]["outcomes"] == initial["findings"][0]["proof"]["outcomes"]
+    raw, review = complete, confirmed
+    record = raw["file-a"]["reviews"][0]
+    first, last = record.pop("survey")
+    record["decision"] = "confirmed"
+    retained, state, decision = merge()
+    assert state == "degraded" and decision["decision"] == "rejected" and decision["rejection"] == "inspection_failed"
+    assert all(not panel["recorded"] for panel in decision["scan_scope"])
+    assert retained["proof"] == initial["findings"][0]["proof"]
+    record["decision"] = "corrected"
+    record["survey"] = [first, {**last, "facts": {}, "failure": "timeout"}]
+    retained, state, decision = merge()
+    assert state == "degraded" and decision["rejection"] == "inspection_timeout"
+    assert retained["status"] == "NG" and retained["proof"]["outcomes"] == initial["findings"][0]["proof"]["outcomes"]
+    assert retained["proof"]["image_readings"][-2:] == record["survey"]
+    upper, lower = decision["scan_scope"]
+    assert (upper["table"], upper["checked"], lower["table"], lower["checked"], lower["failure"]) == (1, len(cells), 2, 0, "timeout")
+    for missing in ([], cells[:-1], [*cells, cells[-1]]):
+        record["survey"] = [first, {**last, "facts": {"cells": missing}}]
+        _, state, decision = merge()
+        assert state == "degraded"
+        lower = decision["scan_scope"][1]
+        assert lower["checked"] == (len(cells) - 1 if missing else 0)
+        if missing:
+            assert lower["missing"] == [[cells[-1]["row"], cells[-1]["column"]]]
+    # Even a guest claiming completion cannot omit the last panel. The first panel's discovery remains valid.
+    record["survey"] = [{**first, "facts": {"cells": [{"row": 3, "column": 3, "text": "9"}]}}]
+    finding, state, decision = merge()
+    assert state == "degraded" and decision["interruption"] == "inspection_failed"
+    assert decision["decision"] == "corrected" and finding["status"] == "NG"
+    assert not any(o.get("gap", {}).get("point_id", "").endswith("/score-S") for o in finding["proof"]["outcomes"])
+    raw["file-a"]["reviews"] = [{"clause_id": "PFMEA:2", "decision": "confirmed", "program_status": "NG", "reason": "同意初审"}]
+    assert merge()[1] == "degraded"
+
+    # Two distinct successful waves may span the idle window. Pi then times out and cannot erase either.
+    clock = SimpleNamespace(now=0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr("agent.deep_review.time", clock)
+    monkeypatch.setattr("audit.engine.runtime.time", clock)
+    monkeypatch.setattr(scan, "WORKERS", 1)
+
+    def observe(**kwargs):
+        clock.now += 40
+        return {"cells": [dict(c, text="9") if c["row"] == 3 and c["column"] == 3 else c for c in cells]}
+
+    def timeout(stage, *args):
+        (stage / "review-scope.json").write_text(json.dumps({"PFMEA:2": "上下两表"}))
+        clock.now = args[-1]
+        raise TimeoutError
+
+    runner.run = timeout
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", observe)
+    raw = review_targets(snapshot, sources, programs, initial["findings"], runner_for=lambda _: runner, audit_at=now, work=tmp_path / "delayed", unavailable=frozenset(), review_seconds=60)
+    finding, state, decision = merge()
+    assert clock.now > 80 and state == "degraded" and decision["pi_interruption"] == "deep_timeout"
+    assert decision["planned_scope"] == "上下两表"
+    assert all(panel["checked"] == len(cells) for panel in decision["scan_scope"])
+    assert decision["decision"] == "corrected" and finding["status"] == "NG"
+    assert not any(o.get("gap", {}).get("point_id", "").endswith("/score-S") for o in finding["proof"]["outcomes"])
+
+    raw["file-a"]["reason"] = "deep_review_invalid"
+    raw["file-a"]["planned_scope"] = {"other": "无关范围"}
+    rechecked, states, records = merge_reviews(snapshot, initial, raw, reader, criteria=criteria)
+    assert "planned_scope" not in records["file-a", "PFMEA:2"]
+    assert rechecked["findings"][0]["proof"] == finding["proof"]
+    assert states["file-a"] == {"state": "degraded", "reason": "deep_review_invalid"}
+
+    raw["file-a"] = {"state": "degraded", "reason": "deep_review_failed", "detail": "pi_missing_terminal", "returncode": -6}
+    retained, state, decision = merge()
+    assert state == "degraded" and retained["proof"] == initial["findings"][0]["proof"]
+    assert "pi_missing_terminal returncode=-6" in caplog.text
+    assert decision["decision"] == "rejected"
+    assert [p["checked"] for p in decision["scan_scope"]] == [0, 0]
+
+    # A dispatched call without a receipt buys no new time. The next frame is due but cannot be sent.
+    from documents.ai import AIError
+
+    clock.now = 0
+
+    def stall(**kwargs):
+        clock.now += 40
+        raise AIError("receipt_unknown")
+
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", stall)
+    runner.run = lambda *_: review
+    raw = review_targets(snapshot, sources, programs, initial["findings"], runner_for=lambda _: runner, audit_at=now, work=tmp_path / "stalled", unavailable=frozenset(), review_seconds=60)
+    finding, state, decision = merge()
+    assert state == "degraded" and clock.now == 40
+    assert [row["failure"] for row in decision["scan_scope"]] == ["receipt_unknown", "not_started"]
+    assert finding["status"] == "NG" and finding["proof"]["outcomes"] == initial["findings"][0]["proof"]["outcomes"]
+
+
 def test_deep_rechecks_new_visual_observations_under_the_frozen_obligation(tmp_path, monkeypatch):
     from contextlib import nullcontext
     from datetime import datetime
@@ -2395,9 +2744,10 @@ def test_deep_rechecks_new_visual_observations_under_the_frozen_obligation(tmp_p
 @pytest.mark.parametrize(
     "main,late,expected",
     [
-        (True, 1, "NG"),
-        (False, 1.1234, "PASS"),
-        (True, 1.1234, "PASS"),
+        (1.1234, 1, "NG"),
+        (None, 1.1234, "PASS"),
+        (1.1234, 1.1234, "PASS"),
+        (1, 1, "NG"),
     ],
 )
 def test_deep_independent_table_inventory_reaches_a_late_header(tmp_path, monkeypatch, main, late, expected):
@@ -2413,7 +2763,7 @@ def test_deep_independent_table_inventory_reaches_a_late_header(tmp_path, monkey
         sheet = book.active
         sheet.title = "主表"
         sheet.append(["零件号", "单件重量"])
-        sheet.append(["P-1", 1.1234])
+        sheet.append(["P-1", main])
         other = book.create_sheet("其他数据")
     else:
         other = book.active
@@ -2438,14 +2788,14 @@ def test_deep_independent_table_inventory_reaches_a_late_header(tmp_path, monkey
 
     monkeypatch.setattr(CarrierWorkbook, "select_sheets", omit_last)
     original = run_audit(snapshot, sources, programs, audit_at=now)
-    assert original["findings"][0]["status"] == ("PASS" if main else "NG")
+    assert original["findings"][0]["status"] == ("PASS" if main == 1.1234 else "NG")
     reader = OriginalReader(snapshot, sources, tmp_path, audit_at=now)
     criteria = _host_criteria(snapshot, programs, now)
     # Even a rejected suggestion cannot disable the independent inventory.
     review = {"clause_id": "L04:1", "decision": "confirmed", "reason": "首轮已读列未见其他问题"}
-    if main and late == 1:
+    if main == 1.1234 and late == 1:
         review.update(decision="corrected", observations=[{"point_id": "不存在的检查点", "excerpt": "1"}])
-    elif main:
+    elif main == 1.1234:
         # A real cell outside the table is irrelevant. The independently found second table still counts.
         review.update(decision="corrected", discovery={"file_version_id": "file-a", "locator": {"kind": "xlsx_cell", "sheet": other.title, "cell": "A1"}, "excerpt": "零件号说明"})
 
@@ -2460,17 +2810,70 @@ def test_deep_independent_table_inventory_reaches_a_late_header(tmp_path, monkey
     assert "proof" not in record and "status" not in record
     checked, _, decisions = merge_reviews(snapshot, original, raw, reader, criteria=criteria)
     assert decisions["file-a", "L04:1"]["decision"] == "corrected"
-    if main and late == 1:
+    if main == 1.1234 and late == 1:
         assert decisions["file-a", "L04:1"]["proposal_rejection"]
-    elif main:
+    elif main == 1.1234:
         assert decisions["file-a", "L04:1"]["proposal_rejection"] == "irrelevant_discovery"
     after = checked["findings"][0]
     assert after["status"] == expected
     assert any(v["key"]["cell"] == "A31" for v in after["proof"]["table_headers"])
+    if main == late == 1:
+        proof = ClauseProof.model_validate(after["proof"])
+        assert len(proof.proof_points()) == 2
+        assert {site.locator.sheet for point in proof.proof_points() for site in point.sources} == {"主表", "其他数据"}
     record["survey"][0]["key"]["cell"] = "B31"
     checked, _, decisions = merge_reviews(snapshot, original, raw, reader, criteria=criteria)
     assert decisions["file-a", "L04:1"]["decision"] == "rejected"
     assert checked["findings"] == original["findings"]
+
+
+def test_deep_rechecks_new_table_despite_a_valid_point_correction(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    from agent.deep_review import merge_reviews, review_targets
+    from agent.execution.audit_runtime import _host_criteria, run_audit
+    from audit.tools.carrier_proofs import CarrierWorkbook
+    from openpyxl import Workbook
+
+    book = Workbook()
+    book.remove(book.active)
+    for name, certification in [("主表", '="认证有效"'), ("清单", None)]:
+        sheet = book.create_sheet(name)
+        sheet.append(["零件号", "单件重量", "材料执行标准", "材料类型", "材料牌号", "材料规格/尺寸", "材料供应商名称", "通过何种质量管理体系认证"])
+        sheet.append([name, 1.1234, "A", "B", "C", "D", "E", certification])
+    data = io.BytesIO()
+    book.save(data)
+    snapshot, sources, programs = frozen_original("li/L04", "L04:2", data.getvalue(), "parts.xlsx")
+    select = CarrierWorkbook.select_sheets
+
+    def omit_last(carrier, **options):
+        selected, scope = select(carrier, **options)
+        return selected[:-1], scope
+
+    monkeypatch.setattr(CarrierWorkbook, "select_sheets", omit_last)
+    now = datetime.now()
+    initial = run_audit(snapshot, sources, programs, audit_at=now)
+    prior = ClauseProof.model_validate(initial["findings"][0]["proof"])
+    assert prior.status == "UNABLE"
+    key = next(check.point_id for check in prior.target_checks if check.locator.cell == "H2")
+    read = OriginalReader.__call__
+
+    def computed(self, version, locator):
+        if getattr(locator, "sheet", None) == "主表" and getattr(locator, "cell", None) == "H2":
+            return "认证有效"
+        return read(self, version, locator)
+
+    monkeypatch.setattr(OriginalReader, "__call__", computed)
+    proposal = {"clause_id": "L04:2", "decision": "corrected", "reason": "核实主表公式结果", "observations": [scalar("认证有效", key)]}
+    runner = SimpleNamespace(input_tokens=0, output_tokens=0, run=lambda *_: DeepReview.model_validate({"file_version_id": "file-a", "reviews": [proposal]}))
+    raw = review_targets(snapshot, sources, programs, initial["findings"], runner_for=lambda _: runner, audit_at=now, work=tmp_path, unavailable=frozenset(), review_seconds=60)
+    checked, _, decisions = merge_reviews(snapshot, initial, raw, OriginalReader(snapshot, sources, tmp_path, audit_at=now), criteria=_host_criteria(snapshot, programs, now))
+    proof = ClauseProof.model_validate(checked["findings"][0]["proof"])
+    assert decisions["file-a", "L04:2"]["decision"] == "corrected"
+    assert proof.status == "NG"
+    assert any(site.excerpt == "认证有效" for site in proof.cited_sources())
+    (missing,) = proof.proof_points()
+    assert missing.source.locator.sheet == "清单" and missing.source.locator.cell == "H2"
 
 
 @pytest.mark.parametrize("stage", ["proposal", "verification"])
@@ -2662,7 +3065,6 @@ def test_deep_review_symmetrically_closes_unread_checkpoints_on_already_ng_claus
             actions = review_plan(stage)["clauses"]["A"]
             assert actions["status"] == "NG" and actions["unread"] == 1
             assert actions["observations"]["row5"] == "scalar"
-            assert "row5" not in actions.get("together", ())
             reviews[0].update(
                 decision="corrected",
                 reason="补读第5行编制日期检查点",

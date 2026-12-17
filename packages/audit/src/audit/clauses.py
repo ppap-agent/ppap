@@ -16,6 +16,7 @@ from audit.clause_execution import ClauseExecution, FrozenObservations, active_c
 from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, ExecutionDiagnostic, GroupContextInput, UnavailableSourceError, proof_result_fields
 from audit.engine.rule_engine.context import ReadAbort, unable
 from audit.engine.rule_engine.contracts import Decision
+from audit.models import Artifact, EvidenceSource, PdfPage
 from audit.presets import preset_clause_text, preset_rule
 from audit.proofs import (
     ApprovalRoute,
@@ -27,16 +28,25 @@ from audit.proofs import (
     DeclaredObligation,
     DeliveryRecord,
     DrawingCoverage,
+    FeatureMatching,
     FieldCriterion,
     FileFormat,
     FormColumns,
+    GaugeCapability,
     ImageReading,
+    Inspection,
     Met,
     ObservedSearch,
     OrderSignatures,
     OriginalObligation,
     PackagingContent,
+    PerformanceLimit,
+    ProcessLimits,
+    ReadFailure,
     RelationCheckpoint,
+    RequiredSearch,
+    ResultsOrPlan,
+    RiskScores,
     SignedForm,
     Standalone,
     StructuralPrerequisite,
@@ -44,6 +54,8 @@ from audit.proofs import (
     SupplyDefect,
     TableCriterion,
     TableHeader,
+    TableSearch,
+    TextReading,
     TraceableAreas,
     Undetermined,
     UnreadGap,
@@ -52,6 +64,7 @@ from audit.proofs import (
     Warrant,
     declared_fields,
 )
+from audit.tools.text import TextReadError
 from audit.tools.unread_regions import aggregate_unread_gaps
 
 if TYPE_CHECKING:
@@ -123,8 +136,8 @@ def read_failure(cause: Exception, *, native: bool = False) -> ReadAbort:
     return ReadAbort(Decision.ERR, reason)
 
 
-def _read_gap(reason: str, point_id: str = "read-unavailable", label: str = "原件读取") -> ClauseProof:
-    return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason)),))
+def _read_gap(reason: str, point_id: str = "read-unavailable", label: str = "原件读取", *, failure: ReadFailure | None = None) -> ClauseProof:
+    return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, failure=failure)),))
 
 
 @dataclass(frozen=True)
@@ -260,6 +273,7 @@ def evaluate(plan: BoundObligation, doc: Original, batch: GroupContextInput, rul
         observed,
         inspect_gaps=inspect_gaps,
         collect_images=not isinstance(plan, (FileFormat, Warrant, ObservedSearch)),
+        table_search=plan if isinstance(plan, TableSearch) else None,
     )
     token = active_clause.set(run)
     try:
@@ -268,7 +282,8 @@ def evaluate(plan: BoundObligation, doc: Original, batch: GroupContextInput, rul
                 result = _derive(plan, doc, batch, rule)
             except ReadAbort as exc:
                 if any(reading.failure for reading in run.text_readings) or any(reading.failure for reading in run.image_readings):
-                    return _with_observations(_read_gap(exc.message), run)
+                    failure = exc.problem if isinstance(exc, TextReadError) else None
+                    return _with_observations(_read_gap(exc.message, failure=failure), run)
                 if exc.failed:
                     raise ClauseReadError(exc.message, None) from exc
                 # Stopping a read cannot establish that a supplier omitted a document.
@@ -305,9 +320,40 @@ def evaluate(plan: BoundObligation, doc: Original, batch: GroupContextInput, rul
         active_clause.reset(token)
 
 
+def check_rule_binding(plan: BoundObligation, rule: str) -> None:
+    """Check declared rule dependencies before reading any file, also for clauses without samples."""
+    if isinstance(plan, (BoundForm, RequiredSearch)):
+        matches = plan.criterion.matches_rule(rule)
+    elif isinstance(plan, (PackagingContent, TraceableAreas, OrderSignatures, GaugeCapability)):
+        matches = plan.matches_rule(rule)
+    elif isinstance(plan, FeatureMatching):
+        from audit.checker_lib.uaes.feature_list_rules import matches_coverage
+
+        matches = matches_coverage(rule, plan)
+    elif isinstance(plan, RiskScores):
+        from audit.checker_lib.uaes.risk_analysis_rules import matches_scores
+
+        matches = matches_scores(rule, plan)
+    elif isinstance(plan, Inspection):
+        from audit.checker_lib.uaes.inspection_rules import matches_inspection
+
+        matches = matches_inspection(rule, plan)
+    elif isinstance(plan, (ProcessLimits, PerformanceLimit, ResultsOrPlan)):
+        from audit.checker_lib.uaes.process_capability_rules import matches_limits
+
+        matches = matches_limits(rule, plan)
+    elif isinstance(plan, FileFormat):
+        matches = all(role.rule_quote in rule for role in (plan.incomplete, plan.unsupported))
+    else:
+        return
+    if not matches:
+        raise ClauseReadError("已登记的审核范围或判准与冻结条文不一致。", None)
+
+
 def _derive(plan: BoundObligation, doc: Original, batch: GroupContextInput, rule: str) -> CheckResult:
     from audit.tools.carrier_proofs import evaluate_table
 
+    check_rule_binding(plan, rule)
     if isinstance(plan, UnsupportedCarrier):
         if doc.path.suffix.lower() in plan.formats:
             raise ClauseReadError("已支持的原件格式不能跳过审核。", None)
@@ -318,7 +364,7 @@ def _derive(plan: BoundObligation, doc: Original, batch: GroupContextInput, rule
     if isinstance(plan, OriginalObligation):
         from audit.kernel.original_obligations import evaluate_original
 
-        return evaluate_original(plan, doc, batch, rule)
+        return evaluate_original(plan, doc, batch)
     if isinstance(plan, Submission):
         from audit.kernel.submission import prove_submission
 
@@ -334,8 +380,6 @@ def _derive(plan: BoundObligation, doc: Original, batch: GroupContextInput, rule
     if isinstance(plan, (PackagingContent, TraceableAreas)):
         from audit.kernel.section_proofs import prove_packaging, prove_trace
 
-        if not plan.matches_rule(rule):
-            raise ClauseReadError("区域或签署义务与冻结条文不一致。", None)
         return prove_packaging(doc, batch, plan) if isinstance(plan, PackagingContent) else prove_trace(doc, batch, plan)
     if isinstance(plan, (Warrant, ObservedSearch)):
         from audit.kernel.report_domains import observe_report
@@ -355,20 +399,14 @@ def _derive(plan: BoundObligation, doc: Original, batch: GroupContextInput, rule
         from audit.tools.read import original_evidence
 
         header = read_header(doc)
-        if any(role.rule_quote not in rule for role in (plan.incomplete, plan.unsupported)):
-            raise ClauseReadError("格式义务与冻结条文不一致。", None)
         return PreparedProof(plan.prove(header, original_name(item)), original_evidence(header.suffix, (header.source,)))
     from audit.kernel.signatures import prove_form_signatures, prove_signatures
 
     if isinstance(plan, BoundForm):
-        if not plan.criterion.matches_rule(rule):
-            raise ClauseReadError("测量对标或签署义务与冻结条文不一致。", None)
         return prove_form_signatures(doc, item, plan.criterion, plan.layout)
     if isinstance(plan, OrderSignatures):
         from audit.checker_lib.uaes.order_spec import read_signatures
 
-        if not plan.matches_rule(rule):
-            raise ClauseReadError("签署义务与冻结条文不一致。", None)
         return prove_signatures(doc, plan, read_signatures(doc, item))
     assert_never(plan)
 
@@ -390,6 +428,8 @@ def inspection_kind(plan: BoundObligation, baseline: ClauseProof, filename: str 
         return "table"
     if isinstance(plan, BoundReport) and isinstance(plan.layout, DetailTableLayout):
         return "table" if suffix in {".xlsx", ".xlsm", ".xls"} else None
+    if isinstance(plan, RiskScores) and suffix == ".pdf":
+        return "visual"
     if not _unread_points(baseline):
         return None
     if isinstance(plan, (ControlledImprint, InspectionSymbols)):
@@ -401,13 +441,101 @@ def inspection_kind(plan: BoundObligation, baseline: ClauseProof, filename: str 
     return None
 
 
+def survey_delta(baseline: ClauseProof, proof: ClauseProof) -> tuple[TableHeader | ImageReading | TextReading, ...]:
+    """A review can append observations, never replace the original readings."""
+    extra: list[TableHeader | ImageReading | TextReading] = []
+    for prior, current in ((baseline.table_headers, proof.table_headers), (baseline.image_readings, proof.image_readings), (baseline.text_readings, proof.text_readings)):
+        if current[: len(prior)] != prior:
+            return ()
+        extra.extend(current[len(prior) :])
+    return tuple(extra) if proof.optical_fields == baseline.optical_fields else ()
+
+
+class PanelReview(Artifact):
+    """Unlisted cells on a partially inspected panel are the inspected ones. A whole missing panel needs no cell list."""
+
+    file_version_id: str
+    page: int
+    table: int | None
+    total: int | None
+    recorded: bool = False
+    checked: int = 0
+    unclear: int = 0
+    missing: tuple[tuple[int, int], ...] = ()
+    failure: ReadFailure | None = None
+
+    @property
+    def complete(self) -> bool:
+        return self.failure is None and self.total == self.checked
+
+
+def scan_survey_scope(baseline: ClauseProof, additions: tuple[ImageReading, ...], *, original: Original | None = None) -> tuple[PanelReview, ...]:
+    """Reconcile the verified frames in original order, including panels with no legible headings."""
+    from audit.tools.scan_transcription import GridRemainder, GridSurvey, ScanPair
+
+    replies = iter(r for r in additions if r.operation == GridSurvey.__name__)
+    remainders: dict[tuple[EvidenceSource, ...], list[ImageReading]] = {}
+    for reading in additions:
+        if reading.operation == GridRemainder.__name__:
+            remainders.setdefault(reading.frames, []).append(reading)
+    panels = []
+    for page in (*baseline.image_readings, *additions):
+        if page.operation != "scanned_table":
+            continue
+        site = page.frames[0]
+        if not isinstance(site.locator, PdfPage):
+            raise ValueError("unbound_scan_page")
+        version, number = site.file_version_id, site.locator.page
+        if not page.facts or not (grids := ScanPair.model_validate(page.facts).grids):
+            panels.append(PanelReview(file_version_id=version, page=number, table=None, total=None, failure=page.failure))
+            continue
+        for index, grid in enumerate(grids, start=1):
+            response = next(replies, None)
+            wanted = {(row + 1, col + 1) for row, col, *_ in grid.spans}
+            addressed = GridSurvey.model_validate(response.facts).addressed(wanted) if response and not response.failure else {}
+            failure = response.failure if response else None
+            if response:
+                extra = remainders.pop(response.frames, [])
+                parts = GridRemainder.requests(wanted - addressed.keys(), failure)
+                if len(extra) > len(parts):
+                    raise ValueError("unbound_scan_panel")
+                for keys, part in zip(parts, extra):
+                    if part.facts:
+                        addressed.update(GridRemainder.model_validate(part.facts).addressed(keys))
+                if parts and len(parts) == len(extra):
+                    failure = next((part.failure for part in extra if part.failure), None if addressed.keys() == wanted else failure)
+            panels.append(
+                PanelReview(
+                    file_version_id=version,
+                    page=number,
+                    table=index,
+                    total=len(wanted),
+                    recorded=response is not None,
+                    checked=len(addressed),
+                    unclear=sum(value is None for value in addressed.values()),
+                    missing=tuple(sorted(wanted - addressed.keys())) if addressed else (),
+                    failure=failure,
+                )
+            )
+    if next(replies, None) is not None or remainders:
+        raise ValueError("unbound_scan_panel")
+    if original is not None:
+        from documents.files.text_rows import scanned_pages
+
+        seen = {panel.page for panel in panels if panel.file_version_id == original.file_version_id}
+        for number in scanned_pages(original.path):
+            if number not in seen:
+                panels.append(PanelReview(file_version_id=original.file_version_id, page=number, table=None, total=None, failure=ReadFailure.NOT_STARTED))
+    return tuple(panels)
+
+
 def inspect_original(
     plan: BoundObligation,
     doc: Original,
     batch: GroupContextInput,
     rule: str,
     baseline: ClauseProof,
-    additions: tuple[ImageReading | TableHeader, ...] | None = None,
+    additions: tuple[ImageReading | TableHeader | TextReading, ...] | None = None,
 ) -> ClauseProof | None:
     """Acquire extra views in Deep, or re-derive from the exact guest delta without model access."""
     kind = inspection_kind(plan, baseline, doc.path)
@@ -415,19 +543,44 @@ def inspect_original(
         return None
     headers = tuple(v for v in additions or () if isinstance(v, TableHeader))
     images = tuple(v for v in additions or () if isinstance(v, ImageReading))
-    observed = FrozenObservations(baseline.text_readings, baseline.image_readings + images, baseline.optical_fields, headers)
+    texts = tuple(v for v in additions or () if isinstance(v, TextReading))
+    if isinstance(plan, RiskScores):
+        from audit.engine.runtime import get_runtime
+        from audit.tools.scan_transcription import GridSurvey, scan_observations
+
+        # With no initial inventory, start at the original. Never replace
+        # existing scan receipts or resend a call with an uncertain outcome.
+        fresh = not baseline.image_readings and not baseline.execution_gap
+        if additions is None and fresh:
+            prepare = getattr(get_runtime(), "readable_pdf", None)
+            if not callable(prepare):
+                return None
+            images = tuple(scan_observations(prepare(doc.path)[1], doc.file_version_id))
+            if not images:
+                return None
+        elif additions is not None and (not images or images[0].operation != ("scanned_table" if fresh else GridSurvey.__name__)):
+            return None
+    observed = FrozenObservations(baseline.text_readings + texts, baseline.image_readings + images, baseline.optical_fields, baseline.table_headers + headers)
     result = evaluate(plan, doc, _target_batch(doc, batch), rule, "", observed, inspect_gaps=additions is None)
     proof = result.proof if isinstance(result, PreparedProof) else result
-    if proof.status == "ERR" or proof.text_readings != baseline.text_readings or proof.optical_fields != baseline.optical_fields:
+    delta = survey_delta(baseline, proof)
+    if proof.status == "ERR" or not delta or additions is not None and delta != additions:
         return None
-    old = len(baseline.image_readings)
-    if proof.image_readings[:old] != baseline.image_readings:
-        return None
-    delta = (*proof.table_headers, *proof.image_readings[old:])
-    if not delta or additions is not None and delta != additions:
-        return None
-    if kind == "visual" and proof.status == baseline.status and not (_unread_points(baseline) - _unread_points(proof)):
-        return None
+    # A panel survey re-evaluates every addressed cell. One disputed
+    # reading must not discard the other panels or their execution gaps.
+    if kind == "visual" and not isinstance(plan, RiskScores):
+        old = {out.defect.point_id: out.defect for out in baseline.outcomes if isinstance(out, Violated)}
+        new = {out.defect.point_id: out.defect for out in proof.outcomes if isinstance(out, Violated)}
+        if (old.keys() - new.keys()) & _unread_points(proof):
+            return None
+        if old == new and proof.status == baseline.status and _unread_points(baseline) == _unread_points(proof):
+            if additions is None:
+                readings = tuple(entry for entry in delta if isinstance(entry, (ImageReading, TextReading)))
+                if any(entry.failure for entry in readings):
+                    from audit.tools.survey import InterruptedSurvey
+
+                    raise InterruptedSurvey(readings)
+            return None
     return _bind_supply(proof, tuple(sorted(batch.by_audit_id)))
 
 

@@ -6,18 +6,19 @@ import re
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
 from documents.excel.pictures import xls_pictures, xlsx_pictures
+from documents.files.printed import printed_table, printed_text
 from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.pdf import PdfSpec
 from documents.table.address import ref
 
-from audit.checker_lib.uaes.diagnostic_sites import native_pdf_locator
+from audit.checker_lib.uaes.diagnostic_sites import checked_text_range, native_pdf_locator
 from audit.checker_lib.uaes.resources.inspection import CUSTOMER_MARKERS, OK_VALUES, REJECT_VALUES, SIGNATURE_MARKERS
 from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, TableFacts, cell_text, filled_cells, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import picture_png
@@ -46,13 +47,25 @@ def unfilled(value: Any) -> bool:
 
 
 _DATUM = r"[丨|]?\s*[A-Z](?:[\s\-丨|]*[A-Z])*"
-_ZONE = re.compile(rf"(?P<symbol>//|[◎⊥○⌖∥⌒⌓↗⏥⌯▱])?\s*[ΦφØø]?\s*(?P<limit>{_NUMBER})\s*(?P<datum>{_DATUM})?")
+_ZONE = re.compile(rf"(?P<symbol>//|[◎⊥○⌖∥⌒⌓↗⏥⌯▱])?\s*(?P<diameter>[ΦφØø⌀]?)\s*(?P<limit>{_NUMBER})\s*(?P<datum>{_DATUM})?")
 _ROUGHNESS = re.compile(rf"(?i:R[az]\s*max)\s*({_NUMBER})\s*(?:{_DATUM})?")
 
 
 def numeric_text(value: Any) -> str:
     text = unicodedata.normalize("NFKC", "" if value is None else str(value))
     return normalize_comparisons(text)
+
+
+def geometric_value(value: str, *, datum: bool):
+    """Keep control type, zone shape and ordered datum references separate from the tolerance value."""
+    text = numeric_text(value).strip().replace("丨", "|")
+    if datum:
+        text = text.strip("|").strip()
+        return re.sub(r"\s*\|\s*|\s+", "|", text) if re.fullmatch(_DATUM, text) else None
+    zone = _ZONE.fullmatch(text)
+    if zone and not zone["datum"]:
+        return (zone["symbol"] or "").replace("//", "∥"), bool(zone["diameter"]), Decimal(zone["limit"])
+    return None
 
 
 def _closed(lower: Decimal, upper: Decimal, unit: str) -> NumericInterval | None:
@@ -77,6 +90,14 @@ class Nominal:
 
     value: Decimal
     unit: str
+
+
+@dataclass(frozen=True)
+class GeometricField:
+    role: str
+    header: EvidenceSource
+    value: EvidenceSource
+    blank: bool
 
 
 def _named_limit(text: str) -> str:
@@ -124,7 +145,7 @@ def limits(requirement: Any, heading: str = "", *, dimension: bool = True) -> Nu
     match = _ROUGHNESS.fullmatch(body)
     if match:
         return _closed(Decimal(0), Decimal(match.group(1)), unit)
-    if nominal_value := re.fullmatch(rf"[ΦφØøR]?\s*({_NUMBER})", body):
+    if nominal_value := re.fullmatch(rf"[ΦφØø⌀R]?\s*({_NUMBER})", body):
         return Nominal(Decimal(nominal_value[1]), unit)
     body = re.sub(r"^\*?\s*(?:\d+\s*[*xX×]\s*)?[ΦφØøR]?\s*", "", body)
     match = re.fullmatch(rf"({_NUMBER})\s*±\s*({_NUMBER})", body)
@@ -321,6 +342,26 @@ class InspectionReports:
     sheet_pictures: dict = field(default_factory=dict)
     picture_facts: dict[bytes | None, SignaturePicture] = field(default_factory=dict)
 
+    def geometric_columns(self, report: Report) -> Iterator[tuple[str, int, EvidenceSource]]:
+        """Only explicit columns can assign the separate drawing operands."""
+        last = report.rows[0].row_index - 1 if report.rows else report.header
+        for cell in filled_cells(report.sheet, row_min=report.header, row_max=last):
+            name = compact(cell_text(cell))
+            if name in {"形位公差", "几何公差", "gd&t"}:
+                field = "形位公差"
+            elif name in {"基准", "datum"}:
+                field = "基准"
+            elif any(term in name for term in ("形位", "几何公差", "基准", "datum", "gd&t")):
+                field = ""
+            else:
+                continue
+            yield field, cell.col_index, self.tables.cite(report.sheet, cell.row_index, cell.col_index)
+
+    def geometric_field(self, report: Report, row: int, role: str, column: int, header: EvidenceSource) -> GeometricField:
+        source = self.tables.cite(report.sheet, row, column)
+        blank = not source.excerpt.strip() and checked_text_range(self.tables, report.sheet, row, column, row, column) is not None
+        return GeometricField(role, header, source, blank)
+
     def matching_sheets(self, terms: tuple[str, ...]):
         book = self.tables.scope.workbook
         if book is None:
@@ -487,12 +528,20 @@ class InspectionReports:
             return
         # A 25+5 assignment needs three contiguous lines of the same item. Never carry
         # a requirement to a new number, cavity or conflicting specification.
-        for position, first in enumerate(report.rows):
-            group = report.rows[position : position + 3]
-            if first.row_index in report.groups or len(group) < 3 or not report.requirement(first) or group[-1].row_index != first.row_index + 2:
+        rows = {r.row_index: r for r in report.rows}
+        for first in report.rows:
+            if first.row_index in report.groups or not report.requirement(first) or first.row_index + 2 > sheet.ws.max_row:
                 continue
+            # The row iterator only selects rows with an item or a reading. The form's
+            # empty continuation lines can still carry their own result marks.
+            span = range(first.row_index, first.row_index + 3)
+            if any(cell.col_index not in (report.ok_column, report.nok_column) for line in span if line not in rows for cell in filled_cells(sheet, row_min=line, row_max=line)):
+                continue
+            group = [rows[line] if line in rows else replace(first, row_index=line) for line in span]
             if all(report.item_number(r) in ("", report.item_number(first)) and report.requirement(r) in ("", report.requirement(first)) and report.cavity(r) == report.cavity(first) for r in group):
                 report.groups.update((row.row_index, first) for row in group)
+                rows.update((row.row_index, row) for row in group)
+        report.rows = [rows[line] for line in sorted(rows)]
 
     def shared_instructions(self, report: Report) -> bool:
         """Check the original heading's instruction. A ten-column grid does not identify the parties."""
@@ -670,15 +719,19 @@ class InspectionReports:
             if len(document) != 1 or scanned_pages(str(path)):
                 return None
             page = document[0]
-            if "csamplereleasereport" not in compact(page.get_text()):
+            obscured: list[fitz.Rect] = []
+            report_text = printed_text(page, obscured=obscured)
+            if "csamplereleasereport" not in compact(report_text):
                 return None
             matches, supplier, remark, approved, uaes = [], "", "", False, False
             for table in page.find_tables().tables:
-                rows = table.extract()
+                rows = printed_table(page, table)
                 if not rows or not any("csamplereleasereport" in compact(value) for value in rows[0]):
                     continue
                 for index, row in enumerate(rows):
                     for col, label in enumerate(row[:-1]):
+                        if label is None:
+                            continue
                         if compact(label) in {"联合汽车电子有限公司", "联合汽车电子有限公司unitedautomotiveelectronicsystemsco.,ltd"}:
                             uaes = True
                         if compact(label) == "公司名称name":
@@ -693,10 +746,10 @@ class InspectionReports:
                             box = table.rows[index].cells[col]
                             if box and remark:
                                 self.tables.reads.record(native_pdf_locator(page, box), remark, version_of(item))
-                        signature = re.search(r"批准\s*[:：]\s*([^\s:：]+\s+\d{4}[-/.]\d{1,2}[-/.]\d{1,2})", label or "")
+                        signature = re.search(r"批准\s*[:：]\s*([^\s:：]+\s+\d{4}[-/.]\d{1,2}[-/.]\d{1,2})", label)
                         if signature and (box := table.rows[index].cells[col]):
                             # A bilingual cell's extracted row order can differ from its native PDF text.
-                            original = page.get_text(clip=fitz.Rect(box)).rstrip("\n")
+                            original = printed_text(page, box).rstrip("\n")
                             if "批准" in original and compact(signature[1]) in compact(original):
                                 approved = True
                                 self.tables.reads.record(native_pdf_locator(page, box), original, version_of(item))
@@ -714,7 +767,7 @@ class InspectionReports:
             part, box = matches[0]
             # If the field names a different part but the release also mentions the target,
             # it may cover more than one part. Don't infer non-coverage from the heading alone.
-            if report_part and report_part != part and re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(report_part)}(?![A-Za-z0-9_.-])", page.get_text()):
+            if report_part and report_part != part and (obscured or re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(report_part)}(?![A-Za-z0-9_.-])", report_text)):
                 return None
             self.tables.reads.record(native_pdf_locator(page, box), part, version_of(item))
             return part, supplier, remark, approved and uaes

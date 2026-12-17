@@ -99,7 +99,8 @@ def extract_pdf_tables(source: PdfSource, *, spec: PdfSpec | None = None) -> Ext
             )
 
         diagnostics = _build_diagnostics(page_count=page_count, groups=group_results)
-        return ExtractionResult(spec=resolved_spec, groups=group_results, diagnostics=diagnostics)
+        sections = {index + 1: group.label for group in page_groups if group.label for index in group.matched_pages}
+        return ExtractionResult(spec=resolved_spec, groups=group_results, diagnostics=diagnostics, page_sections=sections)
 
     except PdfConversionError:
         raise

@@ -45,12 +45,15 @@ def emf(caption, frame, ink, text_options):
     return record(1, header) + body
 
 
-def workbook(path, caption, frame, ink=0xFF0000, text_options=0):
+def workbook(path, caption, frame, ink=0xFF0000, text_options=0, *, other=None, cropped=False):
     png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==")
     base = BytesIO()
     book = Workbook()
     book.active["A1"] = "过程流程图"
     book.active.add_image(Image(BytesIO(png)), "C3")
+    if other:
+        book.active["E5"] = "下一工序"
+        book.active.add_image(Image(BytesIO(png)), other)
     book.save(base)
     book.close()
     with ZipFile(base) as original, ZipFile(path, "w", ZIP_DEFLATED) as out:
@@ -58,11 +61,48 @@ def workbook(path, caption, frame, ink=0xFF0000, text_options=0):
             raw = original.read(member)
             if member.endswith("image1.png"):
                 member, raw = "xl/media/image1.emf", emf(caption, frame, ink, text_options)
+            elif cropped and member == "xl/drawings/drawing1.xml":
+                raw = raw.replace(b"<a:stretch", b'<a:srcRect xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" l="50000"/><a:stretch', 1)
             elif member.endswith(".rels"):
                 raw = raw.replace(b"image1.png", b"image1.emf")
             elif member == "[Content_Types].xml":
-                raw = raw.replace(b'Extension="png" ContentType="image/png"', b'Extension="emf" ContentType="image/x-emf"')
+                raw = raw.replace(b"</Types>", b'<Default Extension="emf" ContentType="image/x-emf"/></Types>')
             out.writestr(member, raw)
+
+
+@pytest.mark.parametrize(
+    ("caption", "other", "cropped", "known"),
+    [
+        ("受 控", "D4", False, True),
+        ("controlled", "D4", False, True),
+        ("受控尺寸", "D4", False, False),
+        ("受控", "D4", True, False),
+        ("受控", "C3", False, False),
+    ],
+)
+def test_only_a_complete_imprint_can_be_excluded_from_a_feature_search(tmp_path, caption, other, cropped, known):
+    from audit.checker_lib.uaes.diagnostic_sites import checked_text_range
+    from audit.checker_lib.uaes.evidence import OriginalReads
+    from audit.checker_lib.uaes.tables import TableFacts
+    from audit.engine.rule_engine import RuleContext, Sheet
+    from documents.original import Original
+    from documents.pdf import PdfSpec
+    from openpyxl import load_workbook
+
+    path = tmp_path / "plan.xlsx"
+    workbook(path, caption, (0, 0, 20, 20), other=other, cropped=cropped)
+    doc = Original("plan", path)
+    book = load_workbook(path)
+    scope = RuleContext(None, book, file_version_id="plan")
+    facts = TableFacts(scope, OriginalReads(doc), "", None, {"plan": (doc, PdfSpec())})
+    sheet = Sheet(scope, book.active)
+    assert checked_text_range(facts, sheet, 3, 3, 3, 3) is None
+    assert checked_text_range(facts, sheet, 3, 3, 4, 4, purpose="feature_search") is None
+    assert (checked_text_range(facts, sheet, 3, 3, 3, 3, purpose="feature_search") is not None) == known
+    if known:
+        (stamp,) = (s for s in facts.reads.sources if s.kind == "visual")
+        assert stamp.file_version_id == "plan" and stamp.locator.start == "C3" and stamp.excerpt == caption
+    book.close()
 
 
 @pytest.mark.parametrize(

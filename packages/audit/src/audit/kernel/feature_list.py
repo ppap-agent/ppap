@@ -6,21 +6,23 @@ from collections.abc import Iterator
 from itertools import groupby
 from typing import Any
 
-from documents.table.address import col_number, ref
-
 from audit.checker_lib.uaes.control_plan import _independent_name, _spec_key
-from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, occurrence, sites, textbox_sites
+from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, occurrence, sites, textbox_sites, verifiable_range
 from audit.checker_lib.uaes.identity import labelled_number, parts_in
 from audit.checker_lib.uaes.resources.special_list import PART_NAME, PART_NUMBER
 from audit.checker_lib.uaes.special_characteristics import (
     NAMES,
     PGQP1_LAYOUTS,
+    Feature,
     FeatureList,
+    could_match,
     described,
     embedded_graphics,
     filled,
     header_fields,
+    incomplete_part_rows,
     labelled_cells,
+    list_rows,
     mark_tokens,
     normalized,
     pair_keys,
@@ -35,8 +37,6 @@ from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.clauses import ClauseReadError
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
-from audit.evidence import resolve
-from audit.models import ExcelRange
 from audit.proofs import (
     BlockedGap,
     ClauseProof,
@@ -60,11 +60,12 @@ from audit.proofs import (
     Violated,
 )
 from audit.tools.audit_ir import Read
-from audit.tools.batch import candidate_files, original_name, version_of
+from audit.tools.batch import candidate_files, has_unavailable_counterpart, original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.part_consensus import has_batch_part_consensus
 from audit.tools.read import evidence_source, worksheets
 from audit.tools.records import matching_indices, missing_fields
+from audit.tools.scan_transcription import UNREADABLE
 from audit.tools.visual import is_present, read_visual_fields
 
 # Supplier signatures and stamp: the target state, and what an original lacking it shows.
@@ -84,7 +85,6 @@ _REQUIRED = "缺少任何必需列或任何应填内容即不通过"
 _CLASS = "属管控项（特殊特性清单或控制计划中的特殊特性）的行，三类列仍不得为空"
 _PART_MATCH = "跨文件一致性先做同号校验（零件号、物料编号归一后相等），再取值比对"
 _OWN_PART = "特殊特性清单为多件号混装、所交资料又不能确定本件号的，判比对源错配"
-_COVERAGE = "特殊特性清单须完整覆盖图纸与 PGQP1 中的全部特殊特性，且同一特性在三处的名称、规格公差、分类符号一致"
 _MARK = "配对成功而类别符号不同判不通过"
 
 
@@ -96,51 +96,10 @@ def located_cells(form: FeatureList, places) -> tuple[EvidenceSource, ...]:
     return tuple(dict.fromkeys(source for at in places if (source := cell_site(form.tables, *at)) is not None))
 
 
-def verifiable_range(form: FeatureList, receipt: EvidenceSource) -> tuple[EvidenceSource, ...]:
-    """Keep an inspected native range, splitting it around cells the original reader cannot verify."""
-    locator = receipt.locator
-    if not isinstance(locator, ExcelRange):
-        return (receipt,)
-    original, _ = form.tables.originals[receipt.file_version_id]
-    snapshot = original.snapshot
-    table = next(table for table in snapshot["tables"] if table["id"] == locator.sheet)
-    start = re.fullmatch(r"([A-Z]+)([0-9]+)", locator.start)
-    end = re.fullmatch(r"([A-Z]+)([0-9]+)", locator.end)
-    assert start and end  # ExcelRange validates both addresses.
-    top, left = int(start[2]), col_number(start[1])
-    bottom, right = min(int(end[2]), table["rows"]), min(col_number(end[1]), table["cols"])
-
-    def ranges(top: int, left: int, bottom: int, right: int) -> tuple[EvidenceSource, ...]:
-        if top > bottom or left > right:
-            return ()
-        region = ExcelRange(kind="xlsx_range", sheet=locator.sheet, start=ref(top, left), end=ref(bottom, right))
-        height, width = bottom - top + 1, right - left + 1
-        try:
-            known = resolve(snapshot, region).known
-        except ValueError:
-            known = False
-        if known:
-            return (receipt if region == locator else receipt.model_copy(update={"locator": region}),)
-        if height >= width and top < bottom:
-            middle = (top + bottom) // 2
-            return (*ranges(top, left, middle, right), *ranges(middle + 1, left, bottom, right))
-        if left < right:
-            middle = (left + right) // 2
-            return (*ranges(top, left, bottom, middle), *ranges(top, middle + 1, bottom, right))
-        return ()
-
-    verified = ranges(top, left, bottom, right)
-    if verified != (receipt,):
-        if receipt in form.tables.reads.sources:
-            form.tables.reads.sources.remove(receipt)
-        form.tables.reads.include(verified)
-    return verified
-
-
 def area_receipts(form: FeatureList, sheet: Sheet, top: int, bottom: int, width: int) -> tuple[EvidenceSource, ...]:
     region = examined_range(form.tables, sheet, top, 1, bottom, width)
     if region is not None:
-        return verifiable_range(form, region)
+        return verifiable_range(form.tables, region)
     return located_cells(form, ((sheet, row, col) for row in dict.fromkeys((top, bottom)) for col in range(1, width + 1)))
 
 
@@ -255,7 +214,7 @@ def searched_columns(form: FeatureList, rows, fields: tuple[str, ...]) -> tuple[
                 for _, run in groupby(enumerate(sorted(selected)), lambda item: item[1] - item[0]):
                     span = [n for _, n in run]
                     native = examined_range(form.tables, sheet, span[0], col, span[-1], col)
-                    ranges.extend(verifiable_range(form, native) if native else located_cells(form, ((sheet, row, col) for row in span)))
+                    ranges.extend(verifiable_range(form.tables, native) if native else located_cells(form, ((sheet, row, col) for row in span)))
     return tuple(dict.fromkeys(ranges))
 
 
@@ -302,7 +261,7 @@ def _list_fields(form: FeatureList, selection: SignedHeader) -> tuple[list[Point
                 if end >= 1:
                     msg = f"“{title}”表头未见物料名称"
                     region = examined_range(form.tables, sheet, 1, 1, end, sheet_extent(sheet)[1])
-                    receipts = (verifiable_range(form, region) if region else sites(cell_site(form.tables, sheet, 1, 1))) or sites(
+                    receipts = (verifiable_range(form.tables, region) if region else sites(cell_site(form.tables, sheet, 1, 1))) or sites(
                         cell_site(form.tables, row.ws, row.section.header_row, field.header_col)
                     )
                 else:
@@ -444,7 +403,7 @@ def required_record_fields(form: FeatureList, selection: FeatureRecords) -> Clau
     if form.own_part(ctx)[0] is None and not form.unreadable() and (questions := form.part_rows_question(ctx, selection.fields)):
         for receipt in tuple(form.tables.reads.sources):
             if receipt.file_version_id == form.doc.file_version_id and any(receipt.locator == question.locator for question in questions):
-                verifiable_range(form, receipt)
+                verifiable_range(form.tables, receipt)
         return proof(form, [unread(form, "part-scope-selection", "本件号行范围", form.own_part(ctx)[1])], questions=questions)
     try:
         part, rows, scope = form.scoped(ctx)
@@ -562,6 +521,7 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
     # independent of which rows of a mixed list would have been in scope.
     group = form.batch
     plans, drawings = form.peers("E12"), form.drawings()
+    unavailable = has_unavailable_counterpart(group, ("E12", "PGQP1", "采购件质量计划", "图纸", "图样", "drawing"), customer="UAES")
 
     def reference_basis(has_drawing: bool) -> tuple[str, ...]:
         if not group or group.unavailable_files:
@@ -615,7 +575,7 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
             )
         if unread_ids:
             outcomes.append(unread(form, "peer-identities", "其余比对文件件号", "还有比对文件的件号尚未核实"))
-        outcomes.append(unread(form, "coverage-unchecked", "三方特殊特性", "本件号未确定，未做双向覆盖比较"))
+        outcomes.append(unread(form, "coverage-unchecked", "三方特殊特性", "本件号未确定，未做覆盖比较"))
         scope = f"按本件号{next(iter(peers))}过滤，参与判定0行" if len(peers) == 1 and listed.isdisjoint(peers) and not unread_ids else "本件号未能唯一确定，未进入逐行比对"
         return proof(form, outcomes, notes=(scope, *reference_basis(bool(drawing_ids)), reason))
 
@@ -689,9 +649,12 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
         return ClauseProof(outcomes=(NotApplicable(basis=basis, witnesses=tuple(form.tables.reads.sources)),))
     if form.own_part(ctx)[0] is None:
         listed, peers, labels, unread_ids = form.identity_sets(ctx)
+        candidates = listed | form.header_parts(ctx)
+        if len(peers) <= 1 and (not candidates or incomplete_part_rows(list_rows(ctx)) or form.unreadable() or (unread_ids and peers <= candidates)):
+            return proof(form, [unread(form, "part-scope-selection", "本件号行范围", "清单或比对文件的件号尚未读全，不能确认错配。")])
         # A list mixing several part numbers whose own part the submitted originals cannot settle is a comparison
         # source mismatch, and the clause fails (revision 6), whatever the references state.
-        if len(listed | form.header_parts(ctx)) > 1 and (plans or peers or unread_ids):
+        if len(candidates) > 1 and (plans or peers or unread_ids):
             if stated := form.batch_parts():
                 labels.append(f"同批其他提交文件写明的零件号{'、'.join(sorted(stated))}")
             if unread_ids:
@@ -718,6 +681,8 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
     own_identity = located_cells(form, form.identity_places)
     own = own_identity or tuple(form.stated_sources.get(part, ()))
     pending: list[str] = []
+    if unavailable:
+        pending.append("存在已提供但无法读取的图纸、PGQP1 或待定资料，未核实全部比对来源")
     notes: list[str] = []
     failures: list[str] = []
     sources: list[tuple[str, list[Any]]] = []
@@ -789,7 +754,7 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
         else:
             same_drawings += 1
             drawn.append(source)
-    if not plans and not possible_draw:
+    if not plans and not possible_draw and not unavailable:
         basis = f"{scope}。同批次未提交图纸与PGQP1，本条不适用，不记作通过，缺件只在包级计一次。"
         return ClauseProof(outcomes=(NotApplicable(basis=basis, witnesses=tuple(form.tables.reads.sources)),))
     notes.extend(reference_basis(possible_draw))
@@ -810,7 +775,7 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
                     document=doc_name,
                     part_number=part,
                     found_part_number=value,
-                    sources=peer_sources,
+                    sources=(*peer_sources, *own_identity),
                 )
                 if any(candidate.identifies_part(s.excerpt) for s in peer_sources):
                     outcomes.append(Violated(defect=candidate))
@@ -849,44 +814,56 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
             list_gap = "未定位清单特性行范围"
     if list_gap:
         pending.append(list_gap)
-    items, cells = row_observations(rows)
-    active = {i for i, f in enumerate(items) if normalized(f.mark) not in selection.ordinary}
-    # A process characteristic row the list marks itself, which neither the drawing nor PGQP1 has, takes no part in
-    # the coverage comparison (revision 6); only a row named in the list's process column is known to be one.
-    process_rows = {i for i, (_title, row, columns) in enumerate(rows) if filled(row, selection.names[1], columns) and not filled(row, selection.names[0], columns)}
-    # If extraction was incomplete, no absence claim in the reverse direction. A positive independent
-    # mismatch or a completely reviewed, unpairable source item is still reportable.
+    items, cells = row_observations(form.read, rows)
+    forward = selection.each_reference_in_list
+    reverse = selection.each_list_item_in_any_reference
     covered = set()
     # Record a native table's actual scoped search domain, only when a missing peer is diagnosed.
     searched: tuple[EvidenceSource, ...] | None = None
-    unread_drawings = ""
+    interrupted_search = False
+    for source in drawn:
+        data, gaps, interrupted = form.drawing_marks(source)
+        sources.append(("图纸", data))
+        pending.extend(gaps)
+        for frame, failure in interrupted:
+            interrupted_search = True
+            missed = UnreadGap(point_id=occurrence("drawing", (frame,)), scope_label="图纸特殊特性", reason=failure.reason, sources=(frame,), failure=failure)
+            outcomes.append(Undetermined(gap=missed))
 
-    def compared() -> Iterator[tuple[str, list[Any]]]:
-        nonlocal unread_drawings
-        yield from list(sources)
-        # PGQP1 and the list alone prove a missing row or a different mark; after that the drawings are not transcribed.
-        for source in drawn:
-            if failures:
-                unread_drawings = "同号图纸的特殊特性未读。"
-                return
-            data, gaps = form.drawing_marks(source)
-            sources.append(("图纸", data))
-            pending.extend(gaps)
-            yield "图纸", data
+    # An unread key can hide a counterpart, but cannot hide a conflict at a disjoint key.
+    open_sites: set[EvidenceSource] = set()
 
-    for _kind, data in compared():
+    def open_fields(feature: Feature, receipts: tuple[EvidenceSource, ...]) -> None:
+        # A location without a read value explains the gap, never the absence of a counterpart.
+        open_sites.update(s for s in receipts if not s.excerpt.strip() or UNREADABLE in s.excerpt)
+        fields = "、".join(label for label, value in (("名称", feature.name), ("规格公差", feature.spec), ("类别", feature.mark)) if value is None)
+        outcomes.append(unread(form, occurrence(f"feature:{feature.where}", receipts), "特殊特性", f"{feature.where}的{fields}未核实。", receipts))
+
+    open_rows = [item for item in items if item.open_key]
+    for i, item in enumerate(items):
+        if item.open_key or item.mark is None:
+            open_fields(item, located_cells(form, cells[i]))
+    open_peers = []
+    for _kind, data in sources:
         criterion = next((item for item in selection.comparisons if item.left_role == _kind), None)
-        this_source = set()
+        unresolved = [peer for peer in data if peer.open_key or peer.mark is None]
+        open_peers.extend(unresolved)
+        for peer in unresolved:
+            open_fields(peer, sites(*(feature_receipt(form, at) for at in (peer.mark_place, *peer.key_places))))
         for j, feature in enumerate(data):
+            if feature.open_key or feature.mark is None:
+                continue
             matches = matching_indices(feature, items, key=pair_keys, tie_break=position_key)
             if not matches:
+                if forward is None or any(could_match(row, feature) for row in open_rows):
+                    continue
                 message = described(feature) + "：清单未找到名称＋完整规格公差对应行"
                 if not feature.name or not feature.spec:
                     message = described(feature) + "：已读标记缺独立名称或规格公差，不能配对，按缺项"
                 (pending if list_gap else failures).append(message)
                 if not list_gap:
                     if searched is None:
-                        searched = searched_columns(form, rows, (*selection.names, "特性值"))
+                        searched = tuple(s for s in searched_columns(form, rows, (*selection.names, "特性值")) if s not in open_sites)
                     peer = feature_receipt(form, feature.mark_place)
                     keys = sites(*(feature_receipt(form, value) for value in feature.key_places))
                     shown = " ".join(str(key) for key in (feature.name, feature.spec) if key)
@@ -897,7 +874,7 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
                             occurrence(f"coverage:{feature.where}", (peer,) if peer else ()),
                             f"清单为{_kind}中标为特殊特性的{f'“{shown}”' if keyed else '这一项'}设对应行，特性名称、规格公差与{_kind}一致",
                             f"清单中没有“{shown}”这一行" if keyed else f"{_kind}这一特殊特性项（标记“{feature.mark}”）缺少名称或规格公差，清单中找不到对应行",
-                            _COVERAGE,
+                            forward,
                             located or original_receipts(form),
                             total=len(rows),
                         )
@@ -907,8 +884,10 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
             if len(matches) != 1 or matching_indices(items[i], data, key=pair_keys, tie_break=position_key) != [j]:
                 pending.append(described(feature) + "：两键仍多解，图纸区域/工序位置未能唯一定位，不以类别选择对应行")
                 continue
-            this_source.add(i)
+            covered.add(i)
             f = items[i]
+            if f.mark is None or any(could_match(row, feature) for row in open_rows) or any(peer.open_key and could_match(peer, f) for peer in unresolved):
+                continue
             row_sources = [form.tables.cite(*place) for place in cells[i]]
             if len(notes) < 3:
                 notes.append(f"{feature.where}（{feature.position or '未列区域'}）↔清单{f.where}：{f.name} / {f.spec}")
@@ -941,39 +920,51 @@ def reciprocal_coverage(form: FeatureList, selection: FeatureMatching) -> Clause
                 )
             elif normalized(feature.mark) != normalized(f.mark):
                 notes.append(f"{feature.where}与{f.where}符号写法“{feature.mark}”/“{f.mark}”同级")
-        covered.update(this_source)
-    # A list item needs a counterpart in the drawing or PGQP1, not in both: an item the drawing and the list have but
-    # PGQP1 lacks (or the reverse) is compared only between the originals that have it (revision 6).
-    for i in sorted(active - covered - process_rows) if not unread_drawings else ():
-        message = f"清单{described(items[i])}：同号对端未找到两键配对"
+    # One match in any same-part source discharges the reverse duty. Absence needs the whole search.
+    skipped: list[int] = []
+    for i, feature in enumerate(items):
+        if reverse is None or interrupted_search:
+            break
+        if i in covered or feature.open_key or feature.mark is None or normalized(feature.mark) in selection.ordinary:
+            continue
+        if any(could_match(peer, feature) for peer in open_peers):
+            continue
+        _title, row, columns = rows[i]
+        if selection.exempt_unmatched_process and filled(row, selection.names[1], columns) and not filled(row, selection.names[0], columns):
+            skipped.append(i)
+            continue
+        message = f"清单{described(feature)}：同号对端未找到两键配对"
         if not sources or pending:
             pending.append(message + "，对端尚未核全，未认定原件缺项")
         else:
             failures.append(message + "，按缺项不通过")
             cited = located_cells(form, cells[i])
-            searched_peers = tuple(receipt for receipt in form.tables.reads.sources if receipt.file_version_id != form.doc.file_version_id)
+            searched_peers = tuple(s for s in form.tables.reads.sources if s.file_version_id != form.doc.file_version_id and s not in open_sites)
             outcomes.append(
                 scope_defect(
-                    occurrence(f"reverse-coverage:{items[i].where}", cited),
+                    occurrence(f"reverse-coverage:{feature.where}", cited),
                     "同号图纸或PGQP1中有对应特殊特性",
                     message,
-                    _COVERAGE,
+                    reverse,
                     (*cited, *searched_peers) or original_receipts(form),
                     total=len(sources),
                 )
             )
-    # Without the drawings read, a process row unpaired in PGQP1 is not yet exempt; reverse coverage did not run.
-    if (skipped := sorted(active & process_rows - covered)) and not unread_drawings:
+    if skipped and not pending:
         read_kinds = "和".join(kind for kind in ("图纸", "PGQP1") if any(source == kind for source, _ in sources)) or "对照原件"
         notes.insert(0, f"清单自标特殊特性的过程特性行{'、'.join(items[i].where for i in skipped[:3])}在已读的同号{read_kinds}中未配对到，不参加覆盖比较")
-    summary = f"{scope}。按完整公差＋独立特性名{'' if unread_drawings else '双向'}配对，多解再核区域/工序位置；同号图纸{same_drawings}份、PGQP1 {same_plans}份。"
+    summary = f"{scope}。按完整公差＋独立特性名配对，多解再核区域/工序位置；同号图纸{same_drawings}份、PGQP1 {same_plans}份。"
     if notes:
         summary += "；".join(notes[:3]) + "。"
     if pending:
         reason = "；".join(pending[:5]) + (f"等{len(pending)}处" if len(pending) > 5 else "") + "，需人工复核。"
         outcomes.append(unread(form, "coverage-pending", "对端身份或特殊特性配对", reason))
-    if unread_drawings:
-        outcomes.append(unread(form, "drawings-unchecked", "同号图纸", unread_drawings))
     if outcomes:
         return proof(form, outcomes, notes=(summary, *failures[:5]), relation_checks=tuple(relations))
-    return proof(form, outcomes, passed=summary + f"清单{len(active) - len(skipped)}项与已读对端双向覆盖，类别符号一致。")
+    if forward and reverse:
+        coverage = f"清单{len(covered)}项与已读对端双向覆盖"
+    elif forward:
+        coverage = "清单覆盖已读对端的全部特殊特性"
+    else:
+        coverage = f"清单中参与比较的{len(covered)}项特殊特性均有同号来源"
+    return proof(form, outcomes, passed=summary + f"{coverage}，类别符号一致。")

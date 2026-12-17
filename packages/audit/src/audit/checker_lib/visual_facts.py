@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 import fitz
+from documents.files.printed import printed_text
+from documents.images import visible_rgb
 
 from audit.models import ExcelRange, PdfPage
 from audit.tools.visual import VisualFactsUnavailable
@@ -86,7 +88,7 @@ def _pdf_images(audit, digest, region: PdfPage | None = None):
                     pixels.height,
                 )
             )
-            context[scope] = page.get_textbox(bounds) if region else page.get_text()
+            context[scope] = printed_text(page, bounds if region else None)
     return images, context
 
 
@@ -102,7 +104,7 @@ def _raster_images(audit, digest):
         if width * height > _MAX_IMAGE_PIXELS:
             raise VisualFactsUnavailable("原图像超过有界视觉读取范围。")
         image.load()
-        resized = image.convert("RGB")
+        resized = visible_rgb(image)
         resized.thumbnail((4096, 4096))
         output = BytesIO()
         resized.save(output, format="PNG")

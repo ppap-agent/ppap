@@ -667,7 +667,7 @@ def test_n11_2_pdf_whose_table_is_not_confirmed_is_unable(tmp_path, monkeypatch)
 def test_n11_pdf_title_must_match_the_original(tmp_path, converted, native_table_pdf, title, expected):
     path = tmp_path / "fixture.pdf"
     converted["workbook"] = fixture_workbook
-    converted["cell_regions"] = {1: native_table_pdf(path, [[title]])}
+    converted["cell_regions"] = {1: native_table_pdf(path, [[title], ["序号", "零件号"]])}
     item = run(n11.clause_2, path, tmp_path)
     assert item.status == expected
     assert item.proof is not None

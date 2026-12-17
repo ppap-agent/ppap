@@ -3,7 +3,19 @@ and its first row is dropped only when it repeats the first page's heading."""
 
 import pymupdf
 import pytest
-from documents.pdf import DEFAULT_SPEC, convert_pdf_to_excel
+from documents.extractors.pdf import PDFExtractor
+from documents.pdf import (
+    DEFAULT_SPEC,
+    PPAP_2_2_DPVR_SPEC,
+    PPAP_3_SUB_SUPPLIER_LIST_SPEC,
+    PPAP_4_CHECKING_FIXTURE_APPROVAL_REPORT_SPEC,
+    GroupingMode,
+    GroupingSpec,
+    TitleSectionRule,
+    convert_pdf_to_excel,
+    extract_pdf_tables,
+)
+from documents.pdf._grouping import group_pages
 from documents.pdf._stitch import stitch_pages_with_outcome
 from documents.pdf.observations import converted_cell_sources
 from documents.pdf.result import PageExtraction
@@ -93,6 +105,105 @@ def _ruled_pages(*pages: list[list[str]]) -> bytes:
 
 
 _HEADING, _CUT, _TURN, _DRILL = ["Op", "Name", "Machine"], ["10", "Cut", "Saw"], ["20", "Turn", "Lathe"], ["30", "Drill", "Press"]
+
+
+def test_fixture_report_and_guide_keep_their_own_pages_across_title_spacing():
+    headings = ("项目检具清单", "", "检具认 可\u3000报告", "检 具 认 可 报 告", "检 具认可报 告\nGD&T图号处填写图", "检具认可报告\nGD&T图号处填写图", "检具认可报告")
+    source = _ruled_pages([_HEADING, _CUT], [_HEADING, _TURN], *([_HEADING, _CUT] for _ in headings[2:]))
+    with pymupdf.open(stream=source, filetype="pdf") as pdf:
+        for sheet, heading in zip(pdf, headings, strict=True):
+            sheet.insert_text((50, 20), heading, fontname="china-s")
+        result = extract_pdf_tables(pdf.tobytes(), spec=PPAP_4_CHECKING_FIXTURE_APPROVAL_REPORT_SPEC)
+    assert [(group.group_label, group.pages) for group in result.groups] == [
+        ("检具清单", (0, 1)),
+        ("检具认可报告", (2, 3)),
+        ("填写指南-检具认可报告", (4, 5)),
+        ("检具认可报告", (6,)),
+    ]
+    assert contents(result.groups[0])[2, 1] == "Turn"
+    assert converted_cell_sources(result)[0, 3, 2][0] == 2
+
+
+def test_supplier_list_restarts_only_with_both_identifying_fields():
+    title = "材料产品及分供方清单"
+    with pymupdf.open() as pdf:
+        for text in (title, title + "\n表单编号", title + "\n零件 / 分部件零件号", title + "\n表单编号\n零件 / 分部件零件号"):
+            pdf.new_page().insert_text((30, 30), text, fontname="china-s")
+        groups = group_pages(pdf.tobytes(), page_count=len(pdf), grouping=PPAP_3_SUB_SUPPLIER_LIST_SPEC.grouping, pdf_extractor=PDFExtractor())
+    assert [(group.label, group.pages) for group in groups] == [("主清单", (0, 1, 2)), ("主清单", (3,))]
+
+
+def test_fixture_sections_distinguish_continuations_references_and_new_forms():
+    report = "检具认可报告\n零件号 检具号\n所附文件 检具清单\n结论"
+    pages = (
+        "检具认可报告\nGD&T图号处填写图",
+        "须附检具清单，另参照W04项目检具清单和检具认可报告。",
+        "W04检具清单\n序号 零件号 检具号 检具名称",
+        report,
+        "检具认 可报告\n所附文件\n结论",
+        report,
+        report,
+    )
+    with pymupdf.open() as pdf:
+        for text in pages:
+            pdf.new_page().insert_text((30, 30), text, fontname="china-s")
+        groups = group_pages(pdf.tobytes(), page_count=len(pdf), grouping=PPAP_4_CHECKING_FIXTURE_APPROVAL_REPORT_SPEC.grouping, pdf_extractor=PDFExtractor())
+    assert [(group.label, group.pages, group.matched_pages) for group in groups] == [
+        ("填写指南-检具认可报告", (0, 1), (0,)),
+        ("检具清单", (2,), (2,)),
+        ("检具认可报告", (3, 4), (3, 4)),
+        ("检具认可报告", (5,), (5,)),
+        ("检具认可报告", (6,), (6,)),
+    ]
+
+
+def test_fixture_list_starts_another_form_only_when_the_printed_project_changes():
+    titles = (
+        "W01项目检 具 清单（填写指南）",
+        "W01项目检具清单",
+        "Ｗ０１项　目检具清单\n第2页",
+        "项目检具清单",
+        "第4页",
+        "XY09项目检 具清单",
+        "填写指南-检具认 可报告",
+        "检具认可报告",
+    )
+    source = _ruled_pages(*([_HEADING, [str(i + 1), "Cut", "Saw"]] for i in range(len(titles))))
+    with pymupdf.open(stream=source, filetype="pdf") as pdf:
+        for sheet, heading in zip(pdf, titles, strict=True):
+            sheet.insert_text((50, 20), heading, fontname="china-s")
+        result = extract_pdf_tables(pdf.tobytes(), spec=PPAP_4_CHECKING_FIXTURE_APPROVAL_REPORT_SPEC)
+    assert [(group.group_label, group.pages) for group in result.groups] == [
+        ("填写指南-检具清单", (0,)),
+        ("检具清单", (1, 2, 3, 4)),
+        ("检具清单", (5,)),
+        ("填写指南-检具认可报告", (6,)),
+        ("检具认可报告", (7,)),
+    ]
+    assert 5 not in result.page_sections  # A page number carries no form identity.
+    sources = converted_cell_sources(result)
+    assert [sources[1, row, 1][0] for row in range(2, 6)] == [2, 3, 4, 5]
+    assert sources[2, 2, 1][0] == 6
+
+
+def test_report_title_spacing_does_not_join_distinct_fields():
+    with pymupdf.open(stream=_ruled_pages([["", "", ""], _CUT]), filetype="pdf") as pdf:
+        sheet = pdf[0]
+        for x, value in zip(_XS, ("试验", "报告", "编号")):
+            sheet.insert_text((x + 5, 65), value, fontname="china-s")
+        for text in ("试验\n报告 编号", "试验：报告 编号", "试验  报告 编号", "TE ST REPORT 编号", "试 验报\u3000告 编号"):
+            pdf.new_page().insert_text((30, 30), text, fontname="china-s")
+        groups = group_pages(pdf.tobytes(), page_count=len(pdf), grouping=PPAP_2_2_DPVR_SPEC.grouping, pdf_extractor=PDFExtractor())
+    assert [(group.label, group.pages) for group in groups] == [("Unknown", (0, 1, 2, 3, 4)), ("DPVR报告", (5,))]
+
+
+def test_title_spacing_preserves_model_codes_and_explicit_separators():
+    rules = (TitleSectionRule("清单", any_of=("W04项目清单",)), TitleSectionRule("履历", any_of=("变更履历 版本号",)))
+    with pymupdf.open() as pdf:
+        for text in ("W 04项目清单", "W0 4项目清单", "W04项 目清单", "变更履历\n版本号"):
+            pdf.new_page().insert_text((30, 30), text, fontname="china-s")
+        groups = group_pages(pdf.tobytes(), page_count=len(pdf), grouping=GroupingSpec(GroupingMode.TITLE_SECTIONS, section_rules=rules), pdf_extractor=PDFExtractor())
+    assert [(group.label, group.matched_pages) for group in groups] == [("Unknown", ()), ("清单", (2,)), ("履历", (3,))]
 
 
 @pytest.mark.parametrize(

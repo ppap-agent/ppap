@@ -16,31 +16,38 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from audit.checker_core import ExecutionSnapshot, FrozenTarget, PairObservation, ProofChecker, ScalarObservation, proof_text_reader, review_checkpoints, review_observations, scalar_location
-from audit.clauses import ClauseReadError, UnreadableOriginal, inspect_original, inspection_kind
+from audit.clause_execution import active_clause
+from audit.clauses import ClauseReadError, UnreadableOriginal, inspect_original, inspection_kind, scan_survey_scope, survey_delta
 from audit.models import Artifact, EvidenceSource, ExcelCell, ExcelRange, Locator, coerce_locator, public_locator
 from audit.proofs import (
     BlockedGap,
     BoundObligation,
     ClauseProof,
     ImageReading,
+    ReadFailure,
+    RiskScores,
     RuleGap,
     TableHeader,
     TargetDefect,
+    TextReading,
     UnreadGap,
+    Violated,
+    read_failures,
 )
 from audit.tools.survey import InterruptedSurvey
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
-from agent.execution.checkpoints import Steps
+from agent.execution.checkpoints import ReceiptUnknown, Steps
 from agent.execution.guest_model import InvalidModelArtifact, ModelProtocolError
-from agent.execution.secure_files import OriginalFiles
+from agent.execution.secure_files import OriginalFiles, read_json
 
 if TYPE_CHECKING:
     from audit.contracts import GroupContextInput
@@ -48,12 +55,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-Decision = Literal["confirmed", "corrected", "amend_evidence"]
+Decision = Literal["confirmed", "corrected", "amend_evidence", "unreviewed"]
+Survey = tuple[TableHeader | ImageReading | TextReading, ...]
+_SURVEY = TypeAdapter(Survey)
 # Why one target was not deep-reviewed; it keeps its program result.
-DEGRADE_REASONS = frozenset({"deep_timeout", "deep_review_failed", "deep_review_invalid", "deep_input_missing"})
+_INTERRUPTED = {"deep_timeout": "inspection_timeout", "deep_review_failed": "inspection_failed", "deep_review_invalid": "inspection_failed"}
+DEGRADE_REASONS = frozenset((*_INTERRUPTED, "deep_input_missing"))
 _REVIEW_DETAILS = ("ModelProtocolError", "InvalidModelArtifact", "ValueError", "ValidationError", *(f"pi_{reason}" for reason in ModelProtocolError.STOP_REASONS))
 REVIEW_ATTEMPTS = 2
-MAX_EVIDENCE = 12
 _IMAGES = frozenset({"png", "jpg", "jpeg", "webp"})
 # Review structural citations use the same original coordinates as the program.
 _REVIEW_LOCATOR_KINDS = frozenset({"xlsx_cell", "xlsx_range", "pdf_page", "pdf_cell", "docx_paragraph", "docx_cell"})
@@ -87,7 +96,7 @@ class ClauseReview(BaseModel):
     patches: list[PointEdit] = Field(default_factory=list)
     reason: str = Field(min_length=1, max_length=2000)
     discovery: DiscoveredSource | None = None
-    observations: list[ScalarObservation | PairObservation] = Field(default_factory=list, max_length=MAX_EVIDENCE)
+    observations: list[ScalarObservation | PairObservation] = Field(default_factory=list)
 
 
 class DeepReview(BaseModel):
@@ -96,7 +105,7 @@ class DeepReview(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     file_version_id: str = Field(min_length=1, max_length=128)
-    reviews: list[ClauseReview] = Field(max_length=512)
+    reviews: list[ClauseReview]
 
     @field_validator("reviews", mode="before")
     @classmethod
@@ -159,7 +168,7 @@ class OriginalReader:
         plan: BoundObligation,
         rule: str,
         baseline: ClauseProof,
-        additions: tuple[ImageReading | TableHeader, ...] | None = None,
+        additions: Survey | None = None,
     ) -> ClauseProof | None:
         """Native document access stays exclusive, including PDF views of spreadsheets."""
         inputs = self.search_inputs(version)
@@ -167,8 +176,8 @@ class OriginalReader:
             return inspect_original(plan, *inputs, rule, baseline, additions)
 
     @contextmanager
-    def vision_wait(self) -> Iterator[None]:
-        """Only detached image bytes are in use during this request."""
+    def model_wait(self) -> Iterator[None]:
+        """Only detached image bytes or text spans are in use during this request."""
         self._lock.release()
         try:
             yield
@@ -423,39 +432,18 @@ def _patched_proof(baseline: ClauseProof, patches: Sequence[Mapping[str, Any]]) 
         raise ValueError(message or "point_evidence_not_supported") from exc
 
 
-def _unread_point_ids(proof: ClauseProof) -> set[str]:
-    return {p.point_id for p in proof.proof_points() if isinstance(p, UnreadGap)} | {g.point_id for g in (proof.scope.unread if proof.scope else ())}
+def _pending_points(proof: ClauseProof) -> set[tuple[str, str]]:
+    return {(p.point_id, p.kind) for p in proof.proof_points()} | {(g.point_id, g.kind) for g in (proof.scope.unread if proof.scope else ())}
 
 
-def _protected_reason(finding: Mapping[str, Any], observations: Sequence[ScalarObservation | PairObservation] = ()) -> str | None:
-    if any(finding.get(key) for key in ("clarifications", "fact_questions", "fact_evaluation")):
-        return "unresolved_obligations"
-    if (raw_proof := finding.get("proof")) is not None:
-        try:
-            proof = ClauseProof.model_validate(raw_proof)
-        except ValidationError:
-            return "independent_points_require_scoped_review"
-        points = proof.proof_points()
-        if any(isinstance(point, (RuleGap, BlockedGap)) for point in points):
-            return "unresolved_obligations"
-        if len(points) >= 2:
-            targets, relations = review_checkpoints(proof)
-            registered = targets.keys() ^ relations.keys()
-            obs_ids = {obs.point_id for obs in observations}
-            if not obs_ids or not (obs_ids <= registered):
-                return "independent_points_require_scoped_review"
-            defect_ids = {p.point_id for p in points if not isinstance(p, (UnreadGap, RuleGap, BlockedGap))}
-            if (obs_ids & defect_ids) and not (defect_ids <= obs_ids):
-                return "independent_points_require_scoped_review"
-    return None
+def _requires_confirmation(finding: Mapping[str, Any], proof: ClauseProof) -> bool:
+    return any(finding.get(key) for key in ("clarifications", "fact_questions", "fact_evaluation")) or any(isinstance(p, (RuleGap, BlockedGap)) for p in proof.proof_points())
 
 
-def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_versions: frozenset[str], *, retained: tuple[EvidenceSource, ...] = ()) -> str | None:
+def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_versions: frozenset[str]) -> str | None:
     cited = proof.cited_sources()
     if not cited:
         return "evidence_missing"
-    if len(set(cited).difference(retained)) > MAX_EVIDENCE:
-        return "too_many_sources"
     unread_locations = proof.unread_locations()
     error_sources = proof.displayed_error_sources()
     blank_sources = {point.source for point in proof.proof_points() if isinstance(point, TargetDefect) and not point.source.excerpt.strip()}
@@ -534,7 +522,7 @@ def check_review(
     unavailable: frozenset[str],
     send_delta: bool = False,
     criteria: Mapping[str, BoundObligation] | None = None,
-    table_reads: dict[str, ClauseProof | None] | None = None,
+    inspections: Mapping[str, _Inspection] | None = None,
 ) -> list[dict[str, Any]]:
     """One record per program clause. Raises ValueError when the clause set differs."""
     by_clause = {item.clause_id: item for item in review.reviews}
@@ -549,6 +537,8 @@ def check_review(
     def check_clause(clause: str, finding: Mapping[str, Any]) -> dict[str, Any]:
         item = by_clause[clause]
         record: dict[str, Any] = {"clause_id": clause, "program_status": finding["status"], "reason": item.reason.strip()}
+        if item.decision == "unreviewed":
+            return {**record, "decision": "rejected", "proposed_status": None, "rejection": "inspection_failed", "pi_unreviewed": record["reason"]}
         if item.discovery is not None:
             try:
                 if item.decision != "corrected" or item.patches or item.observations or item.base_receipt is not None:
@@ -565,9 +555,7 @@ def check_review(
                 plan = criteria[clause]
                 if inspection_kind(plan, prior, reader.inputs[target.file_version_id].filename) != "table":
                     raise ValueError("unsupported_discovery")
-                fresh = reader.inspect(target.file_version_id, plan, rules_by_id[clause], prior)
-                if table_reads is not None:
-                    table_reads[clause] = fresh
+                fresh = inspections[clause].proof if inspections is not None and clause in inspections else reader.inspect(target.file_version_id, plan, rules_by_id[clause], prior)
                 if fresh is None:
                     raise ValueError("no_new_evidence")
                 new_sites = set(fresh.cited_sources()).difference(prior.cited_sources())
@@ -588,7 +576,7 @@ def check_review(
                 baseline = _check_source_edits(finding, item.patches, reader, allowed_versions)
                 patch_dicts = [p.model_dump(exclude_none=True) for p in item.patches]
                 patched, _ = _patched_proof(baseline, patch_dicts)
-                if source_error := _check_proof_sources(patched, reader, allowed_versions, retained=baseline.cited_sources()):
+                if source_error := _check_proof_sources(patched, reader, allowed_versions):
                     raise ValueError(source_error)
                 checked = ProofChecker.check_evidence(patched, target_version=target.file_version_id, allowed_versions=allowed_versions, rule_text=rules_by_id.get(clause, ""), text_reader=reader)
                 if not checked.ok:
@@ -609,13 +597,13 @@ def check_review(
                 raise ValueError("unexpected_point_edit")
             if not item.observations or finding.get("proof") is None:
                 raise ValueError("observations_missing")
-            if reason := _protected_reason(finding, item.observations):
-                raise ValueError(reason)
             baseline = ClauseProof.model_validate(finding["proof"])
+            if _requires_confirmation(finding, baseline):
+                raise ValueError("unresolved_obligations")
             proof = review_observations(baseline, item.observations, reader)
             proposed_status = proof.status
-            closed_unread = bool(_unread_point_ids(baseline) - _unread_point_ids(proof)) or (baseline.scope is not None and proof.scope is not None and proof.scope.checked > baseline.scope.checked)
-            if proposed_status == finding["status"] and not closed_unread:
+            more_checked = baseline.scope is not None and proof.scope is not None and proof.scope.checked > baseline.scope.checked
+            if proposed_status == finding["status"] and not more_checked and _pending_points(baseline) == _pending_points(proof):
                 raise ValueError("point_edit_required")
             checked = ProofChecker.check_evidence(
                 proof,
@@ -706,9 +694,9 @@ def stage_review(
     lines = [
         "本次任务：深度复核。按 AGENTS.md 逐条复核程序结论，结果写入 execution.json。",
         f"目标文件：{target_entry['filename']}（file_version_id={target.file_version_id}，路径 {target_entry['path']}）。",
-        "先读 review-plan.json。每条均可 confirmed。仅使用该条列出的补证方式和检查点。shared_reads 的同一事实只读一次，逐条按各自要求复核。",
-        "files.json 是同批原件清单，rules.json 是冻结条文与附录。按 clause_id 提取 program-results.json 的说明和所需证据，勿反复输出整份证明。",
-        f"execution.json 的 reviews 必须恰好覆盖所有 {len(program)} 个 clause_id，每条一项。每条最多提交 {MAX_EVIDENCE} 个已登记读数。",
+        "先读 rules.json 和 files.json，从条文、附录与原件独立列出应查范围。调用 open_comparison 一次登记全部条款，随后再读 review-plan.json，按 clause_id 核对 program-results.json 的证据与遗漏。",
+        "只用该条列出的方式提交新读数。同一事实只读一次，按各条判准分别核对。复核完且无订正时用 confirmed。未查完用 unreviewed，写明未查范围和原因。",
+        f"execution.json 的 reviews 必须恰好覆盖所有 {len(program)} 个 clause_id，每条一项。每个订正读数须对应本条已登记的检查点，逐项提交，不得抽样。",
     ]
     if feedback:
         lines.append("上一次提交没有通过宿主校验：" + feedback + "。请修正后重新写入完整的 execution.json。")
@@ -719,7 +707,7 @@ def _program_view(
     clause: str, finding: Mapping[str, Any], snapshot_digest: str, plan: BoundObligation | None, filename: str, unavailable: frozenset[str]
 ) -> tuple[dict[str, Any], dict[str, Any], tuple[UnreadGap, ...]]:
     """Expose the frozen program as evidence, with a much smaller index of permitted actions."""
-    keep = ("status", "suggestions", "evidence", "checks_performed", "assertions_performed", "scope", "empty_scope_basis", "clarifications", "fact_questions", "severity", "proof")
+    keep = ("status", "suggestions", "evidence", "checks_performed", "assertions_performed", "scope", "empty_scope_basis", "clarifications", "fact_questions", "severity")
     view = {"clause_id": clause, **{key: finding[key] for key in keep if finding.get(key) not in (None, "", [], {})}}
     actions: dict[str, Any] = {"status": finding["status"]}
     if not finding.get("proof"):
@@ -728,6 +716,8 @@ def _program_view(
         proof = ClauseProof.model_validate(finding["proof"])
     except ValidationError:
         return view, actions, ()
+    # Keep the cited witnesses and obligations. A scan transcript cannot replace inspecting the original.
+    view["proof"] = proof.model_dump(mode="json", exclude={"image_readings", "text_readings", "optical_fields"})
     points = proof.proof_points()
     gaps = tuple(dict.fromkeys([p for p in points if isinstance(p, UnreadGap)] + list(proof.scope.unread if proof.scope else ())))
     if gaps:
@@ -735,20 +725,13 @@ def _program_view(
         actions["unread"] = len(gaps)
     if plan is not None and inspection_kind(plan, proof, filename) == "table":
         actions["discovery"] = True
-    if not any(finding.get(key) for key in ("clarifications", "fact_questions", "fact_evaluation")) and not any(isinstance(p, (RuleGap, BlockedGap)) for p in points):
+    if not _requires_confirmation(finding, proof):
         scalar, pairs = review_checkpoints(proof)
-        # A partial correction must not drop an unrelated defect. Do not offer
-        # individual replacements for a set that needs to be reviewed together.
-        defects = {p.point_id for p in points if not isinstance(p, UnreadGap)}
         singles = {key for key, c in scalar.items() if c.source_kind == "structure" and scalar_location(c.locator) and c.file_version_id not in unavailable}
         double = {key for key, c in pairs.items() if all(site.kind == "structure" and site.file_version_id not in unavailable for _, site, _ in c.operands())}
         allowed = (singles - pairs.keys()) | (double - scalar.keys())
-        if len(points) > 1 and (not defects <= allowed or len(defects) > MAX_EVIDENCE):
-            allowed -= defects
         if allowed:
             actions["observations"] = {key: ("scalar" if key in singles else "pair") for key in sorted(allowed)}
-            if len(defects) > 1 and defects <= allowed:
-                actions["together"] = sorted(defects)
     # Empty signature areas and other structural ranges do not have a quote
     # to extend. Only a fixed comparison operand permits a narrower location.
     cited = {json.dumps(site, sort_keys=True) for site in (finding.get("evidence") or {}).get("sources") or ()}
@@ -788,8 +771,7 @@ def review_targets(
     on_finished: Callable[[int], None] = lambda _index: None,
     steps: Steps | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Review every target, ``concurrency`` at a time in order, each one a task of ``review_seconds`` from its own start;
-    one target's failure never stops the others.
+    """Review up to ``concurrency`` targets at a time. Each gets its own finite window for new evidence.
 
     ``runner_for(file_version_id)`` gives the runner for one file. The originals of the round are read by one reader.
     ``on_task(index)`` reports each task as it starts, one call at a time.
@@ -808,7 +790,11 @@ def review_targets(
 
         def review(index: int) -> dict[str, Any]:
             slot = f"review:{index}"
-            if steps and (saved := steps.load(slot)) is not None:
+            try:
+                saved = steps.load(slot) if steps else None
+            except ReceiptUnknown:
+                saved = {"state": "degraded", "reason": "deep_review_failed"}
+            if saved is not None:
                 started(index)
                 on_finished(index)
                 return saved
@@ -835,48 +821,81 @@ def review_targets(
     return {target.file_version_id: state for target, state in zip(snapshot.targets, states, strict=True)}
 
 
+class _ReviewWindow:
+    """Only newly addressed original observations can advance the idle deadline."""
+
+    def __init__(self, seconds: int) -> None:
+        self.seconds = seconds
+        self.expires = time.monotonic() + seconds
+        self.seen: set[tuple[Any, ...]] = set()
+        self.lock = threading.Lock()
+
+    def observe(self, images: Sequence[ImageReading], texts: Sequence[TextReading], cells: tuple[tuple[EvidenceSource, int, int], ...] = ()) -> None:
+        # Workers can finish out of order. Only the active request knows which
+        # physical cells it asked for. Whole-table coverage is checked on merge.
+        observations: set[tuple[Any, ...]] = set(cells)
+        for image in images:
+            if image.operation not in {"scanned_table", "GridSurvey", "GridRemainder"} and not image.failure and image.facts:
+                observations.add((image.operation, image.frames))
+        for text in texts:
+            if not text.failure and text.facts:
+                observations.add((text.operation, text.spans if isinstance(text.spans, str) else tuple(sorted(text.spans.items()))))
+        with self.lock:
+            now = time.monotonic()
+            if now < self.expires and not observations.issubset(self.seen):
+                self.seen.update(observations)
+                self.expires = now + self.seconds
+
+    def deadline(self) -> float:
+        # A single read is validated after the transport returns. Count it before sizing the next request.
+        run = active_clause.get()
+        if run and run.supplied:
+            self.observe(run.image_readings[len(run.supplied.image_readings) :], run.text_readings[len(run.supplied.text_readings) :], run.panel_progress)
+        return self.expires
+
+    @contextmanager
+    def waiting(self, reader: OriginalReader) -> Iterator[None]:
+        with reader.model_wait():
+            yield
+        self.deadline()
+
+
+@dataclass(frozen=True)
+class _Inspection:
+    proof: ClauseProof | None
+    readings: Survey
+    reason: str
+    interruption: str | None
+
+
 def _inspect_originals(
-    review: DeepReview,
     program: Mapping[str, Mapping[str, Any]],
     reader: OriginalReader,
     target: FrozenTarget,
     criteria: Mapping[str, BoundObligation],
-    unavailable: frozenset[str],
     runner: Any,
-    deadline: float,
-) -> list[dict[str, Any]]:
-    """Look for missed objects even on decided reports. Only unresolved visual gaps need model access."""
+    window: _ReviewWindow,
+) -> dict[str, _Inspection]:
+    """Acquire the plan's observations independently. Pi only receives the original program results."""
     from audit.engine.runtime import bind_clause_deadline, bind_runtime
 
     from agent.execution.checker_runtime import CheckerRuntime
 
-    # A rejected location can still have led to an independent inventory of the right table.
-    table_reads: dict[str, ClauseProof | None] = {}
-    records = check_review(review, target=target, program=program, reader=reader, unavailable=unavailable, send_delta=True, criteria=criteria, table_reads=table_reads)
-    for item in records:
-        if item["decision"] not in {"confirmed", "rejected"} or item["program_status"] == "ERR":
+    inspections = {}
+    rules = {r["id"]: r["rule_to_check"] for r in target.rules["rules"]}
+    for clause, finding in program.items():
+        if finding["status"] == "ERR" or not finding.get("proof"):
             continue
-        clause = item["clause_id"]
-        finding = program[clause]
         plan = criteria[clause]
-        if not finding.get("proof"):
+        baseline = ClauseProof.model_validate(finding["proof"])
+        kind = inspection_kind(plan, baseline, reader.inputs[target.file_version_id].filename)
+        if not kind:
             continue
-        initial_rejection = item.get("rejection")
-        if initial_rejection in {"inspection_timeout", "inspection_failed"}:
-            continue
-        extra: tuple[TableHeader | ImageReading, ...] = ()
         try:
-            baseline = ClauseProof.model_validate(finding["proof"])
-            kind = inspection_kind(plan, baseline, reader.inputs[target.file_version_id].filename)
-            if not kind:
-                continue
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= window.expires:
                 raise TimeoutError
-            rule = next(r["rule_to_check"] for r in target.rules["rules"] if r["id"] == clause)
-            if clause in table_reads:
-                proof = table_reads[clause]
-            elif kind == "table":
-                proof = reader.inspect(target.file_version_id, plan, rule, baseline)
+            if kind == "table":
+                proof = reader.inspect(target.file_version_id, plan, rules[clause], baseline)
             else:
                 from documents.model_calls import model_call_scope
 
@@ -884,31 +903,72 @@ def _inspect_originals(
                     runner.grant.access_scope(),
                     runner.grant.record_calls(),
                     model_call_scope(stage="review", target=target.file_version_id, clause=clause),
-                    closing(CheckerRuntime(allow_model_tools=True, vision_wait=reader.vision_wait)) as runtime,
+                    closing(CheckerRuntime(allow_model_tools=True, model_wait=partial(window.waiting, reader))) as runtime,
                     bind_runtime(runtime),
-                    bind_clause_deadline(deadline - time.monotonic()),
+                    bind_clause_deadline(window.deadline),
                 ):
-                    proof = reader.inspect(target.file_version_id, plan, rule, baseline)
-            if time.monotonic() >= deadline:
-                raise TimeoutError
+                    proof = reader.inspect(target.file_version_id, plan, rules[clause], baseline)
             if proof is None:
+                if time.monotonic() >= window.expires:
+                    raise TimeoutError
+                inspections[clause] = _Inspection(None, (), "", None)
                 continue
-            extra = (*proof.table_headers, *proof.image_readings[len(baseline.image_readings) :])
-            reason = proof.derive_reason()[:2000]
-        except InterruptedSurvey as exc:
-            failure = _inspection_failure(item, exc, deadline=deadline)
-            item["interruption"] = failure["rejection"]
-            extra = exc.readings
-            reason = failure["reason"]
+            extra = survey_delta(baseline, proof)
+            window.observe(proof.image_readings[len(baseline.image_readings) :], proof.text_readings[len(baseline.text_readings) :])
+            interruption = "inspection_timeout" if time.monotonic() >= window.expires else _read_interruption(extra, proof)
+            inspections[clause] = _Inspection(proof, extra, proof.derive_reason()[:2000], interruption)
         except Exception as exc:
-            item.update(_inspection_failure(item, exc, deadline=deadline))
-        if extra:
-            item.pop("rejection", None)
+            failure = _inspection_failure({"clause_id": clause, "program_status": finding["status"]}, exc, deadline=window.expires)
+            inspections[clause] = _Inspection(None, exc.readings if isinstance(exc, InterruptedSurvey) else (), failure["reason"], failure["rejection"])
+    return inspections
+
+
+def _attach_inspections(records: list[dict[str, Any]], inspections: Mapping[str, _Inspection]) -> None:
+    for item in records:
+        check = inspections.get(item["clause_id"])
+        if not check or "discovery" in item:
+            continue
+        if check.interruption:
+            if check.readings or item["decision"] in {"corrected", "amended"}:
+                item["interruption"] = check.interruption
+            else:
+                if item.get("rejection"):
+                    item["proposal_rejection"] = item["rejection"]
+                item.update(decision="rejected", proposed_status=None, rejection=check.interruption, reason=check.reason)
+        if check.readings:
+            if item["decision"] == "amended":
+                # The excerpt receipt names the old proof, never the expanded inventory.
+                item.pop("base_receipt")
+                item.pop("patches")
+                item["proposal_rejection"] = "stale_baseline"
+            if rejection := item.pop("rejection", None):
+                if "pi_unreviewed" in item:
+                    item.setdefault("interruption", rejection)
+                else:
+                    item["proposal_rejection"] = rejection
             item.pop("proposed_status", None)
-            item.update(decision="corrected", survey=[r.model_dump(mode="json") for r in extra], reason=reason)
-        if initial_rejection and item.get("rejection") != initial_rejection:
-            item["proposal_rejection"] = initial_rejection
+            item.update(decision="corrected", survey=[r.model_dump(mode="json") for r in check.readings], reason=check.reason)
+
+
+def _unfinished_records(program: Mapping[str, Any], interruption: str, inspections: Mapping[str, _Inspection]) -> list[dict[str, Any]]:
+    """Pi supplied no valid artifact. Only independent observations are eligible for verification."""
+    records = []
+    for clause, finding in program.items():
+        record: dict[str, Any] = {"clause_id": clause, "program_status": finding["status"], "reason": "模型复核未完成，未核实部分保留初审。"}
+        check = inspections.get(clause)
+        if check and check.readings:
+            record.update(decision="corrected", interruption=interruption, survey=[r.model_dump(mode="json") for r in check.readings])
+        else:
+            record.update(decision="rejected", rejection=interruption, proposed_status=None)
+        records.append(record)
     return records
+
+
+def _planned_scope(raw: object, program: Mapping[str, Any]) -> dict[str, str] | None:
+    """A plan describes intent. A missing or broken one cannot invalidate checked facts."""
+    if isinstance(raw, dict) and raw.keys() == program.keys() and all(isinstance(s, str) and s.strip() and len(s) <= 600 for s in raw.values()):
+        return raw
+    return None
 
 
 def _review_target(
@@ -939,8 +999,12 @@ def _review_target(
     runner = runner_for(target.file_version_id)
     if hasattr(runner, "target_id") and not getattr(runner, "target_id", None):
         runner.target_id = target.file_version_id
-    deadline = began + review_seconds
+    window = _ReviewWindow(review_seconds)
+    inspections = _inspect_originals(program, reader, target, criteria, runner, window)
+    # Pi cannot extend the window by repeatedly retrying or emitting events.
+    deadline = window.expires
     feedback: str | None = None
+    planned = None
     state: dict[str, Any] = {"state": "degraded", "reason": "deep_review_failed"}
     for attempt in range(REVIEW_ATTEMPTS):
         if time.monotonic() >= deadline:
@@ -951,7 +1015,8 @@ def _review_target(
         prompt = stage_review(stage, snapshot, sources, target, program, unavailable, feedback, criteria=criteria)
         try:
             review = runner.run(stage, prompt, DeepReview, deadline)
-            records = _inspect_originals(review, program, reader, target, criteria, unavailable, runner, deadline)
+            records = check_review(review, target=target, program=program, reader=reader, unavailable=unavailable, send_delta=True, criteria=criteria, inspections=inspections)
+            _attach_inspections(records, inspections)
             state = {"state": "completed", "reviews": records}
             break
         except ValueError as exc:
@@ -961,6 +1026,8 @@ def _review_target(
                 "reason": "deep_timeout" if timed_out else ("deep_review_failed" if isinstance(exc, ModelProtocolError) else "deep_review_invalid"),
                 "detail": exc.detail if isinstance(exc, ModelProtocolError) else type(exc).__name__,
             }
+            if isinstance(exc, ModelProtocolError) and exc.returncode is not None:
+                state["returncode"] = exc.returncode
             # Pi owns transport retries. Only a completed review can correct its output.
             if isinstance(exc, ModelProtocolError) and not isinstance(exc, InvalidModelArtifact):
                 break
@@ -971,6 +1038,14 @@ def _review_target(
         except Exception as exc:
             state = {"state": "degraded", "reason": "deep_review_failed", "detail": type(exc).__name__}
             break
+        finally:
+            # A second attempt to repair the artifact may stop before registering.
+            with suppress(OSError, ValueError, RecursionError):
+                planned = _planned_scope(read_json(stage, ("review-scope.json",), 2 * 1024 * 1024), program) or planned
+    if planned:
+        state["planned_scope"] = planned
+    if (interruption := _INTERRUPTED.get(state.get("reason", ""))) and (planned or any(check.readings or check.interruption for check in inspections.values())):
+        state["reviews"] = _unfinished_records(program, interruption, inspections)
     state["usage"] = {
         "seconds": round(time.monotonic() - began, 1),
         "input_tokens": runner.input_tokens,
@@ -990,7 +1065,23 @@ def _evidence_format(filename: str) -> str | None:
 
 def _survey_interruption(item: Mapping[str, Any]) -> str | None:
     code = item.get("interruption")
-    return code if item.get("decision") == "corrected" and "survey" in item and code in ("inspection_failed", "inspection_timeout") else None
+    return code if item.get("decision") in {"corrected", "amended"} and code in ("inspection_failed", "inspection_timeout") else None
+
+
+def _read_interruption(readings: Survey, proof: ClauseProof | None) -> str | None:
+    failures = set(read_failures(readings, proof.reconciled_scans if proof else ()))
+    if failures & {ReadFailure.NOT_STARTED, ReadFailure.QUEUE_TIMEOUT, ReadFailure.TIMEOUT}:
+        return "inspection_timeout"
+    return "inspection_failed" if failures else None
+
+
+def _evidence_delta(prior: ClauseProof, current: ClauseProof) -> dict[str, list[Any]]:
+    """Indices address the checked proof's cited sources. All remaining citations carry over."""
+    previous = set(prior.cited_sources())
+    added = [i for i, site in enumerate(current.cited_sources()) if site not in previous]
+    defects = {o.defect.point_id for o in prior.outcomes if isinstance(o, Violated)}
+    resolved = sorted(defects.difference(p.point_id for p in current.proof_points()))
+    return {key: items for key, items in (("added_source_indices", added), ("retracted_point_ids", resolved)) if items}
 
 
 def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, reader: OriginalReader, unavailable: frozenset[str], plan: BoundObligation | None = None) -> dict[str, Any]:
@@ -1007,27 +1098,45 @@ def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, 
         return {**base, "decision": "rejected", "proposed_status": raw["proposed_status"], "rejection": str(raw["rejection"])[:100]}
     if interruption := _survey_interruption(raw):
         base["interruption"] = interruption
-    if decision == "corrected" and plan is not None and set(raw) == {*base, "decision", "survey"}:
+    if decision == "corrected" and plan is not None and set(raw) - {*base, "decision"} in ({"survey"}, {"survey", "observations"}):
         baseline = ClauseProof.model_validate(finding["proof"])
-        readings = tuple(TableHeader.model_validate(entry) if "key" in entry else ImageReading.model_validate(entry) for entry in raw["survey"])
+        readings = _SURVEY.validate_python(raw["survey"])
         rule = next(r["rule_to_check"] for r in target.rules["rules"] if r["id"] == base["clause_id"])
         proof = reader.inspect(target.file_version_id, plan, rule, baseline, readings)
+        if (interrupted := _read_interruption(readings, proof)) and base.get("interruption") != "inspection_timeout":
+            base["interruption"] = interrupted
         if proof is None:
             if "interruption" in base:
                 base["rejection"] = base.pop("interruption")
                 return {**base, "decision": "rejected", "proposed_status": None}
             raise ValueError("invalid_survey")
+        if "observations" in raw:
+            # A header can change row or role bindings. Reuse an observation only at the identical frozen checkpoint.
+            proposal = ClauseReview(clause_id=base["clause_id"], reason=base["reason"], decision="corrected", observations=raw["observations"])
+            old_values, old_pairs = review_checkpoints(baseline)
+            new_values, new_pairs = review_checkpoints(proof)
+            if any(old_values.get(p) != new_values.get(p) or old_pairs.get(p) != new_pairs.get(p) for p in (obs.point_id for obs in proposal.observations)):
+                base["proposal_rejection"] = "stale_baseline"
+            else:
+                review = DeepReview(file_version_id=target.file_version_id, reviews=[proposal])
+                expanded = {**finding, "status": proof.status, "proof": proof.model_dump(mode="json")}
+                (record,) = check_review(review, target=target, program={proposal.clause_id: expanded}, reader=reader, unavailable=unavailable)
+                if record["decision"] == "corrected":
+                    base["review_of"] = proof
+                    proof = ClauseProof.model_validate(record["proof"])
+                else:
+                    base["proposal_rejection"] = record["rejection"]
         return {**base, "decision": "corrected", "reason": proof.derive_reason()[:2000], "status": proof.status, "proof": proof.model_dump(mode="json")}
-    if decision == "amended" and set(raw) == {"clause_id", "decision", "program_status", "reason", "base_receipt", "patches"}:
+    if decision == "amended" and set(raw) == {*base, "decision", "base_receipt", "patches"}:
         proposal = ClauseReview(clause_id=base["clause_id"], reason=base["reason"], decision="amend_evidence", base_receipt=raw["base_receipt"], patches=raw["patches"])
     elif decision == "corrected" and set(raw) - {*base, "decision"} in ({"observations"}, {"discovery"}):
-        proposal = ClauseReview.model_validate({key: value for key, value in raw.items() if key != "program_status"})
+        proposal = ClauseReview.model_validate({key: value for key, value in raw.items() if key not in {"program_status", "interruption"}})
     else:
         raise ValueError("record")
 
     review = DeepReview(file_version_id=target.file_version_id, reviews=[proposal])
     (verified,) = check_review(review, target=target, program={proposal.clause_id: finding}, reader=reader, unavailable=unavailable, criteria={proposal.clause_id: plan} if plan else None)
-    return verified
+    return {**base, **verified}
 
 
 def _amended_item(finding: Mapping[str, Any], record: dict[str, Any]) -> dict[str, Any]:
@@ -1073,25 +1182,43 @@ def merge_reviews(
         state = raw[version]
         if isinstance(state, dict) and isinstance(state.get("usage"), dict):
             logger.info("deep_review_usage %s %s", version, json.dumps(state["usage"]))
+        interrupted_pi = None
         if isinstance(state, dict) and state.get("state") == "degraded" and state.get("reason") in DEGRADE_REASONS:
-            if state.get("detail") in _REVIEW_DETAILS:
+            code = state.get("returncode")
+            if state.get("detail") == "pi_missing_terminal" and type(code) is int and -255 <= code <= 255:
+                logger.warning("deep_review_degraded %s %s: pi_missing_terminal returncode=%d", version, state["reason"], code)
+            elif state.get("detail") in _REVIEW_DETAILS:
                 logger.warning("deep_review_degraded %s %s: %s", version, state["reason"], state["detail"])
-            states[version] = {"state": "degraded", "reason": state["reason"]}
-            findings.extend(program)
-            continue
+            interrupted_pi = _INTERRUPTED.get(state["reason"])
+            if interrupted_pi and not state.get("reviews") and _suffix(originals[version].filename) == "pdf" and any(isinstance(plan, RiskScores) for plan in criteria[version].values()):
+                # With no guest records, the host still owes a census of the unreviewed scans.
+                state = {**state, "reviews": _unfinished_records({row["clause_id"]: row for row in program}, interrupted_pi, {})}
+            if not interrupted_pi or not state.get("reviews"):
+                states[version] = {"state": "degraded", "reason": state["reason"]}
+                findings.extend(program)
+                continue
         try:
-            if not isinstance(state, dict) or state.get("state") != "completed" or not isinstance(state.get("reviews"), list):
+            if not isinstance(state, dict) or (not interrupted_pi and state.get("state") != "completed") or not isinstance(state.get("reviews"), list):
                 raise ValueError("state")
             by_clause = {str(item["clause_id"]): item for item in program}
             interruptions = set()
             reviews = state["reviews"]
             if any(not isinstance(item, dict) for item in reviews) or sorted(item["clause_id"] for item in reviews) != sorted(by_clause):
                 raise ValueError("clauses")
+            planned = _planned_scope(state.get("planned_scope"), by_clause)
             for item in reviews:
+                # An unfinished Pi check and a completed image survey can coexist.
+                # The remaining scope is review metadata, never input to proof construction.
+                unreviewed = item.get("pi_unreviewed")
+                if unreviewed is not None:
+                    item = {key: value for key, value in item.items() if key != "pi_unreviewed"}
                 prior = by_clause[item["clause_id"]]
+                plan = criteria[version].get(item["clause_id"])
                 finding = prior
                 try:
-                    record = _host_record(item, finding, target, reader, unavailable, criteria[version].get(item["clause_id"]))
+                    if interrupted_pi and item.get("decision") != "rejected" and ("survey" not in item or "observations" in item):
+                        raise ValueError("unverified_review")
+                    record = _host_record(item, finding, target, reader, unavailable, plan)
                     review_baseline: ClauseProof | None = None
                     if record["decision"] == "corrected":
                         if _evidence_format(originals[version].filename) is None:
@@ -1101,7 +1228,10 @@ def merge_reviews(
                                 "rejection": "evidence_format",
                             }
                         else:
-                            review_baseline = ClauseProof.model_validate(finding["proof"]) if "observations" in item else None
+                            if "survey" in item:
+                                review_baseline = record.pop("review_of", None)
+                            elif "observations" in item:
+                                review_baseline = ClauseProof.model_validate(finding["proof"])
                             if finding["status"] != "ERR":
                                 record["program_reason"] = finding["suggestions"]
                             finding = {key: finding[key] for key in ("clause_id", "classification", "item", "priority")} | {"proof": record["proof"]}
@@ -1130,11 +1260,47 @@ def merge_reviews(
                 # Rejecting the returned evidence does not complete the rest of the survey.
                 if record["decision"] == "rejected" and (interruption := _survey_interruption(item)) and record.get("rejection") != interruption:
                     record["interruption"] = interruption
+                if interrupted_pi:
+                    record["pi_interruption"] = state["reason"]
+                    if record.get("rejection") != interrupted_pi:
+                        record["interruption"] = interrupted_pi
+                if prior.get("proof") and (finding is not prior or isinstance(plan, RiskScores)):
+                    before = ClauseProof.model_validate(prior["proof"])
+                    after = ClauseProof.model_validate(finding["proof"]) if finding is not prior else before
+                    if finding is not prior:
+                        record.update(_evidence_delta(before, after))
+                    if isinstance(plan, RiskScores):
+                        # Coverage belongs to the host. A valid correction to one panel says nothing about the next.
+                        original, _ = reader.search_inputs(version)
+                        panels = scan_survey_scope(before, after.image_readings[len(before.image_readings) :], original=original)
+                        if panels:
+                            record["scan_scope"] = [panel.model_dump(mode="json", exclude_none=True) for panel in panels]
+                        if any(not panel.complete for panel in panels) and record.get("rejection") not in {"inspection_timeout", "inspection_failed"}:
+                            record.setdefault("interruption", "inspection_failed")
+                        if record["decision"] == "confirmed" and "interruption" in record:
+                            record.update(decision="rejected", rejection=record.pop("interruption"), proposed_status=None, reason="扫描表的复核记录不完整，保留初审。")
+                        elif "survey" in item and record["decision"] == "corrected" and after.model_copy(update={"image_readings": before.image_readings}) == before:
+                            if interruption := record.pop("interruption", None):
+                                record.update(decision="rejected", rejection=interruption, proposed_status=None, reason="深度复核未完成，已核验部分与初审一致。")
+                            else:
+                                record["decision"] = "confirmed"
+                            record.pop("program_reason", None)
+                            record.pop("status", None)
+                if isinstance(unreviewed, str) and unreviewed:
+                    record["pi_unreviewed"] = unreviewed[:2000]
+                    interruptions.add("inspection_failed")
+                if planned is not None:
+                    record["planned_scope"] = planned[record["clause_id"]]
                 by_clause[record["clause_id"]] = finding
-                interruptions.update({record.get("interruption"), record.get("rejection")} & {"inspection_failed", "inspection_timeout"})
+                interruptions.update({"inspection_failed", "inspection_timeout"} & {record.get("interruption"), record.get("rejection")})
                 records[(version, record["clause_id"])] = {key: value for key, value in record.items() if key != "proof"}
             findings.extend(by_clause.values())
-            states[version] = {"state": "degraded", "reason": "deep_timeout" if "inspection_timeout" in interruptions else "deep_review_failed"} if interruptions else {"state": "completed"}
+            if interrupted_pi:
+                states[version] = {"state": "degraded", "reason": state["reason"]}
+            elif interruptions:
+                states[version] = {"state": "degraded", "reason": "deep_timeout" if "inspection_timeout" in interruptions else "deep_review_failed"}
+            else:
+                states[version] = {"state": "completed"}
         except (ValueError, KeyError, TypeError) as exc:
             logger.warning("deep_review_invalid %s: %s", version, str(exc)[:200])
             for clause in [key for key in records if key[0] == version]:

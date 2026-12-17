@@ -50,9 +50,10 @@ def setup(unbound=False):
 
 
 class ControlledGuest:
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, *, checkpoints=False):
         self.root = tmp_path
         self.calls = 0
+        self.checkpoints = checkpoints
 
     def ready(self, operation="audit"):
         return True
@@ -61,8 +62,42 @@ class ControlledGuest:
         self.calls += 1
         grant = self.root / f"grant-{self.calls}"
         grant.mkdir()
-        (grant / "model.json").write_text(json.dumps({"base_url": "http://127.0.0.1:1/v1", "token": "local-short-lived-capability-1234567890", "model": "test-model", "wall_seconds": 100}))
+        info = {"base_url": "http://127.0.0.1:1/v1", "token": "local-short-lived-capability-1234567890", "model": "test-model", "wall_seconds": 100, "checkpoints": self.checkpoints}
+        (grant / "model.json").write_text(json.dumps(info))
         run_audit_manifest(inputs, work, grant)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_restore_preserves_each_bound_check_when_the_review_has_no_receipt(tmp_path, monkeypatch, partial):
+    from datetime import datetime
+
+    from agent.execution.audit_runtime import run_audit
+    from agent.execution.checkpoints import ReceiptUnknown
+
+    snapshot, sources, programs, *_ = setup(unbound=True)
+    audit_at = datetime.now()
+    saved = {}
+    steps = SimpleNamespace(load=saved.get, save=saved.__setitem__)
+    original = run_audit(snapshot, sources, programs, audit_at=audit_at, steps=steps)
+
+    if partial:
+        del saved["check:0:0"]
+
+    def restore(slot):
+        if slot not in saved:
+            raise ReceiptUnknown
+        return saved[slot]
+
+    monkeypatch.setattr("agent.core_program.GuestSteps", lambda *_: SimpleNamespace(load=restore))
+    host = CoreRuntime(ControlledGuest(tmp_path, checkpoints=True), None, None, checkpoints=SimpleNamespace(begin=lambda _: audit_at))
+    restored, states, _ = host.execute_snapshot(snapshot, sources, programs, ExecutionContext(), analysis_mode="deep")
+    first, second = restored["findings"]
+    assert second == original["findings"][1]
+    if partial:
+        assert first["status"] == "ERR" and first["suggestions"] == "deep_receipt_unknown"
+    else:
+        assert first == original["findings"][0]
+    assert states == {target.file_version_id: {"state": "degraded", "reason": "deep_review_failed"} for target in snapshot.targets}
 
 
 def test_standard_whole_audit_once_without_provider_and_explicit_unsupported(tmp_path):

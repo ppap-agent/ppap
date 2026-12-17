@@ -18,11 +18,13 @@ def test_scanning_sparse_content_does_not_materialize_blank_rows():
     ws.title = "过程流程图"
     ws["A1"] = "工序名称"
     ws["A200"] = "IQC"
-    ws["T200"].number_format = "0"
+    ws["XFD1048576"].number_format = "0"
     before = sheet_xml(workbook)
     ctx = RuleContext(None, workbook)
 
-    cells = Sheet(ctx, ws).scan_non_empty(row_min=1, row_max=200, col_min=1, col_max=20)
+    sheet = Sheet(ctx, ws)
+    cells = sheet.scan_non_empty(row_min=1, row_max=ws.max_row, col_min=1, col_max=ws.max_column)
+    assert [(row, tuple(cell.value for cell in written)) for row, written in sheet.written_rows()] == [(1, ("工序名称",)), (200, ("IQC",))]
 
     assert [(cell.row_index, cell.col_index, cell.value()) for cell in cells] == [(1, 1, "工序名称"), (200, 1, "IQC")]
     assert sheet_xml(workbook) == before

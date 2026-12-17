@@ -103,7 +103,6 @@ class _Requests:
     """Every request the gateway sends upstream: its use, model, effort and the provider's usage."""
 
     def __init__(self) -> None:
-        self.sent: dict[int, dict] = {}
         self.done: list[dict] = []
 
     def install(self, patch: _Patch) -> None:
@@ -111,33 +110,36 @@ class _Requests:
 
         authorize, record_usage, finish_failed = gateway.Grants.authorize, gateway.Grants.record_usage, gateway.Grants.finish_failed
         requests = self
+        # A handler owns one POST. Unsent calls and restored receipts never
+        # reach the usage hooks, and must not survive reuse of a thread ID.
+        current = threading.local()
 
         def on_authorize(grants, token, body, size):
             lease, purpose = authorize(grants, token, body, size)
-            # The handler adds the deployment's options to this same body before it is sent.
-            requests.sent[id(body)] = {"at": time.monotonic(), "purpose": purpose, "body": body, "lease": lease, "thread": threading.get_ident()}
+            reasoning = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
+            current.request = {"at": time.monotonic(), "purpose": purpose, "model": body.get("model"), "effort": reasoning.get("effort")}
             return lease, purpose
 
-        def finished(lease, usage, failure=None):
-            # Requests of one grant run side by side; the one settled is the one whose handler thread sent it.
-            key = next((key for key, sent in requests.sent.items() if sent["lease"] is lease and sent["thread"] == threading.get_ident()), None)
-            sent = requests.sent.pop(key, None) if key is not None else None
-            if sent is not None:
-                body = sent.pop("body")
-                sent.pop("lease"), sent.pop("thread")
-                reasoning = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
-                status = None
-                if failure:
-                    status = failure["provider_status"] if failure.get("error_type") == "ProviderStatus" else failure.get("error_type")
-                    sent["transport_failure"] = failure
-                requests.done.append({**sent, "seconds": round(time.monotonic() - sent["at"], 1), "failure": status, "model": body.get("model"), "effort": reasoning.get("effort"), "usage": usage})
+        def finished(usage, failure=None):
+            sent = current.request
+            del current.request
+            status = None
+            if failure:
+                status = failure.get("transport_error") or failure.get("error_type")
+                if status == "ProviderStatus":
+                    if failure["provider_status"] != 200:
+                        status = failure["provider_status"]
+                    elif failure.get("last_event") in ("response.failed", "response.incomplete", "error"):
+                        status = failure["last_event"]
+                sent["transport_failure"] = failure
+            requests.done.append({**sent, "seconds": round(time.monotonic() - sent["at"], 1), "failure": status, "usage": usage})
 
-        def on_usage(grants, lease, usage):
-            finished(lease, usage if isinstance(usage, dict) else None)
-            return record_usage(grants, lease, usage)
+        def on_usage(grants, lease, usage, **details):
+            finished(usage if isinstance(usage, dict) else None, details.get("failure"))
+            return record_usage(grants, lease, usage, **details)
 
         def on_failed(grants, lease, failure):
-            finished(lease, None, failure if isinstance(failure, dict) else {"error_type": "unknown"})
+            finished(None, failure if isinstance(failure, dict) else {"error_type": "unknown"})
             return finish_failed(grants, lease, failure)
 
         patch.setattr(gateway.Grants, "authorize", on_authorize)
@@ -146,12 +148,11 @@ class _Requests:
 
     def take(self, timeline: _Timeline) -> list[dict]:
         done, self.done = self.done, []
-        self.sent.clear()
         out = []
         for request in done:
             usage = request["usage"] or {}
-            details = usage.get("input_tokens_details") if isinstance(usage.get("input_tokens_details"), dict) else {}
-            output_details = usage.get("output_tokens_details") if isinstance(usage.get("output_tokens_details"), dict) else {}
+            details = usage.get("input_tokens_details")
+            output_details = usage.get("output_tokens_details")
             stage, target = timeline.task_at(request["at"])
             out.append(
                 {
@@ -160,11 +161,11 @@ class _Requests:
                     "purpose": request["purpose"],
                     "model": request["model"],
                     "effort": request["effort"],
-                    # Unknown when the request failed or the provider gave no counts.
+                    # A failed request may also have billable usage.
                     "input_tokens": usage.get("input_tokens"),
-                    "cached_tokens": details.get("cached_tokens") or 0,
+                    "cached_tokens": (details.get("cached_tokens") or 0) if isinstance(details, dict) else 0,
                     "output_tokens": usage.get("output_tokens"),
-                    "reasoning_tokens": output_details.get("reasoning_tokens") or 0,
+                    "reasoning_tokens": (output_details.get("reasoning_tokens") or 0) if isinstance(output_details, dict) else 0,
                     # From sending to settling, including time queued for one of the gateway's slots; a failure names the provider status or error.
                     "seconds": request["seconds"],
                     "failure": request["failure"],

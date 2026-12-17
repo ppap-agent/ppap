@@ -69,7 +69,7 @@ def test_absent_kappa_coverage_points_to_demanding_row_not_an_edit(tmp_path):
     outcome = clause_3(target, batch(测量系统分析评价=[target], E12=[plan]))
     point, supply = found(outcome)
     assert isinstance(point, ScopeDefect)
-    assert locations(point) == {("quality", "PGQP1", f"{col}3") for col in "ABC"} | {("study", "Kappa", "B2"), ("study", "Kappa", "B4")}
+    assert locations(point) == {("quality", "PGQP1", cell) for cell in ("B1", "A3", "B3", "C3")} | {("study", "Kappa", "B2"), ("study", "Kappa", "B4")}
     assert "《" not in point.observation
     assert isinstance(supply, SupplyDefect) and supply.mode == "missing" and supply.document == "Kappa报告" and supply.part_number == "K-551"
 

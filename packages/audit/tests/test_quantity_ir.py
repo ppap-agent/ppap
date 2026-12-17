@@ -39,6 +39,26 @@ def test_only_a_lexical_policy_can_compare_two_bare_inscriptions():
 
 
 @pytest.mark.parametrize(
+    ("left", "right", "expected"),
+    [
+        ("6×Φ8.5mm MAX", "6XØ≤8500μm", True),
+        ("6×Φ8.5max", "6xφ8±0.5", False),
+        ("6×Φ8.5max", "6xφ8.5 min", None),
+        ("2x3", "2x4", None),
+        ("4x8±0.1", "3x8±0.1", False),
+        ("4x8+0.1", "4x8±0.1", None),
+        ("4x8+0.1", "4x8±0.2", False),
+        ("4x8+0.1", "4x8.05±0.05", False),
+        ("4x8+0.1", "4xΦ7.9±0.2", False),
+        ("4x8±0.2", "4xΦ8±0.2", None),
+        ("4x8+0.1mm", "4x8±0.2°", None),
+    ],
+)
+def test_specs_preserve_repetition_units_and_missing_deviations(left, right, expected):
+    assert same_spec_text(left, right) is same_spec_text(right, left) is expected
+
+
+@pytest.mark.parametrize(
     ("inscription", "linear_default", "state"),
     [
         ("Φ34.22±0.04", True, "known"),  # a diameter sign marks a linear dimension: millimetres

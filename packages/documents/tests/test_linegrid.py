@@ -79,3 +79,35 @@ def test_a_margin_does_not_extend_the_grid_without_a_supported_column(support):
     text = [] if support == "no_text" else [SpanBox("Note", 25, 38, 50, 49, 1, "Helvetica", 10, 0)]
     grid = LineGridReconstructor().segment_table_grid(lines, columns, text)
     assert not any(cell.col_start == 0 and cell.row_start <= 1 <= cell.row_end for cell in grid.cells)
+
+
+@pytest.mark.parametrize("layout", ["paired", "margin_note", "short_rule", "crossing"])
+def test_last_section_can_have_a_new_column_width_and_an_open_outer_edge(tmp_path, layout):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=400, height=300)
+        page.draw_line((40, 40), (40, 200))
+        page.draw_line((340, 40), (340, 120))
+        page.draw_line((250, 40), (250, 80))
+        for y in (40, 80, 120, 160):
+            page.draw_line((40, y), (140 if layout == "short_rule" and y == 160 else 340, y))
+        # Two written rows under a merged section title. Only the ends of the
+        # verticals mark the bottom, as in a print cut at the table edge.
+        page.draw_line((140, 120), (140, 200))
+        page.draw_line((40, 200), (140, 200))
+        page.insert_text((60, 65), "Header")
+        page.insert_text((60, 105), "Section")
+        page.insert_text((60, 145), "Item")
+        page.insert_text((60, 185), "Test")
+        if layout != "margin_note":
+            page.insert_text((120 if layout == "crossing" else 190, 145), "Requirement")
+        page.insert_text((190, 185), "Annual")
+        page.insert_text((345, 185), "Note")
+        source = doc.tobytes()
+    target = tmp_path / "section.xlsx"
+    result = convert_pdf_to_excel(source, str(target))
+    sheet = load_workbook(target).active
+    if layout == "paired":
+        assert [sheet.cell(row, 2).value for row in (3, 4)] == ["Requirement", "Annual"]
+        assert converted_cell_sources(result.extraction)[0, 4, 2] == (1, [140, 160, 340, 200])
+    else:
+        assert not any(cell.value == "Annual" for cell in sheet[4])

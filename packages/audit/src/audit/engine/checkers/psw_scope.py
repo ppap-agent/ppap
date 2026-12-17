@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import fitz
+from documents.files.printed import PrintedPage
 
 from audit.contracts import AuditInput
 from audit.models import EvidenceSource, Locator, PdfPage
@@ -96,13 +97,14 @@ class _Objects:
                 page = document[number - 1]
                 page.set_rotation(0)
                 self.page_bounds[number] = page.rect
-                text = page.get_text()
+                view = PrintedPage(page)
+                text = view.text()
                 self.roles[number] = _reference_role(text)
                 self.facts[number] = {}
-                signatures, dispositions = page.search_for("经授权的供方代表签字"), page.search_for("认可情况")
+                signatures, dispositions = view.search("经授权的供方代表签字"), view.search("认可情况")
                 if signatures or dispositions:
                     self.warrants.append(number)
-                    if page.search_for("零件提交保证书") or page.search_for("Part Submission Warrant"):
+                    if view.search("零件提交保证书") or view.search("Part Submission Warrant"):
                         if signatures and dispositions:
                             self.form_pages.add(number)
                         if dispositions:
@@ -122,14 +124,13 @@ class _Objects:
                         filled_disposition=policy.filled_disposition,
                         submission=True,
                     )
-                authorizations = page.search_for("部门章授权声明")
+                authorizations = view.search("部门章授权声明")
                 if authorizations:
                     self.authorization_pages.append(number)
                     if len(authorizations) > 1:
                         self.authorization_ambiguous.add(number)
-                    elif len(page.search_for("公司名称")) == 1:
-                        page.set_rotation(0)
-                        region = pdf_field_region(page, {"authorization_company_stamp_present"})
+                    elif len(view.search("公司名称")) == 1:
+                        region = pdf_field_region(page, {"authorization_company_stamp_present"}, view=view)
                         if region != page.rect and valid_pdf_bbox(list(region), page.rect.width, page.rect.height) and not _region_may_hold_stamp(page, region):
                             self.facts[number]["authorization_company_stamp_present"] = False
                             self._note(
@@ -149,12 +150,12 @@ class _Objects:
                 compact = re.sub(r"\s+", "", text)
                 checklist = bool(lines and lines[0] == "生产件批准交付物文件清单" and all(label in compact for label in ("序号", "项目", "确认方法", "交付形式", "附件")))
                 non_submission = bool(lines and lines[0] == "PPAP文件无法提交声明" and all(label in compact for label in ("序号", "文件类型", "无法提交", "现场查阅审核")))
-                if (checklist or non_submission) and not signatures and not dispositions and not authorizations:
+                if (checklist or non_submission) and not signatures and not dispositions and not authorizations and (heading := view.search(lines[0])):
                     self._note(
                         {
                             "kind": "pdf_region",
                             "page": number,
-                            "bbox": list(page.search_for(lines[0])[0]),
+                            "bbox": list(heading[0]),
                             "coordinate_system": "pdf_points_unrotated",
                             "coverage": "native_document_heading",
                         },

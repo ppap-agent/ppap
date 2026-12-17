@@ -9,6 +9,7 @@ from bisect import bisect_left, bisect_right
 from pathlib import Path
 from typing import Any
 
+from documents.files.printed import line_rectangles, printed_text_blocks
 from documents.read_limits import ReadLimits, within
 from documents.table.address import ref
 
@@ -48,7 +49,12 @@ def native_form_text(page: Any, *, printed_labels: bool = False, unread_regions:
     import fitz
     from pymupdf.table import DEFAULT_SNAP_TOLERANCE
 
-    text = page.get_text()
+    obscured: list[fitz.Rect] = []
+    text = "".join(block[4] for block in printed_text_blocks(page, obscured=obscured))
+    if obscured:
+        if unread_regions is None:
+            return None
+        unread_regions.extend(obscured)
     empty = not text.strip()
     if (empty and not printed_labels) or any(unicodedata.category(c) in {"Co", "Cn"} or c == "�" for c in text):
         return None
@@ -275,35 +281,11 @@ def _rectangle_inside(rect: Any, cell: list[float], tolerance: float, *, filled:
     return stroked and any(_line_inside(corners[index], corners[(index + 1) % 4], cell, tolerance) for index in range(4))
 
 
-def _line_rectangles(items: list[Any]) -> list[list[float]] | None:
-    """The rectangles a path of straight lines fills, one per closed axis-aligned subpath; None if any subpath is not one."""
-    subpaths: list[list[Any]] = []
-    current: list[Any] | None = None
-    for item in items:
-        if item[0] != "l":
-            return None
-        if current is None or current[-1] != item[1]:
-            current = [item[1]]
-            subpaths.append(current)
-        current.append(item[2])
-        # A subpath closes when it returns to its start; the next one may begin at that same point.
-        if len(current) > 3 and current[-1] == current[0]:
-            current = None
-    rectangles = []
-    for points in subpaths:
-        corners = points[:-1] if points[-1] == points[0] else points
-        xs, ys = {point.x for point in corners}, {point.y for point in corners}
-        if len(corners) != 4 or len(xs) != 2 or len(ys) != 2 or any(a.x != b.x and a.y != b.y for a, b in zip(corners, corners[1:] + corners[:1])):
-            return None
-        rectangles.append([min(xs), min(ys), max(xs), max(ys)])
-    return rectangles
-
-
 def _vector_inside(path: dict[str, Any], cell: list[float], tolerance: float, corners: _Corners) -> bool:
     """Keep unexplained path geometry; never infer a graphic's business meaning."""
     items, filled = path["items"], path.get("fill") is not None
     # Exported grids fill their rules as one path of thin rectangles drawn with lines: judge each as a rectangle.
-    if filled and (rectangles := _line_rectangles(items)) is not None:
+    if filled and (rectangles := line_rectangles(items)) is not None:
         stroked = path.get("color") is not None
         return any(_rectangle_inside(rect, cell, tolerance, filled=True, stroked=stroked) for rect in rectangles)
     # General fills can cover a cell even when every contour is outside it.
@@ -441,7 +423,7 @@ def _path_bounds(path: dict[str, Any]) -> tuple[float, float, float, float]:
     return min(xs), min(ys), max(xs), max(ys)
 
 
-def _table(grid: Any, page: Any, limits: ReadLimits, geometry_tolerance: float) -> dict[str, Any]:
+def _table(grid: Any, page: Any, limits: ReadLimits, geometry_tolerance: float, obscured: list[Any]) -> dict[str, Any]:
     axes = (grid.rows, grid.cols)
     if any(len(axis) < 2 or not all(_finite(value) for value in axis) or any(a >= b for a, b in zip(axis, axis[1:])) for axis in axes):
         raise _UnresolvedGrid("invalid_grid_boundaries")
@@ -470,7 +452,8 @@ def _table(grid: Any, page: Any, limits: ReadLimits, geometry_tolerance: float) 
             state = "unknown_geometry"
         elif not reconstructed:
             state = "unknown_uncovered_grid"
-        elif (overlap or vector_paths) and not (value or "").strip():
+        # A rectangle over print is not an empty cell background.
+        elif any(_intersects(bbox, region) for region in obscured) or ((overlap or vector_paths) and not (value or "").strip()):
             state = "unknown_visual_evidence"
         else:
             state = "known"
@@ -525,11 +508,13 @@ def snapshot_pdf(raw: bytes, limits: ReadLimits) -> dict[str, Any]:
         if not len(document):
             raise ValueError("PDF has no pages")
         pages, eligible = [], []
+        obscured: list[list[fitz.Rect]] = []
         unresolved: dict[str, str] = {}
         block_count = 0
         for page in document:
             number = page.number + 1
-            blocks = [{"bbox": list(block[:4]), "text": block[4]} for block in page.get_text("blocks") if block[6] == 0]
+            obscured.append([])
+            blocks = [{"bbox": list(block[:4]), "text": block[4]} for block in printed_text_blocks(page, obscured=obscured[-1])]
             block_count += len(blocks)
             within(block_count, limits.blocks, "blocks")
             crop_origin = list(page.cropbox_position)
@@ -540,11 +525,13 @@ def snapshot_pdf(raw: bytes, limits: ReadLimits) -> dict[str, Any]:
                     "height": page.rect.height,
                     "rotation": page.rotation,
                     "crop_origin": crop_origin,
-                    "text": page.get_text(),
+                    "text": "".join(block["text"] for block in blocks),
                     "blocks": blocks,
                     "image_count": len(page.get_images()),
                 }
             )
+            if obscured[-1]:
+                pages[-1]["state"] = "unknown_visual_evidence"
             if page.rotation or crop_origin != [0.0, 0.0]:
                 unresolved[str(number)] = "unsupported_page_transform"
             elif sum(1 for drawing in page.get_drawings() for item in drawing["items"] if item[0] in {"l", "re"}) > limits.page_lines:
@@ -575,7 +562,7 @@ def snapshot_pdf(raw: bytes, limits: ReadLimits) -> dict[str, Any]:
             within(visited, limits.cells, "cell visits")
             within(merged, limits.merges, "merges")
             try:
-                table = _table(grid, document[index], limits, spec.extraction.line_tolerance)
+                table = _table(grid, document[index], limits, spec.extraction.line_tolerance, obscured[index])
             except _UnresolvedGrid as error:
                 unresolved[str(index + 1)] = str(error)
                 continue
@@ -587,7 +574,7 @@ def snapshot_pdf(raw: bytes, limits: ReadLimits) -> dict[str, Any]:
             "coverage": {"page_count": len(pages), "grid_pages": [table["page"] for table in tables], "unresolved_pages": sorted(map(int, unresolved)), "unresolved_reasons": unresolved},
             "limitations": [
                 "Native page grids preserve PDF points, not workbook coordinates. Grid extraction does not verify business row roles or field meaning.",
-                "Uncovered cells, unread visual content and invalid geometry remain unknown; native nonempty text is retained even when an image or vector overlaps it.",
+                "Uncovered cells, obscured print and invalid geometry remain unknown. A visible value can coexist with graphics in the same cell.",
                 "Vector path indices use original page.get_drawings() order (1-based). Cell-boundary strokes and whole-cell rectangle backgrounds are excluded; other geometry is uninterpreted.",
                 "The native parser line tolerance is used only to match full-edge rules and whole-cell rectangles to reconstructed boundaries, not to interpret internal marks.",
                 "A native blank describes the selected grid cell interior. It does not establish absence of graphics in a parent region or the business meaning of an enclosing rectangle.",

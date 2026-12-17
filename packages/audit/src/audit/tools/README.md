@@ -21,7 +21,6 @@
 | 读取 | `audit.tools.read` | `located_text(data, cell_location)` | 依次给出有内容的单元格、段落和页面文本块及其原件位置。 |
 | 读取 | `audit.tools.read` | `has_unread_content(data, unread_visual=False)` | 标出仍有图片、未完成的页面或未知单元格的读取范围。 |
 | 读取 | `audit.tools.read` | `evidence_source(doc.file_version_id, locator, value)` | 带文件版本、原件位置和摘录的一条依据。 |
-| 读取 | `audit.tools.read` | `retain_source(sources, receipt)` | 去重并保留每份被引原件的位置。超过预算时优先移除同一原件较早的位置。 |
 | 读取 | `audit.tools.text` | `read_facts(task, sources=rows, instructions=prompt, result=Reading)` | 用声明的 Pydantic 类型读取原文。只发送所需的原文范围，按调用方保存的行标识和完整原文核对返回的引用。 |
 | 读取 | `audit.tools.text` | `read_cells(task, cells, instructions=prompt)` | 仅用于独立字段。按角色、全文和 `CellState` 类型合并等价读取，分批后逐位置回填。模型只能报告事实。宿主用 `ReadFailure` 区分未发起、排队过期、已发未明、超时、调用失败、无效响应和超长输入。技术中断不能证明原件缺项。 |
 | 目视 | `audit.tools.visual` | `observe(item, fields, operation="uaes_original_visual_facts")` | 字段值、无法辨识的字段、读取失败原因和实际查看的位置。只有明确的 `False` 才表示确认不存在。 |

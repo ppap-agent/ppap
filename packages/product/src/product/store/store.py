@@ -203,6 +203,17 @@ def _attempt_diagnostic(claimed: ClaimedJob, result: dict, findings: list) -> di
     return diagnostic
 
 
+# A checkpoint can hold FOR SHARE without writing a newer row version.
+# Test expiry only after the lock wait, for both renewal and completion.
+_LOCKED_JOB_ID = """
+    WITH owned AS (
+        SELECT id, kind, lease_until FROM engine.jobs
+        WHERE id = %s AND attempt = %s AND lease_owner = %s AND status = 'leased'
+        FOR NO KEY UPDATE
+    )
+    SELECT id FROM owned WHERE kind NOT IN ('audit', 'precheck') OR lease_until > clock_timestamp()
+"""
+
 # How many times a report job may outlive its lease before it is failed instead of taken again.
 MAX_REPORT_ATTEMPTS = 3
 
@@ -3760,7 +3771,7 @@ class AuthStore:
                 precheck_runtime = prechecks.claimable_runtime(conn, self)
                 row = conn.execute(
                     """
-                    SELECT id, kind, payload, tenant_id FROM engine.jobs j
+                    SELECT id, kind, payload, tenant_id, attempt + 1 FROM engine.jobs j
                     WHERE (kind <> ALL(%s) AND (
                         (status = 'queued' AND (lease_until IS NULL OR lease_until < now()))
                         OR (status = 'leased' AND kind <> ALL(%s) AND lease_until IS NOT NULL AND lease_until < now())
@@ -3773,33 +3784,9 @@ class AuthStore:
                 ).fetchone()
                 if not row:
                     return None
-                updated = cast(
-                    tuple[Any, ...],
-                    conn.execute(
-                        """
-                    UPDATE engine.jobs
-                    SET status = 'leased',
-                        attempt = attempt + 1,
-                        lease_owner = %s,
-                        lease_until = now() + interval '30 seconds',
-                        updated_at = now()
-                    WHERE id = %s
-                    RETURNING attempt, payload
-                    """,
-                        (worker_ident, row[0]),
-                    ).fetchone(),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO engine.attempts (id, job_id, attempt, worker_id, diagnostic)
-                    VALUES (gen_random_uuid(), %s, %s, %s, '{}'::jsonb)
-                    """,
-                    (row[0], updated[0], worker_ident),
-                )
-                payload = updated[1] or {}
+                job_id, kind, payload, tenant_id, attempt = row
                 round_id = payload.get("round_id") if isinstance(payload, dict) else None
-                tenant_id = row[3]
-                if round_id and row[1] == "audit":
+                if round_id and kind == "audit":
                     conn.execute(
                         """
                         UPDATE product.audit_rounds
@@ -3808,21 +3795,25 @@ class AuthStore:
                         """,
                         (EXEC_RUNNING, round_id, EXEC_QUEUED, EXEC_RUNNING, EXEC_FAILED),
                     )
-                return ClaimedJob(
-                    str(row[0]),
-                    row[1],
-                    payload,
-                    int(updated[0]),
-                    str(round_id) if round_id else None,
-                    str(tenant_id) if tenant_id else None,
+                # The job row is locked. Start the lease after waiting for the round.
+                conn.execute(
+                    """INSERT INTO engine.attempts (id, job_id, attempt, worker_id, diagnostic, started_at)
+                       VALUES (gen_random_uuid(), %s, %s, %s, '{}'::jsonb, clock_timestamp())""",
+                    (job_id, attempt, worker_ident),
                 )
+                conn.execute(
+                    """UPDATE engine.jobs SET status = 'leased', attempt = %s, lease_owner = %s,
+                              lease_until = clock_timestamp() + interval '30 seconds', updated_at = clock_timestamp()
+                       WHERE id = %s""",
+                    (attempt, worker_ident, job_id),
+                )
+                return ClaimedJob(str(job_id), kind, payload or {}, attempt, str(round_id) if round_id else None, str(tenant_id) if tenant_id else None)
 
     def renew_job_lease(self, claimed: ClaimedJob, worker_ident: str) -> bool:
         with self._conn() as conn:
             row = conn.execute(
-                """UPDATE engine.jobs SET lease_until = now() + interval '30 seconds', updated_at = now()
-                WHERE id = %s AND attempt = %s AND lease_owner = %s AND status = 'leased'
-                  AND (kind NOT IN ('audit', 'precheck') OR lease_until > clock_timestamp()) RETURNING id""",
+                f"""UPDATE engine.jobs SET lease_until = clock_timestamp() + interval '30 seconds', updated_at = clock_timestamp()
+                    WHERE id = ({_LOCKED_JOB_ID}) RETURNING id""",
                 (claimed.id, claimed.attempt, worker_ident),
             ).fetchone()
             return row is not None
@@ -3832,13 +3823,16 @@ class AuthStore:
         safe["updated_at"] = _now().isoformat()
         with self._conn() as conn:
             row = conn.execute(
-                """UPDATE engine.attempts a
+                """WITH owned AS (
+                       SELECT a.id, j.lease_until FROM engine.jobs j
+                       JOIN engine.attempts a ON a.job_id = j.id AND a.attempt = j.attempt
+                       WHERE j.id = %s AND j.attempt = %s AND j.lease_owner = %s AND j.status = 'leased'
+                       FOR SHARE OF j FOR NO KEY UPDATE OF a
+                   )
+                   UPDATE engine.attempts a
                    SET diagnostic = a.diagnostic || %s
-                   FROM engine.jobs j
-                   WHERE j.id = %s AND j.attempt = %s AND j.lease_owner = %s
-                     AND j.status = 'leased' AND j.lease_until > clock_timestamp()
-                     AND a.job_id = j.id AND a.attempt = j.attempt RETURNING a.id""",
-                (Jsonb({"progress": safe}), claimed.id, claimed.attempt, worker_ident),
+                   FROM owned WHERE a.id = owned.id AND owned.lease_until > clock_timestamp() RETURNING a.id""",
+                (claimed.id, claimed.attempt, worker_ident, Jsonb({"progress": safe})),
             ).fetchone()
             return row is not None
 
@@ -3867,12 +3861,11 @@ class AuthStore:
                 if task_id:
                     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("task-notification:" + task_id,))
                 won = conn.execute(
-                    """
+                    f"""
                     UPDATE engine.jobs
                     SET status = %s, lease_until = NULL, updated_at = now(),
                         result = CASE WHEN kind = ANY(%s) THEN %s ELSE result END
-                    WHERE id = %s AND attempt = %s AND lease_owner = %s AND status = 'leased'
-                      AND (kind NOT IN ('audit', 'precheck') OR lease_until > clock_timestamp())
+                    WHERE id = ({_LOCKED_JOB_ID})
                     RETURNING id
                     """,
                     (

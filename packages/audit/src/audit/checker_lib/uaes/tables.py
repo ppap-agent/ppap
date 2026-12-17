@@ -5,17 +5,17 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from weakref import WeakKeyDictionary
 
 from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.pdf import PdfSpec
 from documents.pdf.observations import workbook_cell_sources
+from documents.pdf.scan_grid import CellInk
 from documents.table.address import ref
 
 from audit.checker_lib.uaes.evidence import OriginalReads, Place
-from audit.checker_lib.uaes.resources import WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
 from audit.clauses import UnreadableOriginal
 from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
 from audit.engine.rule_engine import Cell, ReadAbort, RuleContext, Sheet
@@ -23,15 +23,29 @@ from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.evidence import native_pdf_cells
 from audit.models import PdfCell, PdfPage
+from audit.proofs import ScanRecovery
 from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, evidence_source, table_view
-from audit.tools.scan_transcription import TRANSCRIBED, Manifest, TranscribedPage, compare, readable_pdf
+from audit.tools.scan_transcription import (
+    TRANSCRIBED,
+    UNREADABLE,
+    GridContext,
+    GridSurvey,
+    Manifest,
+    TranscribedPage,
+    consistent_ink,
+    read_grid_views,
+    readable_pdf,
+    same_text,
+    single_language_excerpt,
+    text_visible,
+)
 
 
 def sheet_extent(sheet: Sheet) -> tuple[int, int]:
-    return min(sheet.ws.max_row, WHOLE_SHEET_ROWS), min(sheet.ws.max_column, WHOLE_SHEET_COLS)
+    return sheet.ws.max_row, sheet.ws.max_column
 
 
 def filled_cells(sheet: Sheet, *, row_min: int = 1, row_max: int | None = None) -> list[Cell]:
@@ -95,7 +109,50 @@ class ScanSheet(Sheet):
 
     page: int
     sites: dict[tuple[int, int], PdfPage]
-    alternatives: dict[tuple[int, int], tuple[str, str]]
+    observations: dict[tuple[int, int], tuple[str, ...]]
+    marked: dict[tuple[int, int], CellInk] = field(default_factory=dict)
+    heading_roles: dict[tuple[int, int], tuple[str, ...]] = field(default_factory=dict)
+    without_crop: set[tuple[int, int]] = field(default_factory=set)
+
+    def visible_readings(self, key: tuple[int, int]) -> tuple[str, ...]:
+        """OCR cannot establish words in an area covered by a solid obstruction."""
+        values = self.observations.get(key, ())
+        return values if all(consistent_ink(self.marked.get(key), text, context=True) for text in values) else ()
+
+    def confirmed(self, key: tuple[int, int]) -> bool:
+        values = self.visible_readings(key)
+        cell = self.ws.cell(*key).value
+        return text_visible(self.marked.get(key)) and len(values) >= 2 and cell != UNREADABLE and all(same_text(cell, value) for value in values)
+
+    def require_local(self, *, after: int, columns: set[int]) -> None:
+        """A repeated table reading is only one observation of a printed rating."""
+        for row, col in self.without_crop:
+            if row > after and col in columns and (cell := self.ws.cell(row, col)).value:
+                cell.value = UNREADABLE
+
+    def independent_views(self, key: tuple[int, int]) -> tuple[str, ...]:
+        """Count agreeing table-only views once for scheduling. Keep every reading for conflict checks."""
+        readings = self.observations[key]
+        if key in self.without_crop and readings and all(same_text(readings[0], text) for text in readings):
+            return (readings[0],)
+        return readings
+
+    def corroborate(self, readings: dict[tuple[int, int], str], *, view: Literal["table", "survey", "crop"]) -> None:
+        """A second legible view can complete a field. A conflict is not settled by voting."""
+        for key, text in readings.items():
+            prior = self.observations[key]
+            # The raw review remains in the proof. A single language already
+            # present in both originals neither verifies nor replaces their full text.
+            if view == "survey" and len(prior) >= 2 and self.ws.cell(*key).value != UNREADABLE and all(single_language_excerpt(value, text) for value in prior):
+                continue
+            if view == "crop":
+                self.without_crop.discard(key)
+            self.observations[key] = (*prior, text)
+            # Ink can disprove a blank, but cannot turn a conflicting blank reading into agreement.
+            if prior and consistent_ink(self.marked.get(key), text, context=True) and all(same_text(value, text) for value in prior):
+                self.ws.cell(*key).value = text
+            elif prior:
+                self.ws.cell(*key).value = UNREADABLE
 
 
 @dataclass
@@ -117,6 +174,10 @@ class TableFacts:
     # (version -> name in the basis; "" for this file).
     _readable: dict[str, tuple[str, Manifest]] = field(default_factory=dict)
     _transcribed: dict[str, str] = field(default_factory=dict)
+    native_pages: tuple[int, ...] = ()
+    _native_book: Any = None
+    unlocated_scans: tuple[int, ...] = ()
+    _missed: dict[int, dict[int, tuple[ScanSheet, tuple[int, int]]]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         version = self.reads.doc.file_version_id
@@ -153,8 +214,18 @@ class TableFacts:
     def transcribed_page(self, version: str, page: int) -> TranscribedPage | None:
         return self._readable[version][1].page(page) if version in self._readable else None
 
+    def reconciled_scans(self) -> tuple[ScanRecovery, ...]:
+        """Only other observations of the exact missed anchors can close a reading gap."""
+        recoveries = []
+        for page, cells in self._missed.items():
+            resolved = tuple(index for index, (sheet, key) in cells.items() if sheet.confirmed(key))
+            if resolved:
+                partial = resolved if len(resolved) < len(cells) else None
+                recoveries.append(ScanRecovery(file_version_id=self.reads.doc.file_version_id, locator=PdfPage(page=page), recovered_cells=partial))
+        return tuple(recoveries)
+
     def scan_sheets(self) -> tuple[ScanSheet, ...]:
-        """For fully ruled scans retain the original panel boundaries instead of stitching repeated headers."""
+        """Keep the original panel boundaries even when adjacent pages have no grid."""
         import fitz
         from openpyxl import Workbook
 
@@ -162,35 +233,99 @@ class TableFacts:
         if doc.path.suffix.lower() != ".pdf":
             return ()
         manifest = self._copy_of(doc)[1]
-        if not manifest.transcribed or any(not p.pair.grids for p in manifest.transcribed):
+        if not manifest.transcribed:
             return ()
         result = []
         with fitz.open(doc.path) as original:
-            if set(manifest.pages).union(p.page for p in manifest.failed) != set(range(1, len(original) + 1)):
-                return ()
+            scans = set(manifest.pages).union(p.page for p in manifest.failed)
+            # A caption alone is not another table. A ruled native table on
+            # the same sheet as a screenshot still needs its own reading.
+            native = {n for n in manifest.mixed_pages if original[n - 1].find_tables().tables}
+            self.native_pages = tuple(number for number in range(1, len(original) + 1) if number not in scans or number in native)
+            self.unlocated_scans = tuple(p.page for p in manifest.transcribed if not p.pair.grids)
             book = Workbook()
             book.remove(book.active)
             self.scope.bind_workbook(book, doc.file_version_id)
             for p in manifest.transcribed:
+                if not p.pair.grids:
+                    continue
                 page = original[p.page - 1]
-                visible, _ = compare(*p.pair.readings)
-                for index, grid in enumerate(p.pair.grids):
+                for index, (grid, marked) in enumerate(zip(p.pair.grids, p.ink, strict=True)):
                     ws = book.create_sheet(f"第{p.page}页表{index + 1}")
-                    _, columns, body = visible.tables[index]
+                    _, columns, body = p.visible.tables[index]
                     for row in (columns, *body):
                         ws.append(row)
                     readings = [reading.tables[index] for reading in p.pair.readings]
                     sites = p.cell_sites(page, grid)
-                    alternatives = {}
+                    observations = {}
+                    without_crop = set()
                     for top, left, bottom, right in grid.spans:
                         anchor = top + 1, left + 1
                         if bottom > top + 1 or right > left + 1:
                             ws.merge_cells(start_row=top + 1, start_column=left + 1, end_row=bottom, end_column=right)
                         a, b = ((table.rows[top - 1] if top else table.columns)[left] for table in readings)
-                        if a and b:
-                            alternatives[anchor] = a, b
-                    result.append(ScanSheet(self.scope, ws, p.page, sites, alternatives))
-        return tuple(result)
+                        observations[anchor] = tuple(value for value in (a, b) if value is not None)
+                        if b is None:
+                            without_crop.add(anchor)
+                    sheet = ScanSheet(self.scope, ws, p.page, sites, observations, marked, without_crop=without_crop)
+                    result.append(sheet)
+                if p.pair.missed:
+                    # GridMiss indexes the original page across tables, not a table-local row number.
+                    tables = zip(result[-len(p.pair.grids) :], p.pair.grids, strict=True)
+                    anchors = [(sheet, (r + 1, c + 1)) for sheet, grid in tables for r, c, *_ in grid.spans]
+                    self._missed[p.page] = {index: anchors[index] for gap in p.pair.missed for index in gap.cells}
+            sheets = tuple(result)
+            missing = [{key for key in sheet.sites if sheet.marked.get(key) is not CellInk.OBSCURED and sheet.ws.cell(*key).value == UNREADABLE} for sheet in sheets]
+            fresh = self._read_panels(original, sheets, missing)
+            # If both crops were unreadable a single legible view still needs independent support.
+            single = [{key for key in values if len(sheet.observations[key]) == 1} for sheet, values in zip(sheets, fresh, strict=True)]
+            if any(single):
+                self._read_panels(original, sheets, single, enlarge=True)
+        return sheets
+
+    def native_neighbors(self) -> Iterator[tuple[int, Sheet]]:
+        """Select only native pages, so a stitched scan cannot donate a heading or a carried value."""
+        from documents.pdf import GroupingMode, GroupingSpec
+
+        if not self.native_pages:
+            return
+        doc = self.reads.doc
+        groups = GroupingSpec(mode=GroupingMode.EXPLICIT_RANGES, explicit_ranges=tuple((n - 1, n - 1) for n in self.native_pages))
+        spec = PdfSpec(grouping=groups)
+        with table_view(doc, spec, native_only=True) as (workbook, _, _):
+            if workbook is None:
+                return
+            ctx = RuleContext(None, workbook, self.scope.resource, str(doc.path), file_version_id=doc.file_version_id)
+            self.scope.bind_workbook(workbook, doc.file_version_id)
+            self._native_book = workbook
+            self._geometry[workbook] = workbook_cell_sources(str(doc.path), spec, workbook)
+            # A one-page group may have no top-left cell. Bind by the actual converted cells.
+            pages = {index: page for (index, _, _), (page, _) in self._geometry[workbook][0].items()}
+            for index, ws in enumerate(workbook.worksheets):
+                if (page := pages.get(index)) is not None and page in self.native_pages:
+                    yield page, Sheet(ctx, ws)
+
+    def _read_panels(self, original, panels: tuple[ScanSheet, ...], targets: list[set[tuple[int, int]]], *, review: bool = False, enlarge: bool = False) -> list[dict[tuple[int, int], str]]:
+        doc = self.reads.doc
+        scans = self._copy_of(doc)[1].transcribed
+        grids = ((page, grid) for page in scans for grid in page.pair.grids)
+        schema = GridSurvey if review else GridContext
+        views = (page.context_view(original[page.page - 1], doc.file_version_id, grid, wanted, schema=schema, enlarge=enlarge) for (page, grid), wanted in zip(grids, targets, strict=True))
+        results = list(read_grid_views(views, review=review))
+        for sheet, fresh in zip(panels, results, strict=True):
+            sheet.corroborate(fresh, view="survey" if review else "table")
+        return results
+
+    def survey_scans(self, panels: tuple[ScanSheet, ...]) -> bool:
+        """Review every anchor, including panels where both crops missed the same heading."""
+        import fitz
+
+        from audit.tools import survey
+
+        if not panels or not survey.enabled(GridSurvey):
+            return False
+        with fitz.open(self.reads.doc.path) as original:
+            return any(self._read_panels(original, panels, [set(sheet.sites) for sheet in panels], review=True))
 
     def _copy_cell(self, ws: Any, row: int, column: int) -> tuple[tuple[int, list[float]] | None, float]:
         """The cell's page and area in the PDF the workbook was converted from (the readable copy)."""
@@ -209,7 +344,7 @@ class TableFacts:
     def pdf_cell(self, ws: Any, row: int, column: int) -> tuple[tuple[int, list[float]] | None, float]:
         """The cell's area on the original PDF page; None on a machine-transcribed page, which has no cell positions."""
         mapped, tolerance = self._copy_cell(ws, row, column)
-        if mapped is not None and self.transcribed_page(self.scope.version_for_worksheet(ws), mapped[0]):
+        if mapped is not None and ws.parent is not self._native_book and self.transcribed_page(self.scope.version_for_worksheet(ws), mapped[0]):
             return None, tolerance
         return mapped, tolerance
 
@@ -293,7 +428,7 @@ class TableFacts:
             if mapped is None:
                 raise unable("未能将比对字段定位到 PDF 原页，需复核原件。")
             page, bbox = mapped
-            if self.transcribed_page(version, page):
+            if ws.parent is not self._native_book and self.transcribed_page(version, page):
                 # A scanned page read by the vision model: the page is the location; the excerpt says it was transcribed.
                 source = evidence_source(version, {"kind": "pdf_page", "page": page}, f"{TRANSCRIBED}{'' if value is None else value}", visual=True)
                 self.reads.include((source,))
@@ -306,13 +441,18 @@ class TableFacts:
                 source = evidence_source(version, native[0], native[1])
                 self.reads.include((source,))
                 return source
-            if read_original_text:
+            if read_original_text or (native is None and doc.snapshot["pages"][page - 1].get("state") == "unknown_visual_evidence"):
                 import fitz
 
-                with fitz.open(doc.path) as document:
-                    original_page = document[page - 1]
-                    original_page.set_rotation(0)
-                    value = original_page.get_text(clip=fitz.Rect(bbox))
+                original_page = doc.printed_page(page)
+                if original_page is None:
+                    raise unable(f"PDF 第{page}页无法读取。")
+                obscured: list[fitz.Rect] = []
+                text = original_page.text(bbox, obscured=obscured)
+                if obscured:
+                    raise unable(f"PDF 第{page}页对应单元格的文字被遮挡，无法确认原值。")
+                if read_original_text:
+                    value = text
         source = evidence_source(version, locator, value)
         self.reads.include((source,))
         return source

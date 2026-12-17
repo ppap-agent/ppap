@@ -492,23 +492,30 @@ class _ProofTextReader:
         if path is None or path.suffix.lower() != ".pdf":
             return None
         try:
-            with fitz.open(path) as document:
-                if document.needs_pass or locator.page > document.page_count:
+            text = None
+            if read_text:
+                text = self.original(version).printed_page(locator.page)
+                if text is None:
                     return None
-                if locator.region is None and not read_text:
-                    return ""
-                page = document[locator.page - 1]
-                page.set_rotation(0)
-                clip = page.rect
-                if locator.region is not None:
-                    rect = fitz.Rect(*(edge if coord is None else coord for coord, edge in zip(locator.region, page.rect, strict=True)))
-                    # Producers can round a page edge to the nearest whole PDF point.
-                    if not (page.rect + (-0.5, -0.5, 0.5, 0.5)).contains(rect):
+                bounds = text.rect
+            else:
+                with fitz.open(path) as document:
+                    if document.needs_pass or locator.page > document.page_count:
                         return None
-                    clip = page.rect & rect
-                    if clip.is_empty:
-                        return None
-                return str(page.get_text(clip=clip)).rstrip("\n") if read_text else ""
+                    if locator.region is None:
+                        return ""
+                    page = document[locator.page - 1]
+                    bounds = page.rect * page.derotation_matrix
+            clip = None
+            if locator.region is not None:
+                rect = fitz.Rect(*(edge if coord is None else coord for coord, edge in zip(locator.region, bounds, strict=True)))
+                # Producers can round a page edge to the nearest whole PDF point.
+                if not (bounds + (-0.5, -0.5, 0.5, 0.5)).contains(rect):
+                    return None
+                clip = bounds & rect
+                if clip.is_empty:
+                    return None
+            return text.text(clip).rstrip("\n") if text is not None else ""
         except (OSError, fitz.FileDataError):
             return None
 
@@ -875,6 +882,11 @@ def _review_coverage(
     relations: Mapping[str, RelationCheckpoint],
 ) -> tuple[ReadScope | None, bool]:
     """Carry every unexamined unit forward until a verified outcome accounts for its frozen operands."""
+
+    def named_witnesses(proof: ClauseProof) -> Counter[tuple[str, tuple[EvidenceSource, ...]]]:
+        # Only a new execution of the obligation can change its ordered operands.
+        return Counter((o.point_id, o.witnesses) for o in proof.outcomes if isinstance(o, Met) and o.point_id is not None)
+
     obligations = {key: frozenset((c.location_key,)) for key, c in targets.items()}
     for key, pair in relations.items():
         obligations[key] = frozenset(s.location_key for s in (pair.left_source, pair.right_source))
@@ -888,7 +900,7 @@ def _review_coverage(
     bindings = {g: _gap_covered_target_ids(g, targets) for g in (*gaps, *current) if g.point_id not in independent}
     pending = {key for gap in current for key in bindings.get(gap, ())}
     closed = {key: sites for key, sites in obligations.items() if key not in pending_ids and key not in pending and sites <= witnesses}
-    covered = all(
+    covered = named_witnesses(baseline) == named_witnesses(proposed) and all(
         gap in current
         or (gap.point_id in relations and _gap_has_checkpoint(gap, targets, relations) and (gap.point_id in closed or gap.point_id in pending_ids))
         or ((ids := bindings.get(gap)) is not None and bool(ids) and ids <= closed.keys() | pending)
@@ -1018,7 +1030,10 @@ def review_observations(
             raise ValueError("unbound_review_obligation")
 
     for prior in baseline.outcomes:
-        if isinstance(prior, (Met, NotApplicable)):
+        if isinstance(prior, Met) and prior.point_id is not None:
+            # A shared cell remains evidence for each independently checked obligation.
+            outcomes.append(prior)
+        elif isinstance(prior, (Met, NotApplicable)):
             keep = tuple(s for s in prior.witnesses if s.location_key not in replaced)
             if keep:
                 outcomes.append(prior.model_copy(update={"witnesses": keep}))
@@ -1085,7 +1100,12 @@ class ProofChecker:
         errors: list[str] = []
         if proof.status == "ERR":
             errors.append("invalid_proof_outcomes")
-        if review_of is not None and (proof.image_readings != review_of.image_readings or proof.text_readings != review_of.text_readings or proof.optical_fields != review_of.optical_fields):
+        if review_of is not None and (
+            proof.image_readings != review_of.image_readings
+            or proof.reconciled_scans != review_of.reconciled_scans
+            or proof.text_readings != review_of.text_readings
+            or proof.optical_fields != review_of.optical_fields
+        ):
             errors.append("review_changed_frozen_observation")
         pending = proof.branch_proof() or proof.fact_evaluation
         if isinstance(pending, (AllOf, AnyOf)):
@@ -1352,16 +1372,8 @@ class ProofChecker:
                 versions = set(point.checked_versions)
                 if target_version not in versions or not versions <= set(allowed_versions):
                     errors.append("invalid_supply_checked_versions")
-                if point.mode == "wrong_part":
-                    assert point.found_part_number is not None
-                    if not any(
-                        source.file_version_id != target_version
-                        and source.file_version_id in versions
-                        and point.identifies_part(source.excerpt)
-                        and point.identifies_part(originals_by_source.get(source, source.excerpt))
-                        for source in point.sources
-                    ):
-                        errors.append("wrong_part_source_mismatch")
+                if point.mode == "wrong_part" and not point.binds_part_pair(target_version, originals_by_source):
+                    errors.append("wrong_part_source_mismatch")
             elif isinstance(point, ConflictDefect):
                 declared_relation = relation_by_id.get(point.point_id)
                 if (review_of is not None or declared_relation is not None or point.authority_side is not None) and (declared_relation is None or not declared_relation.binds(point)):
@@ -1386,7 +1398,7 @@ class ProofChecker:
             outcomes: list[PointOutcome] = []
             for outcome in proof.outcomes:
                 if isinstance(outcome, Met):
-                    outcome = Met(witnesses=outcome.witnesses, summary="" if proof.status == "PASS" else "已核对所引原件")
+                    outcome = Met(point_id=outcome.point_id, witnesses=outcome.witnesses, summary="" if proof.status == "PASS" else "已核对所引原件")
                 elif isinstance(outcome, NotApplicable):
                     bases = dict.fromkeys(basis for witness in outcome.witnesses for basis in exemption_bases.get(witness, ()))
                     if bases:

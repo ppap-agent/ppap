@@ -17,11 +17,11 @@ class _WrittenCells(ModelObservation):
     indices: list[int]
 
 
-def _written_pair(carrier: CarrierWorkbook, scan: TranscribedPage, row: int, left: int, right: int) -> bool:
+def _written_pair(carrier: CarrierWorkbook, scan: TranscribedPage, row: int, left: int, right: int) -> bool | ReadFailure:
     """Two written cells can prove row membership without supplying either cell's text."""
     pair = scan.pair
     (grid,) = pair.grids
-    indices = {i for i, (r, c, end, stop) in enumerate(grid.spans) if r + 1 == end == row and left <= c + 1 and stop <= right}
+    indices = {i for i, (r, c, end, stop) in enumerate(grid.spans) if r + 1 == end == row and left <= c + 1 and stop <= right and scan.unmasked(row, c + 1)}
     if len(indices) < 2:
         return False
     frame = visual_frame(PdfPage(page=scan.page), version=carrier.file_version_id)
@@ -34,7 +34,9 @@ def _written_pair(carrier: CarrierWorkbook, scan: TranscribedPage, row: int, lef
             written: set[int] = set()
             for keys, tile in indexed_images(raster, pair.grids, dpi / pair.dpis[0], limit=12, selected=indices, enlarge=True):
                 result = read_detail(tile, prompt, _WrittenCells, frame)
-                if isinstance(result, ReadFailure) or any(not 1 <= i <= len(keys) for i in result.indices):
+                if isinstance(result, ReadFailure):
+                    return result
+                if any(not 1 <= i <= len(keys) for i in result.indices):
                     return False
                 written.update(keys[i - 1] for i in result.indices)
             agreed.intersection_update(written)
@@ -68,13 +70,18 @@ def confirmation_rows(carrier: CarrierWorkbook, sheet: Worksheet, first: int, pr
         text = {col: "".join(str(fact.raw).split()) for col, fact in band.items() if isinstance(fact, Read)}
         point = f"{sheet.title}!R{row}!实物确认"
         missing = [v for v in band.values() if isinstance(v, Unread)]
+        failure = None
         # Two readings can establish membership without agreeing on unrelated names.
         # Only the independently confirmed value can be submitted to the criterion.
         if missing and scan:
             lines = [[text.get(c, v.strip() if v is not None else None) for c, v in enumerate(line[left - 1 : right], left)] for line in scan.row_pair(row)]
             kinds = {_row_kind(line, process - left) for line in lines}
-            if "unknown" in kinds and "end" not in kinds and text.get(process) == "" and any(any(line) for line in lines) and _written_pair(carrier, scan, row, left, right):
-                kinds = {"item"}
+            if "unknown" in kinds and "end" not in kinds and text.get(process) == "" and any(any(line) for line in lines):
+                written = _written_pair(carrier, scan, row, left, right)
+                if isinstance(written, ReadFailure):
+                    failure = written
+                elif written:
+                    kinds = {"item"}
         elif missing:
             kinds = {"unknown"}
         else:
@@ -82,7 +89,16 @@ def confirmation_rows(carrier: CarrierWorkbook, sheet: Worksheet, first: int, pr
         if kinds == {"end"}:
             break
         if len(kinds) > 1 or "unknown" in kinds:
-            gaps.append(undetermined_unread(carrier, point_id=point + "/范围", scope_label="工艺类型至实物确认", reason=missing[0].reason, sources=tuple(v.source for v in missing if v.source)))
+            gaps.append(
+                undetermined_unread(
+                    carrier,
+                    point_id=point + "/范围",
+                    scope_label="工艺类型至实物确认",
+                    reason=failure.reason if failure else missing[0].reason,
+                    sources=tuple(v.source for v in missing if v.source),
+                    failure=failure,
+                )
+            )
             # A disputed row is not a stop marker. Continue until an actual
             # end marker or a possible run of six blanks obscures the domain.
             if "end" in kinds:

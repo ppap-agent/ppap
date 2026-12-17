@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -69,20 +70,22 @@ def bind_runtime(runtime: AuditRuntime | None) -> Iterator[None]:
         _RUNTIME_VAR.reset(token)
 
 
-_CLAUSE_DEADLINE: ContextVar[float | None] = ContextVar("ppap_clause_deadline", default=None)
+_CLAUSE_DEADLINE: ContextVar[float | Callable[[], float] | None] = ContextVar("ppap_clause_deadline", default=None)
 _LOCAL_WORK: ContextVar[bool] = ContextVar("ppap_local_work", default=False)
 
 
 def clause_seconds_left() -> float | None:
     """Seconds before the running clause's time limit; None outside a time-limited clause."""
     deadline = _CLAUSE_DEADLINE.get()
+    if callable(deadline):
+        deadline = deadline()
     return None if deadline is None else deadline - time.monotonic()
 
 
 @contextmanager
-def bind_clause_deadline(seconds: float, *, local_work: bool = False) -> Iterator[None]:
-    """Deep has an absolute deadline. Standard clauses budget local work and bounded reads separately."""
-    token = _CLAUSE_DEADLINE.set(time.monotonic() + seconds)
+def bind_clause_deadline(seconds: float | Callable[[], float], *, local_work: bool = False) -> Iterator[None]:
+    """Deep shares its current idle deadline with each bounded read. Standard budgets only local work."""
+    token = _CLAUSE_DEADLINE.set(seconds if callable(seconds) else time.monotonic() + seconds)
     mode = _LOCAL_WORK.set(local_work)
     try:
         yield
@@ -97,7 +100,7 @@ def model_request_time() -> Iterator[None]:
     import signal
 
     deadline = _CLAUSE_DEADLINE.get()
-    if not _LOCAL_WORK.get() or deadline is None or threading.current_thread() is not threading.main_thread():
+    if not _LOCAL_WORK.get() or deadline is None or callable(deadline) or threading.current_thread() is not threading.main_thread():
         yield
         return
     started = time.monotonic()

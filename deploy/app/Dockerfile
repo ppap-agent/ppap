@@ -127,9 +127,9 @@ ENTRYPOINT ["/app/entrypoint.sh"]
 # Deep: the Worker application with Pi. The audit, agent and PDF code it links to is the image's own
 # /app source, the same revision the Controller runs.
 FROM app AS deep
-COPY deploy/deep/pi-runner.ts /opt/ppap-pi/pi-runner.ts
-RUN chmod 755 /opt/ppap-pi/pi-runner.ts \
- && ln -s /opt/ppap-pi/pi-runner.ts /usr/local/bin/ppap-pi \
+COPY deploy/deep/pi-runner.ts deploy/deep/build-runner.mjs /opt/ppap-pi/
+RUN node /opt/ppap-pi/build-runner.mjs \
+ && ln -s /opt/ppap-pi/dist/pi-runner.mjs /usr/local/bin/ppap-pi \
  && mkdir -p /opt/agent/documents \
  && ln -s /app/packages/audit/src/audit /opt/agent/semantic \
  && ln -s /app/packages/agent/src/agent/deep_agent /opt/agent/deep_agent \

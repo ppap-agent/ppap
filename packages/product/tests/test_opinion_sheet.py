@@ -1078,6 +1078,80 @@ def proof_source(fid, ref, excerpt=""):
     return {**cell(fid, ref, excerpt), "kind": "structure"}
 
 
+def test_an_unlocated_gap_never_borrows_a_sibling_points_pages():
+    from audit.models import EvidenceSource, PdfPage
+    from audit.proofs import Met, Undetermined, UnreadGap
+
+    sites = tuple(EvidenceSource(file_version_id="scan", locator=PdfPage(page=page), kind="visual", excerpt="9") for page in (1, 18))
+    proof = ClauseProof(
+        outcomes=(
+            Met(point_id="severity", witnesses=sites),
+            Undetermined(gap=UnreadGap(point_id="header", scope_label="探测度列", reason="没有定位表头")),
+            Undetermined(gap=UnreadGap(point_id="date", scope_label="目标日期", reason="水印遮挡", sources=sites[1:])),
+        )
+    )
+    clause = target("scan", "潜在过程失效模式及后果分析", [("PFMEA:2", "核查评分和措施")])
+    row = result("scan", "PFMEA:2", proof.status, sources=[s.model_dump(mode="json") for s in sites], points=[p.model_dump(mode="json") for p in proof.proof_points()])
+    round = proved(frozen([clause], [row]))
+    round["findings"][0]["locator"]["semantic"]["clause_proof"] = proof.model_dump(mode="json")
+    checks = opinion(round, [file_row("scan", "PFMEA.pdf", "潜在过程失效模式及后果分析")]).sheet.checks
+    assert len(checks) == 2
+    assert any("探测度列" in check.check and not check.location for check in checks)
+    assert any("目标日期" in check.check and check.location == "第 18 页" for check in checks)
+
+
+@pytest.mark.parametrize(("missing_part", "signed"), [(True, False), (False, False), (False, True)])
+def test_interrupted_read_keeps_independent_findings_and_questions_after_a_fact_answer(missing_part, signed):
+    from audit.models import EvidenceSource
+    from audit.proofs import BooleanFactEvaluation, FactQuestion, NonEmptyExpect, ReadFailure, RuleGap, TargetDefect, TextReading, Undetermined, UnreadGap, proof_all
+    from product.store.fact_answers import _questions, _recompute
+
+    def source(ref, text="", kind="structure"):
+        return EvidenceSource(**cell("plan", ref, text), kind=kind)
+
+    rule = "应有件号，颜色相近，按期检查，应签字并标明日期。"
+    missing = TargetDefect(point_id="part", field="件号", source=source("A2"), actual="", expect=NonEmptyExpect(), rule_quote="应有件号")
+    color = RuleGap(point_id="color", rule_quote="颜色相近", question="按哪一级色差判断？", sources=(source("B2", "蓝色"),))
+    frequency = UnreadGap(point_id="frequency", scope_label="频率", reason=ReadFailure.TIMEOUT.reason, failure=ReadFailure.TIMEOUT, sources=(source("C2", "定期"),))
+    date = UnreadGap(point_id="date", scope_label="日期", reason="扫描模糊", sources=(source("E2", kind="visual"),))
+    findings = [Violated(defect=missing)] if missing_part else []
+    plan = ClauseProof(outcomes=(*findings, Undetermined(gap=color), Undetermined(gap=frequency), Undetermined(gap=date)))
+    signature = source("D2", "签字区", "visual")
+    unsigned = TargetDefect(point_id="sig", field="签字", source=signature, actual="", expect=NonEmptyExpect(), rule_quote="应签字")
+    question = FactQuestion(file_version_id="plan", field="sig", prompt="签字区是否已签字？", answer_type="boolean", locator=signature.locator, when_false=unsigned)
+    sign = ClauseProof(
+        outcomes=(Undetermined(gap=UnreadGap(point_id="sig", scope_label="签字", reason="待确认", sources=(signature,))),),
+        fact_questions=(question,),
+        fact_evaluation=BooleanFactEvaluation(file_version_id="plan", facts={"sig": None}, description="签字", when_false={"sig": unsigned}),
+    )
+    reading = TextReading(operation="frequency", spans={"C2": "定期"}, facts={}, failure=ReadFailure.TIMEOUT)
+    proof = proof_all(plan, sign).model_copy(update={"text_readings": (reading,)})
+    row = result("plan", "CP:1", proof.status, sources=[s.model_dump(mode="json") for s in proof.cited_sources()], points=[p.model_dump(mode="json") for p in proof.proof_points()])
+    round = proved(frozen([target("plan", "控制计划", [("CP:1", rule)])], [row]))
+    round["findings"][0]["locator"]["semantic"]["clause_proof"] = proof.model_dump(mode="json")
+    round["coverage"]["rule_items"][0]["execution_gap"] = proof.execution_gap
+    files = [file_row("plan", "控制计划.xlsx", "控制计划")]
+    before = opinion(round, files)
+    (pending,) = _questions(round["findings"], {"plan"})
+    answer = {**pending, "value": signed, "operation_id": "op", "answered_by": "SQE", "answered_at": "2026-12-11T00:00:00Z"}
+    assert not _recompute(round["findings"], pending, [{**answer, "locator": date.sources[0].locator.model_dump(mode="json")}])
+    (receipt,) = _recompute(round["findings"], pending, [answer], allowed_versions={"plan"})
+    recomputed = ClauseProof.model_validate(receipt["clause_proof"])
+    assert recomputed.text_readings == (reading,) and recomputed.execution_gap == proof.execution_gap
+    round["fact_results"] = {receipt["item_key"]: receipt}
+    after = opinion(round, files)
+    assert {row.location for row in items(before)} == ({"工作表「CP」A2"} if missing_part else set())
+    assert {row.location for row in items(after)} == {row.location for row in items(before)} | (set() if signed else {"工作表「CP」D2"})
+    for sheet, unanswered in [(before, True), (after, False)]:
+        assert sheet.conclusion == "INCOMPLETE"
+        assert sheet.counts["technical"] == 1 and sheet.counts["customer"] == 2 + unanswered
+        checks = {item.location: item.check for item in sheet.sheet.checks}
+        assert color.question in checks["工作表「CP」B2"]
+        assert ReadFailure.TIMEOUT.reason in checks["工作表「CP」C2"]
+        assert checks.get("工作表「CP」D2") == (question.prompt if unanswered else None)
+        assert date.reason in checks["工作表「CP」E2"]
+
+
 def test_inspection_rereads_each_measurement_once_and_links_both_applicable_clauses(tmp_path):
     from audit.checkers.uaes.U01.checker import clause_1, clause_2
     from audit.presets import preset_clause_text

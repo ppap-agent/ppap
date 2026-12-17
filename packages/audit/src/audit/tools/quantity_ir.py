@@ -96,6 +96,7 @@ _BOUND_DIRECTIONS: dict[str, Literal["ge", "gt", "le", "lt"]] = {
 _RANGE = re.compile(rf"{_Q}\s*(?:–|~|至|-)\s*{_Q}")
 _SYM = re.compile(rf"{_Q}\s*±\s*({_ABS})\s*({_UNIT})?")
 _ASYM = re.compile(rf"{_Q}\s*([+-]{_ABS})\s*({_UNIT})?\s*/\s*([+-]{_ABS})\s*({_UNIT})?")
+_DIAMETER = ("⌀", "Ø", "ø", "Φ", "φ")
 
 
 QuantityKey = tuple[str, Fraction]
@@ -232,7 +233,7 @@ def parse_spec(raw: TextAt, *, units=(), bare=False, diameter=False, linear_defa
     another cell never silently qualify this cell; the caller must bind a declared header.
     """
     s = _text(raw.text)
-    marked_diameter = s.startswith(("⌀", "Ø", "ø", "Φ", "φ"))
+    marked_diameter = s.startswith(_DIAMETER)
     if diameter and marked_diameter:
         s = s[1:].lstrip()
     if len(s) > 240:
@@ -297,10 +298,43 @@ def parse_split_spec(nominal: TextAt, deviations: TextAt, *, nominal_units=(), d
     return _assemble("deviations", (n.value.operands[0], *(_operand(v, u, deviations, default if not u else deviation_units, False) for v, u in operands)))
 
 
+def _comparison_spec(text: str) -> Spec | None:
+    """A written upper deviation can refute a pair, but supplies no lower deviation."""
+    if text.startswith(_DIAMETER):
+        text = text[1:].lstrip()
+    if maximum := re.fullmatch(rf"({_Q})\s*(?i:max)", text):
+        text = "Max " + maximum[1]
+    if partial := re.fullmatch(rf"{_Q}\s*\+\s*({_ABS})\s*({_UNIT})?", text):
+        n, nu, up, uu = partial.groups()
+        raw = TextAt(text)
+        return _assemble("upper_deviation", (_operand(n, nu or uu, raw, (), True), _operand(up, uu, raw, (), True))).value
+    return parse_spec(TextAt(text), bare=True).value
+
+
 def same_spec_text(left: str, right: str) -> bool | None:
-    """Complete numeric inscriptions only. Bare/bare compares written numbers, not physical quantities."""
-    a = parse_spec(TextAt(left), bare=True, diameter=True).value
-    b = parse_spec(TextAt(right), bare=True, diameter=True).value
-    if not a or not b or a.form != b.form or a.operands[0].dimension != b.operands[0].dimension:
+    """Compare inscriptions. Keep repeated features paired without multiplying their tolerances."""
+    x, y = _text(left), _text(right)
+    repeated = r"([1-9]\d*)\s*[xX×]\s*(.+)"
+    first, second = re.fullmatch(repeated, x), re.fullmatch(repeated, y)
+    if first or second:
+        if not first or not second:
+            return None
+        x, y = first[2], second[2]
+    a, b = _comparison_spec(x), _comparison_spec(y)
+    if not a or not b or a.operands[0].dimension != b.operands[0].dimension:
         return None
-    return a.inclusive == b.inclusive and tuple(v.key() for v in a.operands) == tuple(v.key() for v in b.operands)
+    forms = {a.form, b.form}
+    if first and second:
+        if "scalar" in forms:
+            return None
+        if first[1] != second[1]:
+            return False
+    if "upper_deviation" in forms and forms <= {"upper_deviation", "deviations"}:
+        return False if any(u.key() != v.key() for u, v in zip(a.operands[:2], b.operands[:2], strict=True)) else None
+    if forms & {"upper_bound", "lower_bound"} and forms & {"range", "deviations"}:
+        return False
+    if a.form != b.form:
+        return None
+    if a.inclusive != b.inclusive or tuple(v.key() for v in a.operands) != tuple(v.key() for v in b.operands):
+        return False
+    return None if first and x.startswith(_DIAMETER) != y.startswith(_DIAMETER) else True

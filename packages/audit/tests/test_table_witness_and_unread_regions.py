@@ -15,7 +15,24 @@ from audit.contracts import GroupContextInput, proof_result_fields
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, PdfCell, PdfPage
 from audit.presets import preset_clause_text
-from audit.proofs import BoundReport, BoundsCriterion, ClauseProof, EachRow, FactQuestion, NonEmptyExpect, ReadScope, ScopeDefect, TargetCheckpoint, TargetDefect, Undetermined, UnreadGap
+from audit.proofs import (
+    BoundReport,
+    BoundsCriterion,
+    ClauseProof,
+    EachRow,
+    ExactlyOne,
+    FactQuestion,
+    Met,
+    NonEmptyExpect,
+    ReadFailure,
+    ReadScope,
+    RowCondition,
+    ScopeDefect,
+    TargetCheckpoint,
+    TargetDefect,
+    Undetermined,
+    UnreadGap,
+)
 from audit.tools.carrier_proofs import NumberedLayout
 from audit.tools.layout_extractors import ColumnBindSpec, IncompleteTable
 from audit.tools.unread_regions import aggregate_unread_gaps
@@ -122,15 +139,15 @@ def numbered_book():
     return book, ws
 
 
-def numbered_proof(book, tmp_path, plan=NUMBERED):
+def numbered_proof(book, tmp_path, plan=NUMBERED, rule=RULE):
     doc = save(book, tmp_path)
     batch = GroupContextInput()
-    proof = evaluate(plan, doc, batch, RULE, "numbered")
+    proof = evaluate(plan, doc, batch, rule, "numbered")
     assert isinstance(proof, ClauseProof)
     # Use the wire format to check that structural gaps and regional receipts survive transport.
     proof = ClauseProof.model_validate_json(proof.model_dump_json())
     reader = proof_text_reader({VERSION: doc.path}, group=batch)
-    check = ProofChecker.verify_clause_proof(proof, target_version=VERSION, allowed_versions={VERSION}, rule_text=RULE, field_criteria=plan, text_reader=reader)
+    check = ProofChecker.verify_clause_proof(proof, target_version=VERSION, allowed_versions={VERSION}, rule_text=rule, field_criteria=plan, text_reader=reader)
     assert check.ok, check.errors
     return proof, reader
 
@@ -184,20 +201,23 @@ def test_flow_instruction_in_value_does_not_end_the_detail_table(tmp_path, foote
     assert isinstance(defect, TargetDefect) and defect.source.locator == ExcelCell(sheet=ws.title, cell=f"C{5 if footer else 3}")
 
 
-def test_special_characteristics_continue_after_note_value_and_blank_streak(tmp_path):
+@pytest.mark.parametrize(("blanks", "status"), [(7, "NG"), (8, "PASS")])
+def test_special_characteristics_stop_at_declared_empty_step_run(tmp_path, blanks, status):
     book = Workbook()
     ws = book.active
     ws.title = "特性管理清单"
     ws.append(list(SPECIAL_COLUMNS_REQUIRED))
-    ws.append(["装配", *["有效值"] * 16, "见备注"])
-    ws["A12"] = "包装"
+    ws.append(["装配", *["有效值"] * 17])
+    row = 3 + blanks
+    ws.cell(row, 1, "包装")
     for col in range(2, 19):
-        ws.cell(12, col, "有效值")
-    ws["D12"] = None
+        ws.cell(row, col, "有效值")
+    ws.cell(row, 4).value = None
     proof = verified_clause(special, book, tmp_path)
-    assert proof.status == "NG"
-    (defect,) = proof.proof_points()
-    assert isinstance(defect, TargetDefect) and defect.source.locator == ExcelCell(sheet=ws.title, cell="D12")
+    assert proof.status == status
+    if status == "NG":
+        (defect,) = proof.proof_points()
+        assert isinstance(defect, TargetDefect) and defect.source.locator == ExcelCell(sheet=ws.title, cell=f"D{row}")
 
 
 def diagnostic_actions(proof):
@@ -207,6 +227,38 @@ def diagnostic_actions(proof):
         "evidence": [s.model_dump(mode="json") for s in proof.cited_sources()],
     }
     return project_diagnostic_actions(check, visible_file_ids={VERSION}, target_file_version_id=VERSION)
+
+
+def test_scalar_reread_keeps_each_rows_own_choice_witnesses(tmp_path):
+    labels = ("序号", "甲", "乙")
+    rule = "甲、乙两栏都要填写，未选栏记 -，每行只能选一项。"
+    columns = tuple((name, ColumnBindSpec((name,))) for name in labels)
+    plan = BoundReport(
+        EachRow("理想", labels[0], labels[1:], ExactlyOne("结果", NonEmptyExpect(blank_tokens=("-",))), RowCondition(labels[1:], NonEmptyExpect(), required=NonEmptyExpect())),
+        replace(NUMBERED.layout, anchors=labels[:2], columns=columns),
+    )
+    book = Workbook()
+    ws = book.active
+    ws.title = "试验项目"
+    ws.append(labels)
+    ws.append([1, "X", "-"])
+    ws.append([2, "-", "X"])
+    baseline, reader = numbered_proof(book, tmp_path, plan, rule)
+
+    def verify(proof):
+        return ProofChecker.verify_clause_proof(proof, target_version=VERSION, allowed_versions={VERSION}, rule_text=rule, field_criteria=plan, text_reader=reader, review_of=baseline)
+
+    first, second = [o for o in baseline.outcomes if isinstance(o, Met) and o.point_id]
+    field = next(c for c in baseline.target_checks if c.locator.cell == "B2")
+    reviewed = review_observations(baseline, [ScalarObservation(point_id=field.point_id, excerpt="X")], reader)
+    result = verify(reviewed)
+    assert result.ok and result.proof is not None, result.errors
+    assert {o for o in result.proof.outcomes if isinstance(o, Met) and o.point_id} == {first, second}
+
+    for witnesses in (second.witnesses, first.witnesses[::-1], first.witnesses[1:]):
+        borrowed = first.model_copy(update={"witnesses": witnesses})
+        forged = baseline.model_copy(update={"outcomes": tuple(borrowed if o == first else o for o in baseline.outcomes)})
+        assert not verify(forged).ok
 
 
 @pytest.mark.parametrize(("read_count", "last_value", "status"), [(25, "4", "PASS"), (25, "6", "NG"), (15, "4", "UNABLE")])
@@ -320,6 +372,16 @@ def test_two_unread_fields_close_by_row_and_merge_exact_regions(tmp_path, stagge
     assert checked.ok, checked.errors
 
 
+def test_read_timeout_does_not_hide_a_separate_obscured_field_on_the_same_page():
+    page = EvidenceSource(file_version_id=VERSION, kind="structure", locator=PdfPage(page=2))
+    obscured = UnreadGap(point_id="value", scope_label="实测值", reason="内容未能确认", sources=(page,))
+    timeout = UnreadGap(point_id="unit", scope_label="单位", reason=obscured.reason, sources=(page,), failure=ReadFailure.TIMEOUT)
+    proof = ClauseProof(outcomes=(Undetermined(gap=obscured), Undetermined(gap=timeout)), scope=ReadScope(total=2, checked=0, unread=(obscured, timeout)))
+    regional = aggregate_unread_gaps(proof)
+    assert regional.proof_points() == (obscured, timeout)
+    assert regional.scope is not None and regional.scope.unread == (obscured, timeout)
+
+
 def test_pdf_page_is_one_fault_domain():
     page = EvidenceSource(file_version_id=VERSION, kind="structure", locator=PdfPage(page=2))
     locators = (PdfCell(page=2, row=1, column=1), *(PdfPage(page=2, region=(20, top, 30, top + 10)) for top in range(20, 210, 10)))
@@ -360,3 +422,92 @@ def test_rectangles_preserve_holes_and_independent_obligations():
         ExcelRange(sheet="明细", start="H10", end="H11"),
         ExcelRange(sheet="明细", start="G13", end="H14"),
     ]
+
+
+@pytest.mark.parametrize("same_page", [False, True])
+def test_mixed_pdf_preserves_scan_frames_native_scores_and_unlocated_pages(tmp_path, same_page):
+    from types import SimpleNamespace
+
+    import fitz
+    from audit.checkers.uaes.U07.checker import compare_row_values
+    from audit.clauses import inspect_original, scan_survey_scope, survey_delta, verify_plan
+    from audit.engine.runtime import bind_runtime
+    from audit.proofs import Violated
+    from audit.tools import scan_transcription as scan
+    from documents.conversion import convert_pdf_to_excel_auto
+
+    labels = ["潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "RPN", "建议措施", "采取的措施"]
+    blank = [""] * len(labels)
+    source, readable = tmp_path / "mixed.pdf", tmp_path / "readable.pdf"
+
+    def draw(page, *rows, ruled=True):
+        if ruled:
+            for x in range(10, 571, 70):
+                page.draw_line((x, 20), (x, 370))
+            for y in range(20, 371, 70):
+                page.draw_line((10, y), (570, y))
+        for i, values in enumerate((labels, *rows)):
+            for col, text in enumerate(values):
+                if text:
+                    page.insert_text((12 + 70 * col, 50 + 70 * i), text, fontname="china-s", fontsize=8)
+
+    scan_row = ["A", "B", "11", "4", "2", "88", "", ""]
+    obscured = ["E", "F", "■", "4", "2", "", "", ""]
+    with fitz.open() as pdf, fitz.open() as native:
+        page = pdf.new_page()
+        panel = native.new_page(width=595, height=400)
+        draw(panel, scan_row, obscured)
+        bottom = 800 if same_page else 400
+        page.insert_image((0, bottom - 400, 595, bottom), stream=panel.get_pixmap(dpi=150).tobytes("png"))
+        native_row = ["C", "D", "12", "4", "2", "96", "", ""]
+        if same_page:
+            draw(page, native_row)
+        flat = native.new_page()
+        draw(flat, obscured, ruled=False)
+        page = pdf.new_page()
+        page.insert_image(page.rect, stream=flat.get_pixmap().tobytes("png"))
+        if not same_page:
+            draw(pdf.new_page(), native_row)
+        pdf.save(source)
+
+    def pair(*rows, grids=()):
+        table = {"title": None, "columns": blank, "rows": [labels, *rows, *[blank] * (5 - len(rows))]}
+        reading = {"title": None, "header": [], "tables": [table]}
+        return scan.ScanPair(rotation=0, dpis=(150, 200), readings=(reading, reading), grids=grids)
+
+    with fitz.open(source) as pdf:
+        grids = scan._page_grids(pdf[0], 0, scan._render(pdf, 0, 150, 0))
+        assert len(grids) == 1
+        pages = {1: pair(scan_row, obscured, grids=grids), 2: pair(obscured)}
+        manifest = scan._draw_scans(pdf, readable, pages, {}, {})
+
+    def detail(**kw):
+        title = kw["response_schema"]["schema"]["title"]
+        if title == "_CellText":
+            return {"text": "11"}
+        if title == "GridSurvey":
+            return {"cells": [{"row": 3, "column": 3, "text": "11"}]}
+        if title == "GridRemainder":
+            return {"cells": [{"row": 3, "column": 4, "text": "4"}]}
+        return {"cells": [{"row": 4, "column": 3, "text": None}]}
+
+    group = GroupContextInput()
+    doc = Original(VERSION, source)
+    plan = compare_row_values.criteria_at(group.audit_at)
+    rule = preset_clause_text("UAES", "PFMEA:2")
+    with bind_runtime(SimpleNamespace(readable_pdf=lambda _: (str(readable), manifest), convert_pdf_to_excel=convert_pdf_to_excel_auto, read_ocr_visual_facts=detail)):
+        base = compare_row_values(doc, group).proof
+        deep = inspect_original(plan, doc, group, rule, base)
+    for proof in (base, deep):
+        assert proof is not None
+        flagged = [out.defect for out in proof.outcomes if isinstance(out, Violated)]
+        assert sorted(defect.actual for defect in flagged) == ["11", "12"]
+        defects = {defect.actual: defect.source.locator for defect in flagged}
+        assert defects["11"].page == 1 and defects["11"].region
+        assert defects["12"].page == (1 if same_page else 3)
+        assert any(isinstance(out, Undetermined) and out.gap.point_id.endswith("/score-S") for out in proof.outcomes)
+        assert any(isinstance(out, Undetermined) and "第2页" in out.gap.reason for out in proof.outcomes)
+        assert verify_plan(plan, doc, group, rule, proof) == proof
+    delta = survey_delta(base, deep)
+    assert [(s.page, s.table, s.checked) for s in scan_survey_scope(base, delta)] == [(1, 1, 2), (2, None, 0)]
+    assert inspect_original(plan, doc, group, rule, base, delta) == deep

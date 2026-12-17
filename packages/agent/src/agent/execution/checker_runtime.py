@@ -7,6 +7,7 @@ import json
 import shutil
 import tempfile
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
@@ -33,19 +34,33 @@ class CheckerRuntime:
         self,
         *,
         allow_model_tools: bool = False,
-        vision_wait: Callable[[], AbstractContextManager[None]] = nullcontext,
+        model_wait: Callable[[], AbstractContextManager[None]] = nullcontext,
         inference_slots: int | None = None,
         on_read_estimate: Callable[[int], None] | None = None,
     ) -> None:
         self.allow_model_tools = allow_model_tools
         self.on_read_estimate = on_read_estimate
         self.inference_slots = inference_slots
-        self._vision_wait = vision_wait
+        self._model_wait = model_wait
+        self._waiting = ContextVar("detached_model_wait", default=False)
         self._cache: dict[Any, Any] = {}
         self._failed: dict[Any, BaseException] = {}
         self._closeables: list[Any] = []
         self._scan_files = ExitStack()
         self._scratch: Path | None = None
+
+    @contextmanager
+    def model_wait(self) -> Iterator[None]:
+        """Release original access once, on the thread that rendered the whole batch."""
+        if self._waiting.get():
+            yield
+            return
+        with self._model_wait():
+            token = self._waiting.set(True)
+            try:
+                yield
+            finally:
+                self._waiting.reset(token)
 
     def _once(self, key: Any, operation: Callable[[], Any]) -> Any:
         if key in self._failed:
@@ -87,7 +102,7 @@ class CheckerRuntime:
         key = ("ocr", current_ocr_observation(), tuple(hashlib.sha256(image).hexdigest() for image in images), prompt, json.dumps(response_schema, sort_keys=True))
 
         def request() -> dict[str, Any]:
-            with self._vision_wait(), model_request_time():
+            with self.model_wait(), model_request_time():
                 return request_ocr_visual_facts(images=images, prompt=prompt, response_schema=response_schema)
 
         return self._once(key, request)

@@ -6,14 +6,16 @@ import re
 import unicodedata
 import zipfile
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated, Any, NamedTuple
 from zipfile import BadZipFile
 
+from documents.files.printed import printed_text_blocks, printed_words
 from documents.files.text_rows import page_scanned
+from documents.model_access import ModelUnavailable
 from documents.ocr.observation import ocr_observation_scope
 from documents.original import Original
 from documents.table.address import ref
@@ -27,9 +29,11 @@ from audit.checker_lib.uaes.materials import drawing_identity, drawing_pages
 from audit.checker_lib.uaes.native import NativeFacts, header
 from audit.checker_lib.uaes.resources import combine, control_plan
 from audit.checker_lib.uaes.resources import special_list as resources
+from audit.checker_lib.uaes.table_read import TableRead
 from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, TableFacts, filled_cells, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
+from audit.clauses import _target_batch, read_failure
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
@@ -38,11 +42,14 @@ from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.fact_questions import PROMPT_LIMIT, FactQuestion
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelRange, ModelObservation, PdfPage
+from audit.proofs import ReadFailure
 from audit.tools.batch import counterpart_kind_matches, original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.label_binding import LabelBinding, bind_label
 from audit.tools.locate import source_title_location
 from audit.tools.read import evidence_source
+from audit.tools.scan_transcription import UNREADABLE
+from audit.tools.visual import VisualFactsUnavailable, read_detail, visual_frame
 
 NAMES = ("特性名称", "过程特性名称")
 
@@ -122,24 +129,41 @@ def normalized(value: Any) -> str:
     return "".join(unicodedata.normalize("NFKC", "" if value is None else str(value)).split()).casefold()
 
 
-def row_observations(rows):
+def _feature_value(read: TableRead, row, role: str) -> str | None:
+    """None is an open operand. Only a verified empty cell yields the empty string."""
+    if role not in row.columns:
+        return None
+    observed = row.observation(role)
+    if observed.state in {"missing", "unresolved"}:
+        return None
+    if observed.state == "blank":
+        site = Sheet(row.ctx, row.ws), row.row_index, row.columns[role].header_col
+        return None if read.uncomputed(*site) or read.drawn(*site) is not False else ""
+    text = str(observed.value).strip()
+    return None if UNREADABLE in text or text in {"■", "█"} else text
+
+
+def row_observations(read: TableRead, rows):
     """Read each record and the original cells contributing its independent matching keys and its mark."""
     items, cells = [], []
     for title, row, columns in rows:
-        names = [c for c in NAMES if filled(row, c, columns)]
-        name = str(row.value(names[0])).strip() if names else ""
-        spec = str(row.value("特性值") or "").strip() if "特性值" in columns else ""
-        mark = str(row.value("特性类别") or "").strip() if "特性类别" in columns else ""
+        names = {c: _feature_value(read, row, c) for c in NAMES if c in columns}
+        selected = next((c for c, name in names.items() if name != ""), None)
+        name = names[selected] if selected else "" if names else None
+        spec = _feature_value(read, row, "特性值")
+        mark = _feature_value(read, row, "特性类别")
+        if normalized(mark) not in ORDINARY and not valid_mark(mark):
+            mark = None
         region = ""
         if columns:
             # A region named by the list itself; N/A is not a tie breaker.
             for cell in row.ws[row.section.header_row]:
                 if normalized(cell.value) in {"图纸区域", "drawingzone", "工序位置", "processposition"}:
                     value = str(row.ws.cell(row.row_index, cell.column).value or "").strip()
-                    if normalized(value) not in {"", "/", "n/a", "na", "-"}:
+                    if UNREADABLE not in value and normalized(value) not in {"", "/", "n/a", "na", "-"}:
                         region = value
                     break
-        places = [(row.ws, row.row_index, columns[c].header_col) for c in (*names[:1], "特性值", "特性类别") if c in columns]
+        places = [(row.ws, row.row_index, columns[c].header_col) for c in (selected, "特性值", "特性类别") if c in columns]
         coords = [ws.cell(r, c).coordinate for ws, r, c in places]
         cells.append(places)
         items.append(Feature(f"“{title}”!{'/'.join(coords)}", name, spec, mark, region))
@@ -221,12 +245,16 @@ def tolerance_key(value: Any) -> str:
 
 class Feature(NamedTuple):
     where: str
-    name: str
-    spec: str
-    mark: str
+    name: str | None
+    spec: str | None
+    mark: str | None
     position: str = ""
     mark_place: Place | None = None
     key_places: tuple[Place, ...] = ()
+
+    @property
+    def open_key(self) -> bool:
+        return self.name is None or self.spec is None
 
 
 class Sight(NamedTuple):
@@ -300,11 +328,17 @@ def native_at(box, words):
 
 
 def pair_keys(feature):
-    name, spec = characteristic_name(feature.name), tolerance_key(feature.spec)
+    name, spec = characteristic_name(feature.name or ""), tolerance_key(feature.spec)
     # A number or dimension repeated in the name field is not an independent name.
     if not re.search(r"[a-z一-鿿]", name) or tolerance_key(name) == spec:
         name = ""
     return (name, spec)
+
+
+def could_match(open_item: Feature, other: Feature) -> bool:
+    """A missing component leaves only keys consistent with the observed components open."""
+    name, spec = pair_keys(other)
+    return (open_item.name is None or characteristic_name(open_item.name) == name) and (open_item.spec is None or tolerance_key(open_item.spec) == spec)
 
 
 def transcription(feature):
@@ -382,7 +416,7 @@ def _pdf_signing_fields(doc: Original) -> SigningFields:
     fields = SigningFields()
     with fitz.open(doc.path) as pdf:
         for page in pdf:
-            labels = [(role, fitz.Rect(word[:4])) for word in page.get_text("words") if (role := _sign_role(word[4]))]
+            labels = [(role, fitz.Rect(word[:4])) for word in printed_words(page) if (role := _sign_role(word[4]))]
             if not labels or page.rotation:
                 continue
             boxes = [p["rect"] for p in page.get_drawings() if len(p["items"]) == 1 and p["items"][0][0] == "re"]
@@ -503,6 +537,10 @@ def row_numbers(row, columns):
     return (labelled_number if part_column(label) else parts_in)(row.value("零件"))
 
 
+def incomplete_part_rows(rows) -> bool:
+    return any(len(row_numbers(row, cols)) != 1 for _title, row, cols in rows if "零件" in cols)
+
+
 _DATE = re.compile(r"(?:19|20)\d{2}\s*[-./年]\s*\d{1,2}(?:\s*[-./月]\s*\d{1,2})?")
 
 
@@ -549,8 +587,9 @@ def written_parts(path: str, *, below: bool = False):
 
         with fitz.open(path) as document:
             for page in document:
-                for *bounds, block, _number, kind in page.get_text("blocks"):
-                    if kind != 0:
+                obscured: list[fitz.Rect] = []
+                for *bounds, block, _number, _kind in printed_text_blocks(page, obscured=obscured):
+                    if any(rect.intersects(bounds) for rect in obscured):
                         continue
                     lines = block.splitlines()
                     for n, line in enumerate(lines):
@@ -691,8 +730,9 @@ FORMATS = frozenset({".xlsx", ".xls", ".xlsm", ".pdf"})
 
 @contextmanager
 def read_feature_list(doc: Original, batch: GroupContextInput) -> Iterator[FeatureList]:
-    with open_tables(doc, LAYOUT, resources.PDF_SPECS, ("特殊特性清单",)) as tables:
-        yield FeatureList(doc, batch, tables)
+    batch = _target_batch(doc, batch)
+    with open_tables(doc, LAYOUT, resources.PDF_SPECS, ("特殊特性清单",)) as tables, closing(TableRead(doc, batch, tables)) as read:
+        yield FeatureList(doc, batch, read)
 
 
 def labelled_cells(sheet: Sheet, aliases: tuple[str, ...], *, last_row: int | None = None):
@@ -716,7 +756,7 @@ def labelled(sheet: Sheet, aliases: tuple[str, ...], *, last_row: int | None = N
 class FeatureList:
     doc: Original
     batch: GroupContextInput
-    tables: TableFacts
+    read: TableRead
     drawing_cache: dict = field(default_factory=dict)
     identity_places: list[tuple] = field(default_factory=list, init=False)
     row_id_places: list[tuple] = field(default_factory=list, init=False)
@@ -726,12 +766,16 @@ class FeatureList:
     # A stated part number as its original writes it: what is quoted; the number itself is what is compared.
     stated_written: dict[str, str] = field(default_factory=dict, init=False)
 
+    @property
+    def tables(self) -> TableFacts:
+        return self.read.facts
+
     def unreadable(self) -> str | None:
         if self.tables.scope.workbook is None:
             return "PDF原件未能读出表格"
         if pages := self.tables.unread_pages(self.doc):
             return f"原件第{'、'.join(map(str, pages))}页扫描内容未读全"
-        return None
+        return self.tables.limitation or None
 
     def drawings(self):
         """A4 is no less eligible than A0. Positive form identification excludes unrelated untyped PDFs."""
@@ -748,7 +792,7 @@ class FeatureList:
             if item.audit_id != self.doc.file_version_id and (known.get(item.audit_id) or (item.audit_id not in known and Path(str(item.file_url)).suffix.lower() == ".pdf"))
         ]
 
-    def drawing_marks(self, item):
+    def drawing_marks(self, item: AuditInput) -> tuple[list[Feature], list[str], tuple[tuple[EvidenceSource, ReadFailure], ...]]:
         """Return only physically located, consistent observations. An incomplete page is not negative evidence.
 
         Tiles are read one at a time: the execution's model gateway answers one request at a time and a request's wait
@@ -764,7 +808,7 @@ class FeatureList:
                 if page_scanned(page) or page.rotation:
                     pending.append(f"{docname} p{p}未读取（无可用文字层/扫描页，或页面坐标未核实）")
                     continue
-                words[p] = page.get_text("words")
+                words[p] = printed_words(page)
                 nc, nr = max(1, round(page.rect.width / 850)), max(1, round(page.rect.height / 800))
                 w, h = page.rect.width / nc, page.rect.height / nr
                 pad = 0.06 * max(w, h)
@@ -775,15 +819,21 @@ class FeatureList:
                         for k in (1, 2):
                             jobs.append((p, r * nc + c + 1, k, box, image))
 
-        errors = 0
+        failures: dict[tuple[int, int], tuple[EvidenceSource, ReadFailure]] = {}
         for p, tile, reading, box, image in jobs:
             at = f"{docname} p{p}块{tile}读取{reading}"
+            frame_source = visual_frame(PdfPage(page=p, region=tuple(box)), version=version)
             try:
                 with ocr_observation_scope(reading):
-                    result = transcribe_field(image, _DRAWING_PROMPT, DrawingTile, at, location=PdfPage(page=p, region=tuple(box)), version=version)
-            except ReadAbort as stop:
-                errors += stop.failed
-                pending.append(f"{at}未取得转写：{stop.message}")
+                    result = read_detail(image, _DRAWING_PROMPT, DrawingTile, frame_source)
+            except (ReadAbort, ModelUnavailable, VisualFactsUnavailable) as exc:
+                if not read_failure(exc).unread:
+                    raise
+                pending.append(f"{at}未取得可核实的图像转写")
+                continue
+            if isinstance(result, ReadFailure):
+                failures[p, tile] = frame_source, result
+                self.tables.reads.include((frame_source,))
                 continue
             if not result.complete:
                 pending.append(f"{at}覆盖未核全")
@@ -804,9 +854,7 @@ class FeatureList:
                         located = False
                     native = bool(f.name and f.spec and agrees and native_spec in {tolerance_key(f.spec), tolerance_key(f.name + f.spec)} and characteristic_name(f.name) in native_spec)
                 sights.append(Sight(p, b, tile, reading, f, frame, native, located))
-        if jobs and errors == len(jobs):
-            raise ReadAbort.failure("图纸原件转写请求均失败，尚未取得业务结论。")
-        groups = []
+        groups: list[list[Sight]] = []
         for s in sights:
             overlaps = [g for g in groups if g[0].page == s.page and any(same_box(t.bbox, s.bbox) for t in g)]
             group = [s]
@@ -848,11 +896,11 @@ class FeatureList:
                 self.tables.reads.include((point,))
             if stable:
                 mark = evidence_source(version, {"kind": "pdf_region", "page": first.page, "bbox": list(first.bbox), "coordinate_system": "pdf_points_unrotated"}, first.feature.mark, visual=True)
-                frame = evidence_source(version, {"kind": "pdf_region", "page": first.page, "bbox": list(first.frame), "coordinate_system": "pdf_points_unrotated"}, "", visual=True)
-                confirmed.append(first.feature._replace(mark_place=Place.at(first.feature.where, mark), key_places=(Place.at(first.feature.where, frame),)))
-            else:
+                label = evidence_source(version, {"kind": "pdf_region", "page": first.page, "bbox": list(first.frame), "coordinate_system": "pdf_points_unrotated"}, "", visual=True)
+                confirmed.append(first.feature._replace(mark_place=Place.at(first.feature.where, mark), key_places=(Place.at(first.feature.where, label),)))
+            elif not (len(group) == 1 and first.located and (first.page, first.tile) in failures):
                 pending.append(f"{first.feature.where} 同一标记的位置、名称、规格或类别未稳定读实（块/轮{passes}）")
-        return confirmed, pending
+        return confirmed, pending, tuple(failures.values())
 
     def pgqp_rows(self, ctx, sheet, plan):
         section = required_section(sheet, "重要特性区")
@@ -862,20 +910,13 @@ class FeatureList:
             return [], [f"PGQP1“{original_name(plan)}”重要特性表未定位"]
         for row in section.rows_from(cols):
             source = f"PGQP1“{original_name(plan)}”{sheet.title}!{row.row_index}"
-            name, mark = str(row.value("特性项目") or "").strip(), str(row.value("特殊特性") or "").strip()
+            name, mark = _feature_value(self.read, row, "特性项目"), _feature_value(self.read, row, "特殊特性")
             if normalized(name) in {"items/项目", "项目", "items"}:
                 continue
-            if not name and not mark:
+            if name == mark == "":
                 continue
-            if not valid_mark(mark):
-                pending.append(f"{source}未读实该行的分类符号（原值“{mark}”），不作已配对项")
-                continue
-            spec = str(row.value("规格公差") or "").strip() if "规格公差" in cols else ""
-            pos = str(row.value("位置") or "").strip() if "位置" in cols else ""
-            if not spec and "规格公差" not in cols:
-                # No located field does not establish that the original has no specification (e.g. embedded graphic).
-                pending.append(f"{source}“{name}”类别“{mark}”已读，独立的规格公差值未定位，未按名称单键配对")
-                continue
+            spec = _feature_value(self.read, row, "规格公差")
+            pos = _feature_value(self.read, row, "位置") if "位置" in cols else ""
             places = [cols[c].header_col for c in ("特性项目", "规格公差", "特殊特性", "位置") if c in cols]
             coords = [row.ws.cell(row.row_index, col).coordinate for col in places]
             source = f"PGQP1“{original_name(plan)}”{sheet.title}!{'/'.join(coords)}"
@@ -883,11 +924,11 @@ class FeatureList:
                 for col in places:
                     self.tables.cite(row.ws, row.row_index, col)
             keys = tuple(Place.of(source, row.ws, row.row_index, cols[key].header_col) for key in ("特性项目", "规格公差", "位置") if key in cols)
-            result.append(Feature(source, name, spec, mark, pos, Place.of(source, row.ws, row.row_index, cols["特殊特性"].header_col), keys))
+            result.append(Feature(source, name, spec, mark if valid_mark(mark) else None, pos or "", Place.of(source, row.ws, row.row_index, cols["特殊特性"].header_col), keys))
         return result, pending
 
     def peers(self, kind: str):
-        items = self.batch.get_files_by_type(kind)
+        items = self.batch.by_doc_type.get(kind, ())
         return [item for item in items if item.audit_id != self.doc.file_version_id]
 
     def header_parts(self, ctx, *, places=None):
@@ -1146,7 +1187,7 @@ class FeatureList:
                 raise unable(f"{reason}，尚不能确定本件号，需人工复核。")
             raise unable(f"{how}，尚不能按本件号过滤行范围，需人工复核。")
         rows = list_rows(ctx)
-        if any(len(row_numbers(row, cols)) != 1 for _title, row, cols in rows if "零件" in cols):
+        if incomplete_part_rows(rows):
             raise unable(f"按本件号{part}过滤时，有行的件号为空或不能唯一读取，范围尚不完整，交人工复核。")
         kept = [(title, row, columns) for title, row, columns in rows if "零件" not in columns or row_numbers(row, columns) == {part}]
         scope = f"按本件号{part}过滤（本件号取自{how}），参与判定{len(kept)}行"

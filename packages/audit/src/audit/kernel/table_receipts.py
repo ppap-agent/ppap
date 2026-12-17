@@ -15,6 +15,7 @@ from audit.proofs import (
     Met,
     NotApplicable,
     PointOutcome,
+    ReadFailure,
     ReadScope,
     RelationCheckpoint,
     RelationCriterion,
@@ -87,7 +88,7 @@ def finish_table(tables: TableFacts, proof: ClauseProof, *, priority: str | None
     if tables._transcribed:
         proof = _transcription_proof(tables, proof)
         notes = [f"{tables._where(version)}第{page_span(tables._readable[version][1].pages)}页是扫描页，内容由机器转写，请对照原件核实。" for version in tables._transcribed]
-        proof = proof.model_copy(update={"notes": (*proof.notes, *notes)})
+        proof = proof.model_copy(update={"notes": (*proof.notes, *notes), "reconciled_scans": tables.reconciled_scans()})
         diagnostics.extend(EvidenceDiagnostic(code="scanned_page_transcribed", stage="visual", severity="info", message=text, blocks_pass=False) for text in notes)
     prepared = evidence.model_copy(
         update={
@@ -116,7 +117,7 @@ def supply_defects(read: TableRead) -> tuple[SupplyDefect, ...]:
                 document=document,
                 part_number=part,
                 found_part_number=value,
-                sources=(source,),
+                sources=(source, *observation.part_sources),
             )
         if defect not in found:
             found.append(defect)
@@ -216,8 +217,9 @@ def observed_conflict(
     return observed_defect(point_id, requirement, observation, quote, (left_source, right_source, *extra))
 
 
-def table_gap(point_id: str, label: str, reason: str, sources: Iterable[EvidenceSource | None] = ()) -> Undetermined:
-    return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=tuple(dict.fromkeys(source for source in sources if source is not None))))
+def table_gap(point_id: str, label: str, reason: str, sources: Iterable[EvidenceSource | None] = (), *, failure: ReadFailure | None = None) -> Undetermined:
+    locations = tuple(dict.fromkeys(source for source in sources if source is not None))
+    return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=locations, failure=failure))
 
 
 def table_proof(

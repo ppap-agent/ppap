@@ -48,5 +48,5 @@ DOCUMENT = (
 # The product audit list (5. Product Audit Requirements/产品审核要求) shares its "Items/项目 |
 # Content discription/内容描述" heading with 3. Special requirements, so it is found by its title.
 PRODUCT_AUDIT_TITLE = ("Product Audit Requirements", "产品审核要求")
-PRODUCT_AUDIT_ITEM = ("Items/项目",)
-PRODUCT_AUDIT_CONTENT = ("Content discription/内容描述",)
+PRODUCT_AUDIT_ITEM = ("Items/项目", "项目", "Items")
+PRODUCT_AUDIT_CONTENT = ("Content discription/内容描述", "内容描述", "Content description", "Content description/内容描述", "Technical requests/技术要求", "技术要求")

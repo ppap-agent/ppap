@@ -14,8 +14,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 from audit.checker_lib.nio.cross_file_extractors import (
     normalize_text,
     operation_number_key,
-    part_numbers_compatible,
-    read_part_number_keys,
+    part_number_fields,
 )
 from audit.checker_lib.nio.proof_shard_c import (
     BLANKS,
@@ -32,6 +31,7 @@ from audit.checker_lib.nio.proof_shard_c import (
     flow_sheet,
     normalize_key,
     pfmea_sheet,
+    printed_sheets,
     scl_sheet,
     span,
     workbook,
@@ -39,7 +39,7 @@ from audit.checker_lib.nio.proof_shard_c import (
 from audit.clauses import PreparedProof
 from audit.contracts import GroupContextInput
 from audit.kinds import PpapDocumentType
-from audit.models import EvidenceSource, FileSpan
+from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan
 from audit.proofs import ClauseProof, Met, OperationCoverage, PointOutcome, ReadScope, RelationCheckpoint, SupplyDefect, TargetCheckpoint, Violated, part_identity_criterion
 from audit.tools.audit_ir import Read
 from audit.tools.carrier_proofs import (
@@ -57,8 +57,9 @@ from audit.tools.carrier_proofs import (
     violated_non_empty,
     violated_scope,
 )
+from audit.tools.compare import part_number_field, part_number_in_excerpt
 from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, MissingTableHeader, header_failure
-from audit.tools.part_consensus import has_batch_part_consensus, worksheet_part_keys
+from audit.tools.part_consensus import has_batch_part_consensus, part_consensus_key, worksheet_part_keys
 
 
 @dataclass(frozen=True)
@@ -156,7 +157,10 @@ def cross_witnesses(*tables: Rows) -> tuple[EvidenceSource, ...]:
 
 
 def named_sheets(carrier: CarrierWorkbook, *, include: Sequence[str], exclude: Sequence[str] = (), visible: bool = True) -> tuple[tuple[Worksheet, ...], ReadScope]:
-    selected, _ = carrier.select_sheets(include=include, exclude=exclude)
+    if carrier.source_format == "pdf":
+        selected = printed_sheets(carrier, include)
+    else:
+        selected, _ = carrier.select_sheets(include=include, exclude=exclude)
     sheets = tuple(sheet for sheet in selected if not visible or sheet.sheet_state == "visible")
     locations = tuple(span(carrier, sheet) for sheet in (sheets or tuple(workbook(carrier).worksheets)))
     return sheets, _original_scope(*locations)
@@ -294,6 +298,12 @@ class Proof:
     def gap(self, reason: str, *sources: EvidenceSource) -> None:
         self.outcomes.append(undetermined_unread(self.carrier, point_id=unique_point_id(self.points, "unread"), scope_label=self.requirement, reason=reason, sources=sources))
 
+    def missing_sheet(self, carrier: CarrierWorkbook, observation: str, *sources: EvidenceSource) -> None:
+        if carrier.source_format == "pdf":
+            self.gap("原页未能定位所需表格，无法确认缺表", *(sources or (file_source(carrier),)))
+        else:
+            self.miss(observation, *(sources or (file_source(carrier),)))
+
     def miss(self, observation: str, *sources: EvidenceSource, scope: ReadScope | None = None, requirement: str | None = None) -> None:
         self.outcomes.append(
             violated_scope(
@@ -377,55 +387,67 @@ def part_identity(
 
     def read(
         carrier: CarrierWorkbook, sheets: Sequence[Worksheet], header_end: int | None = None
-    ) -> tuple[list[str], dict[str, set[str]], dict[str, tuple[str, EvidenceSource]], tuple[EvidenceSource, ...]]:
-        keys: list[str] = []
-        levels: dict[str, set[str]] = {}
+    ) -> tuple[dict[str, tuple[str, EvidenceSource]] | None, dict[str, set[str]], tuple[EvidenceSource, ...]]:
         readings: dict[str, tuple[str, EvidenceSource]] = {}
+        levels: dict[str, set[str]] = {}
         sources: list[EvidenceSource] = []
-
-        def note(chosen: str, row: int, column: int, key: str, token: str) -> None:
-            source = cell(carrier, workbook(carrier)[chosen], row, column).source
-            readings.setdefault(key, (token, source))
-            sources.append(source)
-
-        def level(part: str, version: str) -> None:
-            levels.setdefault(part, set()).add(version)
-
+        ambiguous = False
         for sheet in sheets:
-            if sheet.sheet_state == "visible":
-                keys.extend(read_part_number_keys(sheet, note, level, header_end=header_end))
-        return keys, levels, readings, tuple(dict.fromkeys(sources))
+            if sheet.sheet_state != "visible":
+                continue
+            for entry in part_number_fields(sheet, header_end=header_end):
+                source = cell(carrier, sheet, entry.row, entry.column).source
+                sources.append(source)
+                if entry.level_header and isinstance(source.locator, ExcelCell):
+                    heading = cell(carrier, sheet, *entry.level_header).source
+                    if isinstance(heading.locator, ExcelCell):
+                        area = ExcelRange(sheet=sheet.title, start=heading.locator.cell, end=source.locator.cell)
+                        excerpt = part_number_field(area, f"{heading.excerpt}\0{source.excerpt}")
+                        if excerpt and len(excerpt) <= 500:
+                            sources.append(EvidenceSource(file_version_id=carrier.file_version_id, kind="structure", locator=area, excerpt=excerpt))
+                if not entry.numbers:
+                    ambiguous = True
+                for token in entry.numbers:
+                    key = part_consensus_key(token)
+                    readings.setdefault(key, (token, source))
+                    if entry.change_level:
+                        levels.setdefault(key, set()).add(part_consensus_key(entry.change_level))
+        return None if ambiguous else readings, levels, tuple(dict.fromkeys(sources))
 
-    left, left_levels, left_readings, left_sources = read(proof.carrier, left_sheets, left_header_end)
-    if not left and left_cover is not None:
-        left, left_levels, left_readings, left_sources = read(proof.carrier, (left_cover,))
-    right, right_levels, right_readings, right_sources = read(ref_carrier, right_sheets)
+    left, left_levels, left_sources = read(proof.carrier, left_sheets, left_header_end)
+    if not left_sources and left_cover is not None:
+        left, left_levels, left_sources = read(proof.carrier, (left_cover,))
+    right, right_levels, right_sources = read(ref_carrier, right_sheets)
     peer_id = ref_carrier.file_version_id
-    if left and right and not part_numbers_compatible(left, right):
-        single_parts = len(left_readings) == len(right_readings) == 1
+    if left is None or right is None:
+        proof.gap("零件号与最新更改水平无法唯一分开，需核实两份原件的对应关系", *left_sources, *right_sources)
+        return False
+    if left and right and left.keys().isdisjoint(right):
+        single_parts = len(left) == len(right) == 1
         if single_parts and peer_doc_type == PpapDocumentType.PROCESS_SPECIAL_CHARACTERISTIC_LIST:
             # Check the entire part column before treating a list as a single part.
             single_parts = all(len(worksheet_part_keys(sheet)) <= 1 for sheet in right_sheets)
         if peer_doc_type is not None and single_parts:
             peer_doc_name = peer_doc_type.get_type_name()
-            left_raw, left_src = left_readings[left[0]]
-            right_raw, right_src = right_readings[right[0]]
+            ((left_raw, left_src),) = left.values()
+            ((right_raw, right_src),) = right.values()
             own_version = proof.carrier.file_version_id
+            if not all(any(part_number_in_excerpt(raw, s.excerpt) for s in sites) for raw, sites in ((left_raw, left_sources), (right_raw, right_sources))):
+                proof.gap("未能在关联原件中分别核实完整零件号，无法判定件号是否相同", *left_sources, *right_sources)
+                return False
             if has_batch_part_consensus(batch, own_version=own_version, own_part=left_raw, peer_version=peer_id, peer_part=right_raw):
-                point_id = f"wrong-document:{peer_doc_name}:{peer_id}"
                 candidate = SupplyDefect(
-                    point_id=point_id,
+                    point_id=unique_point_id(proof.points, f"wrong-document:{peer_doc_name}:{peer_id}"),
                     merge_scope="batch",
                     mode="wrong_part",
                     document=peer_doc_name,
                     part_number=left_raw,
                     found_part_number=right_raw,
                     checked_versions=tuple(sorted({own_version, *(batch.by_audit_id if batch else ())})),
-                    sources=(right_src,),
+                    sources=(*left_sources, *right_sources),
                 )
-                if candidate.identifies_part(right_src.excerpt):
-                    proof.outcomes.append(Violated(defect=candidate.model_copy(update={"point_id": unique_point_id(proof.points, point_id)})))
-                    return False
+                proof.outcomes.append(Violated(defect=candidate))
+                return False
             if target_role and all("".join(raw.split()) in "".join(source.excerpt.split()) for raw, source in ((left_raw, left_src), (right_raw, right_src))):
                 criterion = part_identity_criterion(target_role, peer_doc_name)
                 checkpoint = criterion.checkpoint(unique_point_id(proof.points, f"part-mismatch:{peer_id}"), "零件号", left=Read(left_raw, left_src), right=Read(right_raw, right_src))
@@ -492,9 +514,9 @@ def operation_tables(carrier: CarrierWorkbook, batch: GroupContextInput, rule: s
         flow_ws = flow_sheet(reference)
         target_ws = cp_sheet(carrier) if plan else pfmea_sheet(carrier)
         if flow_ws is None:
-            proof.miss("缺少过程流程图，请补充。过程流程图无法识别必要列结构", file_source(reference))
+            proof.missing_sheet(reference, "缺少过程流程图，请补充。过程流程图无法识别必要列结构")
         elif target_ws is None:
-            proof.miss(f"缺少{each.target}，请补充", file_source(carrier))
+            proof.missing_sheet(carrier, f"缺少{each.target}，请补充")
         elif not plan or part_identity(proof, reference, (target_ws,), (flow_ws,), batch=batch, target_role=each.target, peer_doc_type=FLOW):
             keys = ("operation_no", "operation_name")
             flow_columns = PFMEA_FLOW_FIELDS if each.marks else FLOW_FIELDS

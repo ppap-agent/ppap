@@ -14,6 +14,7 @@ from typing import Any, Literal
 from xml.etree import ElementTree
 
 import fitz
+from documents.files.printed import printed_blocks, printed_table, printed_text, printed_text_blocks
 from documents.original import Original
 from documents.pdf import PdfSpec
 
@@ -269,7 +270,7 @@ def title_key(label: Any) -> str | None:
     return next((field for field, names in TITLE.items() if key in names or any(key in {cn + en, en + cn} for cn in names if re.search(r"[\u3400-\u9fff]", cn) for en in names if en.isascii())), None)
 
 
-def pdf_field(lines, labels, *, numbers=False):
+def pdf_field(lines, labels, *, numbers=False, obscured=()):
     """Only an inline labelled value or a single adjacent/below value of that label; never a full-text match."""
     found = {}
     for box, text in lines:
@@ -288,7 +289,8 @@ def pdf_field(lines, labels, *, numbers=False):
             candidates = [(b, v) for b, v in candidates if re.fullmatch(r"[\w. /\-]+", v, re.ASCII) and re.search(r"\d", v)]
         if len(candidates) == 1:
             b, v = candidates[0]
-            found[tuple(b)] = (b, v)
+            if not any(mask.intersects(box | b) for mask in obscured):
+                found[tuple(b)] = (b, v)
     return list(found.values())
 
 
@@ -409,13 +411,14 @@ def title_block(read_image, page: Any, where: str, cites: list, version: str) ->
 def _page(read_image, item: Any, page: Any, cites: list) -> dict[str, Any]:
     where = f"{original_name(item)} 第{page.number + 1}页"
     # Only upright visible strings, not oblique watermarks crossing the form's cells.
+    obscured: list[fitz.Rect] = []
     lines = [
         (fitz.Rect(span["bbox"]), span["text"].strip())
-        for block in page.get_text("dict", flags=0)["blocks"]
+        for block in printed_blocks(page, obscured=obscured)
         for line in block.get("lines", [])
         if line["dir"][0] > 0.99
         for span in line["spans"]
-        if span["text"].strip() and span.get("alpha", 255)
+        if span["text"].strip()
     ]
 
     def cite(box: Any, label: str, value: str) -> None:
@@ -432,7 +435,7 @@ def _page(read_image, item: Any, page: Any, cites: list) -> dict[str, Any]:
         return {"kind": "unknown", "where": f"{where}（无可用文字层或页面已旋转，未读）"}
     # A title block in the text layer: an explicit drawing heading or a scale and sheet/version grid, with labelled fields.
     title = [(box, text) for box, text in lines if title_key(re.split("[:：]", text, maxsplit=1)[0]) != "name" or not _parts_column(box, lines)]
-    values = {field: pdf_field(title if field == "name" else lines, labels, numbers=field == "number") for field, labels in TITLE.items()}
+    values = {field: pdf_field(title if field == "name" else lines, labels, numbers=field == "number", obscured=obscured) for field, labels in TITLE.items()}
     headings = {compact(text) for _, text in lines}
     layout = bool(headings & DRAWING_TITLE or headings & {"scale", "比例"} and headings & {"版本", "version", "sheet", "页次"})
     if layout and (values["number"] or values["part_number"]) and len(values["name"]) == 1:
@@ -519,8 +522,11 @@ def stated_identity(path: str) -> dict[str, list[tuple[str, dict[str, Any]]]]:
     if suffix == ".pdf":
         with fitz.open(path) as document:
             for page in document:
-                for *bounds, block, _number, kind in page.get_text("blocks"):
-                    lines = block.splitlines() if kind == 0 else []
+                obscured: list[fitz.Rect] = []
+                for *bounds, block, _number, _kind in printed_text_blocks(page, obscured=obscured):
+                    if any(rect.intersects(bounds) for rect in obscured):
+                        continue
+                    lines = block.splitlines()
                     for n, line in enumerate(lines):
                         label, _, inline = line.replace("：", ":").partition(":")
                         following = lines[n + 1].strip() if n + 1 < len(lines) else ""
@@ -870,9 +876,9 @@ def _pdf_entries(agent, item, read_row: Callable, known=None):
         for page in doc:
             seen = False
             transcribed = agent.tables.transcribed_page(version, page.number + 1) is not None
-            if page.get_text().strip() and not any(abs(fitz.Rect(img["bbox"]) & page.rect) >= 0.8 * abs(page.rect) for img in page.get_image_info()):
+            if printed_text(page).strip() and not any(abs(fitz.Rect(img["bbox"]) & page.rect) >= 0.8 * abs(page.rect) for img in page.get_image_info()):
                 for table in page.find_tables().tables:
-                    rows = table.extract()
+                    rows = printed_table(page, table)
                     header = next((i for i, row in enumerate(rows) if is_header(row)), None)
                     if header is None:
                         continue
@@ -883,7 +889,10 @@ def _pdf_entries(agent, item, read_row: Callable, known=None):
                         agent.tables.reads.include((scope_source,))
                         agent.list_scopes.append(scope_source)
                         known.intersection_update(_list_columns(rows[header]))
+                    required = [i for i, h in enumerate(rows[header]) if (known is not None and serial_label(h)) or _flow_header(h) or _is_column(h, (*_MATERIAL, *_OPERATION, *_SOURCE))]
                     for i in range(header + 1, len(rows)):
+                        if any(table.rows[i].cells[j] and rows[i][j] is None for j in required):
+                            raise unable(f"{original_name(item)}第{page.number + 1}页表格第{i + 1}行的追溯字段被遮挡，无法核实。")
                         cells = [(h, val.strip()) for h, val in zip(rows[header], rows[i], strict=True) if h and val and val.strip()]
                         if known is not None and not any(serial_label(h) for h, _ in cells):
                             if any(_labels(h, (*_MATERIAL, *_OPERATION)) for h, _ in cells):
@@ -912,8 +921,9 @@ def flow_text_absent(item: Any) -> bool:
     if Path(str(item.file_url)).suffix.lower() != ".pdf":
         return False
     with fitz.open(str(item.file_url)) as doc:
-        pages = [page.get_text() for page in doc]
-    if not pages or any(not text.strip() for text in pages):
+        obscured: list[fitz.Rect] = []
+        pages = [printed_text(page, obscured=obscured) for page in doc]
+    if obscured or not pages or any(not text.strip() for text in pages):
         return False
     return not any(re.search(r"流程|flow", text, re.I) for text in pages)
 
@@ -995,7 +1005,7 @@ class MaterialList:
             number, bounds = area
             with fitz.open(self.doc.path) as pdf:
                 page = pdf[number - 1]
-                for block in page.get_text("dict", clip=fitz.Rect(bounds), flags=0)["blocks"]:
+                for block in printed_blocks(page, bounds):
                     for line in block.get("lines", ()):
                         printed = "".join(span["text"] for span in line["spans"]).strip()
                         label = re.split(r"[:：]", printed, maxsplit=1)[0]
@@ -1134,34 +1144,22 @@ class MaterialList:
             return found or [{"kind": "unknown", "where": original_name(item)}]
         return [{"kind": "unknown", "where": original_name(item)}]
 
-    def flow_part(self, ctx, item) -> str | None:
-        """The part number a workbook flow chart's own header writes (“Part Number 零件号：”), or None if not one clear value."""
+    def flow_parts(self, ctx, item) -> tuple[EvidenceSource, ...]:
+        """Cite every labelled value, including blanks. A later field cannot fill a blank number."""
         if Path(str(item.file_url)).suffix.lower() not in {".xls", ".xlsx", ".xlsm"}:
-            return None
-        from audit.checker_lib.uaes.identity import labelled_number
-
-        found: dict[str, tuple[Sheet, int, int]] = {}
+            return ()
+        found = []
         with self.tables.reading(item, drawing_for_materials.PDF_SPECS):
             for ws in ctx.workbook.worksheets:
                 sheet = Sheet(ctx, ws)
                 rows, cols = sheet_extent(sheet)
-                for cell in sheet.scan_non_empty(row_min=1, row_max=min(rows, 15), col_min=1, col_max=cols):
+                for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=cols):
                     label = re.sub(r"[\W_]+", "", cell_text(cell))
-                    if label not in {"零件号", "partnumber零件号", "零件号partnumber", "partno零件号", "零件号partno"}:
+                    if label not in {"零件号", "partnumber", "partno", "partnumber零件号", "零件号partnumber", "partno零件号", "零件号partno"}:
                         continue
                     merged = ctx.ops.get_detailed_merge_info(ws, cell.row_index, cell.col_index)
-                    beside = sheet.scan_non_empty(row_min=cell.row_index, row_max=cell.row_index, col_min=(merged.max_col if merged else cell.col_index) + 1, col_max=cols)
-                    raw = str(ws.cell(cell.row_index, beside[0].col_index).value) if beside else ""
-                    if not placeholder(raw) and not re.search("[:：]", raw):
-                        values = labelled_number(raw)
-                        if len(values) != 1:
-                            return None
-                        found.setdefault(next(iter(values)), (sheet, cell.row_index, beside[0].col_index))
-            if len(found) != 1:
-                return None
-            ((value, (sheet, row, col)),) = found.items()
-            self.tables.cite(sheet, row, col)
-        return value
+                    found.append(self.tables.cite(sheet, cell.row_index, (merged.max_col if merged else cell.col_index) + 1))
+        return tuple(found)
 
     def flow_entries(self, ctx, item):
         if Path(str(item.file_url)).suffix.lower() == ".pdf":

@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from audit.proofs import Checkpoint, ImageReading, OpticalField, TableHeader, TextReading
+    from audit.models import EvidenceSource
+    from audit.proofs import Checkpoint, ImageReading, OpticalField, TableHeader, TableSearch, TextReading
     from audit.tools.scan_transcription import Manifest
 
 
@@ -29,9 +30,12 @@ class ClauseExecution:
     # Only a Deep read may acquire additional frames after replaying the original observations.
     inspect_gaps: bool = False
     collect_images: bool = False
+    table_search: TableSearch | None = None
     table_headers: list[TableHeader] = field(default_factory=list)
     image_readings: list[ImageReading] = field(default_factory=list)
     text_readings: list[TextReading] = field(default_factory=list)
+    # The current worker's verified addresses, for the idle deadline only.
+    panel_progress: tuple[tuple[EvidenceSource, int, int], ...] = ()
     scans: dict[str, tuple[str, Manifest]] = field(default_factory=dict)
     resources: ExitStack = field(default_factory=ExitStack)
 

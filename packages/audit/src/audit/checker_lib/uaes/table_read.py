@@ -31,6 +31,7 @@ class MissingDocument:
 class DocumentPart:
     document: str
     part: str
+    part_sources: tuple[EvidenceSource, ...]
     actual: str
     source: EvidenceSource
 
@@ -108,8 +109,8 @@ class TableRead:
     def need(self, document: str, *, part: str | None = None) -> None:
         self.documents.append(MissingDocument(document, part))
 
-    def wrong_documents(self, document: str, part: str, found: Iterable[tuple[str, EvidenceSource]]) -> None:
-        self.documents.extend(DocumentPart(document, part, value, source) for value, source in found)
+    def wrong_documents(self, document: str, part: str, part_sources: tuple[EvidenceSource, ...], found: Iterable[tuple[str, EvidenceSource]]) -> None:
+        self.documents.extend(DocumentPart(document, part, part_sources, value, source) for value, source in found)
 
     def searched_sources(self) -> tuple[EvidenceSource, ...]:
         """What this read cited, with the page receipts of every table conversion it relied on (its own file and each related one)."""

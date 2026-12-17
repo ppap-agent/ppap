@@ -121,6 +121,54 @@ def test_resource_alternatives_apply_to_the_whole_sheet_not_one_row_at_a_time(tm
     assert clause_1(source).status == "PASS"
 
 
+@pytest.mark.parametrize(
+    ("step", "first_action", "second_action", "first", "child", "expected", "count"),
+    [
+        ("3.卷绕", "设备点检", "上料", "卷绕机", None, "PASS", 1),
+        ("3.卷绕", "设备点检", "上料", None, "卷绕机", "NG", 1),
+        ("3.手工包装", "人工目视检查", "自动清洗", "/", None, "NG", 1),
+        ("3-1", "安装模具", "冲压", "电动叉车", None, "NG", 2),
+    ],
+)
+def test_resource_inheritance_needs_one_named_step(tmp_path, step, first_action, second_action, first, child, expected, count):
+    from audit.checkers.uaes.U08.checker import clause_1
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "控制计划"
+    sheet.append(("工序号", "过程名称操作描述", "设备/工装", "评价/测量技术"))
+    sheet.append((step, first_action, first, "目视"))
+    sheet.append((None, second_action, child, "量规"))
+    sheet.merge_cells("A2:A3")
+    source = tmp_path / "控制计划.xlsx"
+    book.save(source)
+    item = clause_1(source)
+    assert item.status == expected and item.proof.scope.total == count
+    sites = {s.locator.cell for s in item.proof.cited_sources() if s.locator.kind == "xlsx_cell"}
+    assert ({"A2", "C2"} if count == 1 else {"B3", "C3"}) <= sites
+
+
+def test_distinct_operations_survive_shared_name_and_repeated_number_on_another_sheet(tmp_path):
+    from audit.checkers.uaes.U08.checker import clause_1
+
+    book = Workbook()
+    book.active.title = "控制计划"
+    book.create_sheet("续页控制计划")
+    for sheet in book:
+        sheet.append(("工序号", "工序名称/操作描述", "设备/工装", "评价/测量技术"))
+        sheet.append(("10", "冲压", "冲床", "量规"))
+        sheet.append((0, None, "冲床", "量规"))
+        sheet.merge_cells("B2:B3")
+    book.active.append(("20.清洗", None, None, "目视"))
+    book.worksheets[1]["C3"] = None
+    source = tmp_path / "控制计划.xlsx"
+    book.save(source)
+    item = clause_1(source)
+    assert item.status == "NG" and item.proof.scope.total == 5
+    sites = {(s.locator.sheet, s.locator.cell) for s in item.proof.cited_sources() if s.locator.kind == "xlsx_cell"}
+    assert {("续页控制计划", cell) for cell in ("A3", "B2", "C3")} | {("控制计划", "A4"), ("控制计划", "C4")} <= sites
+
+
 def test_match_keys_share_one_record_not_an_independent_union_of_cells():
     from audit.tools.relations import matching_rows
 

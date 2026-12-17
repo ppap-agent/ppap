@@ -167,12 +167,13 @@ jobs:
             node --experimental-strip-types --test tests/*.test.mjs
             uv run --locked --group e2e pytest -q tests/host_ui.py
           )
-          # Deep's Pi runner ships as source in the deep image; its type check and offline SDK test run here.
+          # Exercise the same JavaScript entrypoint as the Deep image.
           (
             cd deploy/deep
             npm ci --ignore-scripts
             npx tsc -p tsconfig.json
-            node pi-runner.ts --version
+            node build-runner.mjs
+            node dist/pi-runner.mjs --version
             node --test pi-runner.test.mjs
           )
           docker buildx bake --check

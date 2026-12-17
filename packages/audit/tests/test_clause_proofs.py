@@ -5,7 +5,7 @@ import pytest
 from audit.checker_core import PairObservation, ProofChecker, ScalarObservation, review_observations, verify_fact_answer_proof
 from audit.contracts import EvidenceSource, proof_result_fields
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion, fingerprint
-from audit.models import ExcelCell
+from audit.models import ExcelCell, ExcelRange
 from audit.proofs import (
     BlockedGap,
     BoundsCriterion,
@@ -105,6 +105,7 @@ def test_a_formula_without_a_cached_value_locates_a_gap_but_cannot_witness_a_con
     path = tmp_path / "request.xlsx"
     book = Workbook()
     book.active["A1"] = '=IF(B1="OK",1,0)'
+    book.active["B2"] = "#DIV/0!"
     book.save(path)
     book.close()
     reader = proof_text_reader({"target": path})
@@ -114,7 +115,11 @@ def test_a_formula_without_a_cached_value_locates_a_gap_but_cannot_witness_a_con
         return Undetermined(gap=UnreadGap(point_id="result", scope_label="计算结果", reason="公式没有缓存结果", sources=(site,)))
 
     assert check_proof(ClauseProof(outcomes=(gap(source),)), reader).ok
+    error = cell("#DIV/0!", address="B2")
+    assert check_proof(ClauseProof(outcomes=(gap(error),)), reader).ok
     for unsupported in (
+        ClauseProof(outcomes=(gap(cell("#REF!", address="B2")),)),
+        ClauseProof(outcomes=(gap(error), Met(witnesses=(error,), summary="计算结果合格"))),
         ClauseProof(outcomes=(gap(cell("", address="Z99")),)),
         ClauseProof(outcomes=(gap(cell("OK")),)),
         ClauseProof(outcomes=(gap(source), Met(witnesses=(source,), summary="计算结果合格"))),
@@ -476,7 +481,7 @@ def test_supply_and_conflict_require_frozen_evidence_and_source_identity(tmp_pat
     target = cell("P-01")
     ref = cell("图纸件号 P-02", version="reference")
     extra = cell("图纸版本 2", version="reference", address="B2")
-    wrong_part = SupplyDefect(point_id="supply", mode="wrong_part", document="图纸", part_number="P-01", found_part_number="P-02", sources=(ref,))
+    wrong_part = SupplyDefect(point_id="supply", mode="wrong_part", document="图纸", part_number="P-01", found_part_number="P-02", sources=(target, ref))
     assert not check_proof(violated(wrong_part)).ok
     with pytest.raises(ValidationError, match="wrong_part_requires_distinct_parts_and_source"):
         SupplyDefect(point_id="supply", mode="wrong_part", document="图纸", part_number="P-01", found_part_number=" P- 01", sources=(ref,))
@@ -485,13 +490,18 @@ def test_supply_and_conflict_require_frozen_evidence_and_source_identity(tmp_pat
 
     bound = _bind_supply(violated(wrong_part), tuple(sorted(VERSIONS)))
     assert bound.proof_points()[0].checked_versions == ("reference", "target")
-    assert bound.cited_sources() == (ref,)
+    assert bound.cited_sources() == (target, ref)
     assert check_proof(bound).ok
+    single = SupplyDefect.model_validate({**bound.proof_points()[0].model_dump(), "sources": (ref,)})
+    assert "wrong_part_source_mismatch" in check_proof(violated(single)).errors
+    forged = bound.proof_points()[0].model_copy(update={"part_number": "P-03"})
+    assert "wrong_part_source_mismatch" in check_proof(violated(forged)).errors
+    assert "wrong_part_source_mismatch" in check_proof(bound, lambda fid, _: "P-010" if fid == "target" else ref.excerpt).errors
     for original in ("图纸件号 P-020", "图纸件号 P-02-A", "图纸件号 XP-02"):
-        assert "wrong_part_source_mismatch" in check_proof(bound, lambda *_: original).errors
+        assert "wrong_part_source_mismatch" in check_proof(bound, lambda fid, _: target.excerpt if fid == "target" else original).errors
     assert wrong_part.identifies_part("图号 DWG No.：P- 02")
     assert not wrong_part.identifies_part("参考图号 DWG No.：P- 02")
-    wrong_identity = wrong_part.model_copy(update={"checked_versions": ("target", "reference"), "sources": (cell("图纸件号 P-02"),)})
+    wrong_identity = wrong_part.model_copy(update={"checked_versions": ("target", "reference"), "sources": (cell("图纸件号 P-02"), cell("P-01", version="reference"))})
     assert check_proof(violated(wrong_identity)).errors == ("wrong_part_source_mismatch",)
 
     disagreement = ConflictDefect(
@@ -502,6 +512,25 @@ def test_supply_and_conflict_require_frozen_evidence_and_source_identity(tmp_pat
     assert check_proof(violated(disagreement.model_copy(update={"right_value": "P-03"}))).errors == ("conflict_excerpt_mismatch",)
     with pytest.raises(ValidationError, match="conflict_requires_distinct_locations"):
         ConflictDefect.model_validate({**disagreement.model_dump(), "right_source": target})
+
+
+@pytest.mark.parametrize(
+    ("cells", "end", "accepted"),
+    [
+        (("零件号/最新更改水平：", "P-01/A"), "B1", True),
+        (("零件号", "P-01/A"), "B1", False),
+        (("客户零件号 Customer Part Number：", "P-", "01"), "C1", True),
+        (("客户零件号", "P-01", "供应商件号", "P-02"), "D1", False),
+        (("客户零件号", "P-", "", "01"), "B2", False),
+    ],
+)
+def test_replacement_uses_the_entire_declared_part_field(cells, end, accepted):
+    original = "\0".join(cells)
+    own = EvidenceSource(file_version_id="target", kind="structure", locator=ExcelRange(sheet="Sheet", start="A1", end=end), excerpt=" ".join(cells))
+    other = cell("P-02", version="reference")
+    point = SupplyDefect(point_id="part", mode="wrong_part", document="图纸", part_number="P-01", found_part_number="P-02", checked_versions=tuple(VERSIONS), sources=(own, other))
+    result = check_proof(violated(point), lambda fid, _: original if fid == "target" else other.excerpt)
+    assert result.ok is accepted
 
 
 @pytest.mark.parametrize("has_checkpoint", [True, False])
@@ -946,7 +975,9 @@ def test_pdf_page_proof_reads_only_the_cited_page(tmp_path, monkeypatch):
     path = tmp_path / "report.pdf"
     with pymupdf.open() as pdf:
         pdf.new_page().insert_text((30, 40), "first")
-        pdf.new_page().insert_text((30, 40), "second")
+        page = pdf.new_page()
+        page.insert_text((30, 40), "second")
+        page.insert_text((30, 80), "invisible OCR", render_mode=3)
         pdf.save(path)
 
     def forbid_table_conversion(_):
@@ -957,12 +988,146 @@ def test_pdf_page_proof_reads_only_the_cited_page(tmp_path, monkeypatch):
     assert reader.locator_exists("target", PdfPage(page=2))
     assert not reader.locator_exists("target", PdfPage(page=3))
     assert reader("target", PdfPage(page=2)).strip() == "second"
+    assert reader("target", PdfPage(page=2, region=(10, 60, 240, 100))) == ""
 
     damaged = tmp_path / "damaged.pdf"
     damaged.write_bytes(b"damaged")
     reader = proof_text_reader({"target": damaged})
     assert not reader.locator_exists("target", PdfPage(page=1))
     assert reader("target", PdfPage(page=1)) is None
+
+
+def test_pdf_citation_cannot_unmask_a_value_or_read_a_suffix_as_a_new_one(tmp_path):
+    import pymupdf
+    from audit.checker_core import proof_text_reader
+    from audit.models import PdfPage
+
+    path = tmp_path / "masked.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=300, height=150)
+        page.insert_text((60, 50), "125")
+        page.draw_rect((58, 37, 66, 55), fill=(0, 0, 0))
+        page.insert_text((60, 90), "10")
+        page.draw_rect((58, 77, 86, 95), fill=(0, 0, 0))
+        page.insert_text((60, 90), "18", color=(1, 1, 1))
+        page.insert_text((150, 50), "42")
+        pdf.save(path)
+    reader = proof_text_reader({"target": path})
+    assert reader("target", PdfPage(page=1, region=(66, 30, 110, 62))) == ""
+    assert reader("target", PdfPage(page=1, region=(45, 70, 110, 110))) == "18"
+    assert sorted(reader("target", PdfPage(page=1)).split()) == ["18", "42"]
+
+
+@pytest.mark.parametrize("shade", [0, 0.5, 1], ids=["black", "grey", "white"])
+def test_pdf_citation_needs_contrast_at_the_value_and_not_just_elsewhere_in_the_line(tmp_path, shade):
+    import pymupdf
+    from audit.checker_core import proof_text_reader
+    from audit.models import PdfPage
+    from documents.files.printed import PrintedPage
+
+    path = tmp_path / "contrast.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=200, height=140)
+        ink = (shade,) * 3
+        background = (0,) * 3 if shade else (1,) * 3
+        page.draw_rect((12, 12, 151, 110), color=None, fill=background)
+        page.draw_rect((19, 21, 54, 48), color=None, fill=ink)
+        page.draw_rect((19, 59, 30, 93), color=None, fill=ink)
+        page.insert_text((20, 40), "1.33    1.50", color=ink, fontsize=14)
+        page.insert_text((20, 80), "125", color=ink, fontsize=14)
+        assert page.get_pixmap(clip=pymupdf.Rect(20, 26, 53, 44)).is_unicolor
+        assert not page.get_pixmap(clip=pymupdf.Rect(61, 26, 90, 44)).is_unicolor
+        page.set_rotation(90)
+        assert PrintedPage(page).obscured
+        pdf.save(path)
+
+    reader = proof_text_reader({"target": path})
+    assert reader("target", PdfPage(page=1)).split() == ["1.50"]
+
+
+def test_pdf_opaque_ink_and_transparent_margin_do_not_have_the_same_effect(tmp_path):
+    from io import BytesIO
+
+    import pymupdf
+    from audit.checker_core import proof_text_reader
+    from audit.models import PdfPage
+    from PIL import Image, ImageDraw
+
+    path = tmp_path / "overlays.pdf"
+    layer = Image.new("RGBA", (220, 50))
+    ImageDraw.Draw(layer).rectangle((4, 4, 76, 46), fill="black")
+    image = BytesIO()
+    layer.save(image, format="PNG")
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=200, height=160)
+        for y in (40, 80, 120):
+            page.insert_text((40, y), "1.50")
+            page.insert_text((100, y), "5.18")
+        page.insert_image((30, 25, 140, 50), stream=image.getvalue())
+        page.draw_rect((30, 65, 68, 90), radius=0.2, fill=(0, 0, 0))
+        page.draw_line((30, 119), (68, 113), width=18)
+        page.set_rotation(90)
+        pdf.save(path)
+
+    reader = proof_text_reader({"target": path})
+    assert reader("target", PdfPage(page=1)).split() == ["5.18"] * 3
+
+
+@pytest.mark.parametrize("layer", ["outline", "cutout", "near_opaque", "translucent"])
+def test_pdf_citation_respects_the_printed_edge_and_the_clear_interior(tmp_path, layer):
+    import pymupdf
+    from audit.checker_core import proof_text_reader
+    from audit.models import PdfPage
+    from documents.files.printed import PrintedPage
+
+    path = tmp_path / "frame.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=200, height=140)
+        page.insert_text((32, 40), "1.33")
+        page.insert_text((32, 80), "1.50")
+        if layer == "outline":
+            page.draw_rect((16, 36, 90, 116), width=17)
+        elif layer == "cutout":
+            shape = page.new_shape()
+            shape.draw_rect((12, 20, 110, 120))
+            shape.draw_rect((25, 45, 95, 108))
+            shape.finish(color=None, fill=(0, 0, 0), even_odd=True)
+            shape.commit()
+        else:
+            page.draw_rect((17, 20, 90, 53), color=None, fill=(0, 0, 0), fill_opacity=0.999 if layer == "near_opaque" else 0.5)
+        hidden = page.get_pixmap(clip=pymupdf.Rect(29, 30, 58, 43)).is_unicolor
+        assert hidden == (layer != "translucent")
+        assert bool(PrintedPage(page).obscured) == hidden
+        pdf.save(path)
+
+    reader = proof_text_reader({"target": path})
+    expected = ["1.50"] if hidden else ["1.33", "1.50"]
+    assert reader("target", PdfPage(page=1)).split() == expected
+
+
+def test_pdf_print_excludes_covered_decimal_and_independent_masks_without_losing_the_gap_between_them(tmp_path):
+    import pymupdf
+    from audit.checker_core import proof_text_reader
+    from audit.models import PdfPage
+
+    path = tmp_path / "masked-parts.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=300, height=160)
+        page.insert_text((30, 60), "1.50", fontsize=20)
+        page.draw_rect((41, 56, 46.6, 62), fill=(1, 1, 1), color=None)
+        page.insert_text((165, 60), "42", color=(1, 1, 1))
+        for x, value in ((30, "10"), (80, "20"), (130, "30"), (180, "40")):
+            page.insert_text((x, 100), value)
+        group = page.new_shape()
+        group.draw_rect((26, 80, 66, 110))
+        group.draw_rect((126, 80, 166, 110))
+        group.finish(color=None, fill=(0, 0, 0))
+        group.commit()
+        page.draw_line((173, 96), (216, 96), width=24)
+        pdf.save(path)
+
+    reader = proof_text_reader({"target": path})
+    assert reader("target", PdfPage(page=1)).split() == ["20"]
 
 
 @pytest.mark.parametrize(("region", "accepted"), [((None, None, 200.01, None), True), ((9000, 9000, 9500, 9500), False), ((0, 0, 201, 200), False), ((200, 0, 200.25, 200), False)])

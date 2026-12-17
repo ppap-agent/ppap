@@ -22,7 +22,7 @@ from pydantic import ValidationError
 from agent.client import DeepError, read_frame, write_frame
 from agent.execution.activity import Activity
 from agent.execution.budget import MAX_INPUT_FILES, MAX_INPUT_TOTAL, MAX_ORIGINAL_BYTES
-from agent.execution.secure_files import OriginalFiles
+from agent.execution.secure_files import OriginalFiles, listener_path
 from agent.protocol import (
     ActivityEnvelope,
     DeepProgress,
@@ -213,12 +213,15 @@ class UnixControllerServer:
 
     def start(self) -> None:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        if Path(self.path).exists():
-            os.unlink(self.path)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.bind(self.path)
-        os.chmod(self.path, 0o660)
-        sock.listen(8)
+        try:
+            with listener_path(Path(self.path)):
+                sock.bind(self.path)
+                os.chmod(self.path, 0o660)
+                sock.listen(8)
+        except BaseException:
+            sock.close()
+            raise
         sock.settimeout(0.2)
         self._sock = sock
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -227,6 +230,8 @@ class UnixControllerServer:
             raise RuntimeError("deep_controller_not_ready")
 
     def close(self) -> None:
+        if self._sock is None:
+            return
         self._stop.set()
         with self._contexts_lock:
             for context in self._contexts:
@@ -239,15 +244,11 @@ class UnixControllerServer:
             pass
         if self._thread is not None:
             self._thread.join(timeout=2)
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
         try:
-            os.unlink(self.path)
-        except OSError:
-            pass
+            Path(self.path).unlink(missing_ok=True)
+        finally:
+            self._sock.close()
+            self._sock = None
 
     def _run(self) -> None:
         self._ready.set()

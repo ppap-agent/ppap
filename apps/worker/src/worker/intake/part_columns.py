@@ -5,6 +5,7 @@ import unicodedata
 from dataclasses import dataclass, field
 
 import fitz
+from documents.files.printed import printed_table, printed_text
 from documents.read_limits import ReadLimits
 
 _NUMBER = re.compile(r"(?:(?:零件号|零件编号|产品件号|零件代号|件号)(?:\s*part\s*(?:no\.?|number))?|part\s*(?:no\.?|number))", re.I)
@@ -79,7 +80,7 @@ def native_part_columns(content: bytes, excerpt: str) -> PartColumns:
         for page in doc:
             if remaining <= 0:
                 break
-            text = page.get_text()
+            text = printed_text(page)
             remaining -= len(text) + 1
             if not (_NUMBER.search(text) and _NAME.search(text)):
                 continue
@@ -91,5 +92,8 @@ def native_part_columns(content: bytes, excerpt: str) -> PartColumns:
                 if table.row_count * table.col_count > limits.cells:
                     parts.uncertain = True
                     continue
-                _read_table(table.extract(), parts)
+                covered: list[fitz.Rect] = []
+                _read_table(printed_table(page, table, obscured=covered), parts)
+                if covered:
+                    parts.uncertain = True
     return parts

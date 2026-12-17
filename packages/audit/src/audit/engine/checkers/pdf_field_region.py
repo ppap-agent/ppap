@@ -7,12 +7,13 @@ Field names select a clip. They do not decide PASS, NG, or UNABLE.
 from __future__ import annotations
 
 import fitz
+from documents.files.printed import PrintedPage
 
 DISPOSITION_FIELDS = frozenset({"disposition_visible", "approved_checked", "conditional_checked", "rejected_checked"})
 
 
-def _pdf_section(page, starts, stops):
-    anchors = [box for label in starts for box in page.search_for(label)]
+def _pdf_section(page, view, starts, stops):
+    anchors = [box for label in starts for box in view.search(label)]
     if not anchors:
         return page.rect
     # Translations on the same heading form one anchor. Distinct headings on
@@ -22,50 +23,51 @@ def _pdf_section(page, starts, stops):
     anchor = fitz.Rect(anchors[0])
     for box in anchors[1:]:
         anchor |= box
-    ends = [box.y0 for label in stops for box in page.search_for(label) if box.y0 > anchor.y1]
+    ends = [box.y0 for label in stops for box in view.search(label) if box.y0 > anchor.y1]
     if not ends:
         return page.rect
     return fitz.Rect(max(0, anchor.x0 - 12), max(0, anchor.y0 - 8), page.rect.x1, min(ends) - 2)
 
 
-def pdf_field_region(page, fields):
+def pdf_field_region(page, fields, *, view: PrintedPage | None = None):
     requested = set(fields or ())
     primary = page.rect
+    view = view or PrintedPage(page)
     if requested and requested.issubset({"submission_any_checked", "submission_other_present"}):
-        primary = _pdf_section(page, ("提交原因", "REASON FOR SUBMISSION"), ("提交结果", "SUBMISSION RESULTS", "供方声明", "DECLARATION"))
+        primary = _pdf_section(page, view, ("提交原因", "REASON FOR SUBMISSION"), ("提交结果", "SUBMISSION RESULTS", "供方声明", "DECLARATION"))
     elif requested and requested.issubset({"dimensional_checked", "appearance_checked", "material_functional_checked", "statistical_checked", "requirements_yes_checked"}):
-        primary = _pdf_section(page, ("提交结果", "SUBMISSION RESULTS"), ("供方声明", "DECLARATION", "解释/说明", "EXPLANATION/COMMENTS", "经授权的供方代表签字"))
+        primary = _pdf_section(page, view, ("提交结果", "SUBMISSION RESULTS"), ("供方声明", "DECLARATION", "解释/说明", "EXPLANATION/COMMENTS", "经授权的供方代表签字"))
     elif requested and requested.issubset({"approval_date", "comments_present"}):
-        anchors = page.search_for("认可情况")
+        anchors = view.search("认可情况")
         if len(anchors) == 1:
             anchor = anchors[0]
             primary = fitz.Rect(max(0, anchor.x0 - 12), max(0, anchor.y0 - 8), page.rect.x1, page.rect.y1)
     elif requested and requested.issubset({"authorized_signature_present"}):
-        anchors = page.search_for("经授权的供方代表签字")
+        anchors = view.search("经授权的供方代表签字")
         if anchors:
             anchor = anchors[0]
-            dates = [box for box in page.search_for("日期") if box.x0 > anchor.x1 and abs(box.y0 - anchor.y0) < anchor.height * 2]
+            dates = [box for box in view.search("日期") if box.x0 > anchor.x1 and abs(box.y0 - anchor.y0) < anchor.height * 2]
             right = min((box.x0 for box in dates), default=page.rect.x1)
             primary = fitz.Rect(max(0, anchor.x0 - 4), max(0, anchor.y0 - anchor.height), right, min(page.rect.y1, anchor.y1 + anchor.height * 0.6))
     elif requested and requested.issubset(DISPOSITION_FIELDS):
-        anchors = page.search_for("认可情况")
+        anchors = view.search("认可情况")
         if anchors:
             anchor = anchors[0]
             primary = fitz.Rect(max(0, anchor.x0 - 8), max(0, anchor.y0 - anchor.height * 2), page.rect.x1, min(page.rect.y1, anchor.y1 + anchor.height * 2))
     elif requested == {"authorization_company_stamp_present"}:
-        anchors = page.search_for("公司名称")
+        anchors = view.search("公司名称")
         if anchors:
             anchor = anchors[-1]
-            statements = [box.y0 for box in page.search_for("特此声明") if box.y0 < anchor.y0]
+            statements = [box.y0 for box in view.search("特此声明") if box.y0 < anchor.y0]
             top = max(statements, default=anchor.y0 - anchor.height * 12)
             primary = fitz.Rect(max(0, anchor.x0 - 12), max(0, top), page.rect.x1, page.rect.y1)
     elif requested and requested.issubset({"psw_stamp_present", "psw_stamp_ending_text"}):
-        anchors = page.search_for("公司名称")
+        anchors = view.search("公司名称")
         # Repeated labels can come from instructions, not the seal field.
         # Preserve page coverage when one complete field cannot be located.
         if len(anchors) == 1:
             anchor = anchors[0]
-            following = [box.y0 for label in ("认可情况", "仅供理想使用") for box in page.search_for(label) if box.y0 > anchor.y1]
+            following = [box.y0 for label in ("认可情况", "仅供理想使用") for box in view.search(label) if box.y0 > anchor.y1]
             bottom = min(following, default=page.rect.y1) - 2
             primary = fitz.Rect(max(0, anchor.x0 - 8), max(0, anchor.y0 - 8), page.rect.x1, bottom)
     return primary
@@ -73,15 +75,16 @@ def pdf_field_region(page, fields):
 
 def empty_signature_image_region(page: fitz.Page) -> fitz.Rect | None:
     """Prove that the labelled signature field has no graphic. Printed text is not a signature image."""
-    anchors = page.search_for("经授权的供方代表签字")
+    view = PrintedPage(page)
+    anchors = view.search("经授权的供方代表签字")
     if len(anchors) != 1:
         return None
     anchor = anchors[0]
-    stops = [box for box in page.search_for("日期") if box.x0 > anchor.x1 and abs(box.y0 - anchor.y0) < anchor.height * 2]
+    stops = [box for box in view.search("日期") if box.x0 > anchor.x1 and abs(box.y0 - anchor.y0) < anchor.height * 2]
     if not stops:
         return None
     date_box = min(stops, key=lambda box: box.x0)
-    field = pdf_field_region(page, {"authorized_signature_present"})
+    field = pdf_field_region(page, {"authorized_signature_present"}, view=view)
     # The printed cells fix the row boundary. Without a grid, absence requires the full column band.
     band = fitz.Rect(0, 0, date_box.x0, page.rect.y1)
     baseline = None
@@ -111,4 +114,4 @@ def empty_signature_image_region(page: fitz.Page) -> fitz.Rect | None:
         white = (None, (1.0,), (1.0, 1.0, 1.0))
         if drawing.get("color") not in white or drawing.get("fill") not in white:
             return None
-    return field
+    return None if any(band.intersects(box) for box in view.obscured) else field

@@ -17,6 +17,8 @@ from posixpath import dirname, join, normpath
 from typing import Any
 from xml.etree import ElementTree as ET
 
+from documents.files.printed import printed_blocks, printed_text
+
 from audit.checker_lib.uaes.tables import sheet_extent
 from audit.engine.rule_engine import RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
@@ -282,7 +284,7 @@ class FlowChart:
             import fitz
 
             with fitz.open(self.path) as document:
-                return any(page.get_image_info() or not page.get_text().strip() for page in document)
+                return any(page.get_image_info() or not printed_text(page).strip() for page in document)
         return any(not drawing.connector for drawing in self.drawings())
 
     def drawings(self) -> list[Drawing]:
@@ -318,12 +320,18 @@ class FlowChart:
             return None
         stop_label = str(stop.value()).strip().splitlines()[0]
         with fitz.open(self.path) as document:
-            pages = [page for page in document if all(_lines(page, label) for label in labels)]
-            if len(pages) != 1:
+            candidate = None
+            for page in document:
+                blocks = list(printed_blocks(page))
+                heads = [_lines(blocks, label) for label in labels]
+                if all(heads):
+                    if candidate is not None:
+                        return None
+                    candidate = page, blocks, heads
+            if not candidate:
                 return None
-            page = pages[0]
-            heads = [_lines(page, label) for label in labels]
-            stops = _lines(page, stop_label)
+            page, blocks, heads = candidate
+            stops = _lines(blocks, stop_label)
             if any(len(found) != 1 for found in heads) or not stops:
                 return None
             drawings = page.get_drawings()
@@ -341,7 +349,7 @@ class FlowChart:
             if band[1] - band[0] < 1:
                 return None
             images = [fitz.Rect(info["bbox"]) for info in page.get_image_info()]
-            spans = [span for block in page.get_text("dict")["blocks"] for line in block.get("lines", []) for span in line["spans"] if span["text"].strip()]
+            spans = [span for block in blocks for line in block["lines"] for span in line["spans"] if span["text"].strip()]
             for head in heads:
                 middle = (head[0].x0 + head[0].x1) / 2
                 covering = [rule for rule in vertical if min(rule.y1, band[1]) - max(rule.y0, band[0]) >= (band[1] - band[0]) / 2]
@@ -366,14 +374,14 @@ class FlowChart:
         return False
 
 
-def _lines(page, label: str) -> list:
+def _lines(blocks: list[dict], label: str) -> list:
     """Rectangles of the text lines that start with the label."""
     import fitz
 
     wanted = compact(label)
     found = []
-    for block in page.get_text("dict")["blocks"]:
-        for line in block.get("lines", []):
+    for block in blocks:
+        for line in block["lines"]:
             text = compact("".join(span["text"] for span in line["spans"]))
             if wanted and text.startswith(wanted):
                 found.append(fitz.Rect(line["bbox"]))

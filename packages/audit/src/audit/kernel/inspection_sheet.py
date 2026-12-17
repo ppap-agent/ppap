@@ -11,7 +11,7 @@ from audit.kernel.inspection_grid import Findings, locate_label, required_label
 from audit.kernel.inspection_proofs import InspectionBand, InspectionLayout
 from audit.kinds import PpapDocumentType
 from audit.proofs import ClauseProof, InSetExpect, InspectionRows, Met, ReadScope, ScopeDefect, SingleMark, StructuralPrerequisite, Violated
-from audit.tools.audit_ir import RawFact, Read
+from audit.tools.audit_ir import RawFact, Read, Unread
 from audit.tools.carrier_proofs import CarrierWorkbook, block_matching_scope, open_carrier_workbook
 from audit.tools.visual import boolean_visual_proof
 
@@ -87,7 +87,7 @@ def inspection_layout(carrier: CarrierWorkbook, rule: str, each: InspectionRows,
             continue
         bands.append(InspectionBand(grid.sheet, table.header, {role: col for role, (_, col) in table.columns.items()}, markers))
 
-    def native_samples(serial: object, standard: object, result: object) -> tuple[Read[str], ...]:
+    def native_samples(serial: object, standard: object, result: object) -> tuple[Read[str] | Unread, ...]:
         native = match_native(originals, serial, standard, result)
         return native.samples if native else ()
 

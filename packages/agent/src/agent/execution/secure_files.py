@@ -1,16 +1,41 @@
-"""Bounded reads with no-follow checks on every untrusted path component."""
+"""Bounded artifact reads and local execution endpoints."""
 
 from __future__ import annotations
 
 import json
 import os
+import socket
 import stat
 from collections.abc import Iterator, Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
 from agent.execution.budget import MAX_ORIGINAL_BYTES
+
+
+@contextmanager
+def listener_path(path: Path) -> Iterator[None]:
+    """Serialize bind through listen. A socket bound but not yet listening also refuses connections."""
+    import fcntl
+
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        try:
+            occupied = stat.S_ISSOCK(path.lstat().st_mode)
+        except FileNotFoundError:
+            occupied = False
+        if occupied:
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.settimeout(0.2)
+                try:
+                    probe.connect(str(path))
+                except ConnectionRefusedError:
+                    path.unlink(missing_ok=True)
+        yield
+    finally:
+        os.close(directory)
 
 
 class OriginalFiles(Mapping[str, bytes]):

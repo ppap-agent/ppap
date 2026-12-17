@@ -73,6 +73,7 @@ def test_pi_uses_scoped_grant_and_accounts_for_completed_work(tmp_path, guest):
     assert (tmp_path / "pi-home/request.json").stat().st_mode & 0o777 == 0o600
     env = process.call_args.kwargs["env"]
     assert "UNRELATED_SECRET" not in env and env["PYTHONPATH"] == "/trusted/packages"
+    assert env["MALLOC_ARENA_MAX"] == "2"
     assert env["PI_OFFLINE"] == "1" and env["PI_TELEMETRY"] == "0"
     # Pi inspects originals with the checker's own Python; the image has no system python3.
     assert env["PATH"].split(":")[0] == str(Path(sys.executable).parent)
@@ -82,7 +83,6 @@ def test_pi_uses_scoped_grant_and_accounts_for_completed_work(tmp_path, guest):
 @pytest.mark.parametrize(
     "events,returncode,detail",
     [
-        ([], 0, "pi_missing_terminal"),
         ([terminal(), terminal()], 0, "ModelProtocolError"),
         ([terminal()], 1, "ModelProtocolError"),
         ([terminal(is_error=True)], 0, "ModelProtocolError"),
@@ -90,11 +90,22 @@ def test_pi_uses_scoped_grant_and_accounts_for_completed_work(tmp_path, guest):
         *(([terminal(stop_reason=reason)], 0, f"pi_{reason}") for reason in ("length", "aborted", "error", "missing_final", "sdk_exception")),
     ],
 )
-def test_pi_rejects_missing_failed_or_invalid_completion(tmp_path, guest, events, returncode, detail):
+def test_pi_rejects_failed_or_invalid_completion(tmp_path, guest, events, returncode, detail):
     with patch("agent.execution.guest_model.subprocess.Popen", side_effect=launch(events, returncode=returncode)):
         with pytest.raises(ModelProtocolError) as failure:
             PiRunner(GRANT)._run(tmp_path, "review", 10**12, reasoning_effort="low")
     assert failure.value.detail == detail
+
+
+@pytest.mark.parametrize("returncode", [0, 7, -9])
+def test_pi_missing_terminal_keeps_process_status_and_observed_usage(tmp_path, guest, returncode):
+    event = {"type": "message_end", "message": {"role": "assistant", "usage": {"input": 10, "output": 5, "cacheRead": 3}}}
+    runner = PiRunner(GRANT)
+    with patch("agent.execution.guest_model.subprocess.Popen", side_effect=launch([event], returncode=returncode, write_output=True)):
+        with pytest.raises(ModelProtocolError) as failure:
+            runner.run(tmp_path, "review", Receipt, 10**12)
+    assert (failure.value.detail, failure.value.returncode) == ("pi_missing_terminal", returncode)
+    assert (runner.input_tokens, runner.output_tokens, runner.usage_known) == (13, 5, False)
 
 
 @pytest.mark.parametrize(("stream", "limit"), [("stdout", 16 * 1024 * 1024), ("stderr", 1024 * 1024)])
@@ -151,7 +162,7 @@ def test_each_run_gets_the_shipped_agents_file_and_skills_read_only(tmp_path):
     assert all(not path.stat().st_mode & 0o222 for path in [home / "AGENTS.md", *(home / "skills").rglob("*.md")])
 
 
-def test_pi_timeout_and_missing_terminal_preserve_streamed_turn_and_compaction_usage(tmp_path, guest):
+def test_pi_timeout_preserves_streamed_turn_and_compaction_usage(tmp_path, guest):
     import time as time_mod
 
     events = [

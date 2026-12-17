@@ -1,7 +1,6 @@
 """Scanned table pages read by the vision model into a readable copy; model answers are injected, never called."""
 
 import copy
-import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -71,10 +70,25 @@ def test_same_text_ignores_width_spacing_case_and_the_joint_between_two_language
     assert st.same_text("塞规 Pin Gauge", "塞规/Pin Gauge")
     assert st.same_text("ＧＲＲ ％", "grr%")
     assert st.same_text("φ10 (H7)", "φ10H7")
+    assert st.same_text(" １２　３ ", "12\n3")
     assert st.same_text("Xi’an", "Xi'an")
     assert not st.same_text("车间A", "车间B")
     assert not st.same_text("0.01", "0.1")
     assert not st.same_text(None, "")
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [("1\n20", "120"), ("１　０", "10"), ("1 .0", "1.0"), ("1 (2)", "12"), ("(7)", "7"), ("", "[]"), ("：", ""), ("", "■"), (None, "")],
+)
+def test_scan_agreement_preserves_separate_numbers_and_visible_marks_in_either_order(left, right):
+    for a, b in ((left, right), (right, left)):
+        assert not st.same_text(a, b)
+        first = st._Reading.model_validate(changed(r1c1=a, r1c2="　", r1c3="■"))
+        second = st._Reading.model_validate(changed(r1c1=b, r1c2="", r1c3="■"))
+        page, unreadable = st.compare(first, second)
+        assert page.tables[0][2][0] == (st.UNREADABLE, "", "■")
+        assert len(unreadable) == 1
 
 
 def test_cells_the_two_readings_disagree_on_are_written_unreadable(tmp_path):
@@ -131,7 +145,7 @@ def test_identical_values_under_disputed_headings_do_not_establish_a_score_role(
     assert headings == ("编号", st.UNREADABLE)
     grid = {(1, i): label for i, label in enumerate(headings, 1)}
     roles = {"编号": ("编号",), "严重度": ("s",), "频度": ("o",)}
-    alternatives = pair.disputed_headings(dict(enumerate(headings, 1)))
+    alternatives = st.TranscribedPage(1, pair, (), ()).disputed_headings(dict(enumerate(headings, 1)))
     assert list(header_rows(grid, roles, require=("编号",), alternatives=lambda _: alternatives)) == [(1, {"编号": 1})]
 
 
@@ -248,7 +262,7 @@ def test_inserted_column_and_row_keep_both_sides_of_the_gap_on_frozen_replay(tmp
                 text = document[0].get_text()
             assert "G-01" in text and "G-02" in text and "车间B" in text and st.UNREADABLE in text
             assert "存放处" not in text and "某车间" not in text and "A100" not in text
-            assert not rebuilt.transcribed[0].pair.disputed_headings({1: "编号", 2: st.UNREADABLE, 3: "名称", 4: "使用地点"})
+            assert not rebuilt.transcribed[0].disputed_headings({1: "编号", 2: st.UNREADABLE, 3: "名称", 4: "使用地点"})
             with open_carrier_workbook(Original("gauge", source)) as carrier:
                 assert carrier.issue.kind == "unable" and "第1页" in carrier.issue.reason
     finally:
@@ -338,6 +352,20 @@ def test_a_failed_reading_keeps_the_scan_with_a_code_not_model_text(tmp_path):
     assert manifest.failed == (st.FailedPage(1, "model_failed:RuntimeError"),)
 
 
+def test_unsent_orientation_is_a_technical_gap_on_the_original_page(tmp_path):
+    from audit.proofs import ReadFailure
+    from documents.ai import AIError
+
+    def unavailable(images, prompt, schema, name):
+        assert name == "page_orientation"
+        raise AIError("not_sent")
+
+    manifest = st.transcribe_scanned_pages(scanned_pdf(tmp_path / "scan.pdf"), tmp_path / "copy.pdf", read=unavailable)
+    (receipt,) = st.scan_observations(manifest, "gauge")
+    assert receipt.failure is ReadFailure.NOT_SENT and not receipt.facts
+    assert receipt.frames[0].locator.page == 1
+
+
 def test_heading_role_and_row_membership_do_not_require_identical_ocr_of_an_unrelated_value(tmp_path):
     from audit.kernel.tooling import confirmation_rows
     from audit.tools.carrier_proofs import CarrierWorkbook
@@ -353,7 +381,7 @@ def test_heading_role_and_row_membership_do_not_require_identical_ocr_of_an_unre
         readings.append(st._Reading.model_validate(dict(title=None, header=[], tables=[table])))
     grid = ScanGrid((10, 70, 130, 190), (10, 40, 70, 100, 130), tuple((r, c, r + 1, c + 1) for r in range(4) for c in range(3)))
     pair = st.ScanPair(rotation=0, dpis=(150, 200), readings=tuple(readings), grids=(grid,))
-    page = st.TranscribedPage(1, pair, (), ())
+    page = st.TranscribedPage(1, pair, (), ({},))
     labels = iter([["工艺类型", "零件号", "实物确认"], ["工艺类型", "供应商", "实物确认"]])
 
     def observe(**kwargs):
@@ -401,7 +429,7 @@ def test_tooling_scanned_scope_uses_common_headings_and_keeps_rows_after_an_unce
     spans = tuple((r, c, r + 1, 6 if (r, c) == (0, 4) else c + 1) for r in range(5) for c in range(6) if (r, c) != (0, 5))
     grid = ScanGrid(tuple(range(10, 371, 60)), tuple(range(10, 161, 30)), spans)
     pair = st.ScanPair(rotation=0, dpis=(150, 200), readings=tuple(readings), grids=(grid,))
-    page = st.TranscribedPage(1, pair, (), ())
+    page = st.TranscribedPage(1, pair, (), ({},))
     book = Workbook()
     sheet = book.active
     sheet.title = "模具验收报告"
@@ -444,6 +472,7 @@ def test_tooling_scanned_scope_uses_common_headings_and_keeps_rows_after_an_unce
     assert bool(result.layout) == (detail != "written")
     if detail == "timeout":
         assert run.image_readings[0].failure is ReadFailure.TIMEOUT
+        assert result.layout[0].gap.failure is ReadFailure.TIMEOUT
     replay = ClauseExecution("test", None, target="tool", supplied=FrozenObservations((), tuple(run.image_readings)), collect_images=True)
     token = active_clause.set(replay)
     try:
@@ -485,6 +514,38 @@ def test_scanned_form_requires_its_own_marks_and_complete_search_for_absence(tmp
     assert isinstance(signed.outcomes[1], Undetermined)
 
 
+@pytest.mark.parametrize(("rows", "cols"), [(2, 2), (3, 4)])
+def test_a_truncated_small_tile_is_subdivided_without_repeating_the_failed_request(tmp_path, monkeypatch, rows, cols):
+    from documents.ai import AIError
+    from documents.model_calls import current_scope
+    from documents.pdf.scan_grid import ScanGrid
+
+    source = scanned_pdf(tmp_path / "scan.pdf")
+    orient = reader(source)
+    xs, ys = tuple(range(10, 11 + cols * 60, 60)), tuple(range(10, 11 + rows * 40, 40))
+    grid = ScanGrid(xs, ys, tuple((r, c, r + 1, c + 1) for r in range(rows) for c in range(cols)))
+    monkeypatch.setattr(st, "ruled_grids", lambda *_: (grid,))
+    requests = []
+
+    def read(images, prompt, schema, name):
+        if name == "page_orientation":
+            return orient(images, prompt, schema, name)
+        indices = [int(i) for i in current_scope()["scan_cells"].split(",")]
+        requests.append((name, frozenset(indices)))
+        if len(indices) > rows * cols // 2:
+            raise AIError("token_limit")
+        if name == "scanned_grid":
+            return {"cells": [{"row": i // cols + 1, "column": i % cols + 1, "text": str(i)} for i in indices]}
+        return {"cells": [{"index": n, "text": str(i)} for n, i in enumerate(indices, 1)]}
+
+    manifest = st.transcribe_scanned_pages(source, tmp_path / "copy.pdf", read=read)
+    (page,) = manifest.transcribed
+    assert not manifest.failed and not page.pair.missed
+    assert len(requests) == len(set(requests))
+    for reading in page.pair.readings:
+        assert list(st._anchor_values((grid,), reading)) == list(map(str, range(rows * cols)))
+
+
 @pytest.mark.parametrize(("recovered", "foreign"), [(True, False), (False, False), (True, True)])
 def test_stacked_scan_preserves_each_original_slot_despite_conflicting_and_missing_tags(tmp_path, recovered, foreign):
     from audit.clause_execution import ClauseExecution, FrozenObservations, active_clause
@@ -507,12 +568,34 @@ def test_stacked_scan_preserves_each_original_slot_despite_conflicting_and_missi
         scan.save(source)
     orient = reader(source)
     requested = []
+    with fitz.open(source) as pdf:
+        grids = st.ruled_grids(pdf[0], 0, st._render(pdf, 0, 150, 0))
+        addresses = [(r + 1, c + 1) for grid in grids for r, c, *_ in grid.spans]
 
     def read(images, prompt, schema, name):
         if name == "page_orientation":
             return orient(images, prompt, schema, name)
-        size = int(re.search(r"本图共 (\d+) 格", prompt)[1])
-        if current_scope()["scan_stage"] == "reread":
+        scope = current_scope()
+        indices = [int(i) for i in scope["scan_cells"].split(",")]
+        size = len(indices)
+        if name == "scanned_grid":
+
+            def at(index, text):
+                r, c = addresses[index]
+                return {"row": r, "column": c, "text": text}
+
+            if scope["scan_stage"] == "reread":
+                requested.append(size)
+                return {"cells": [at(i, "✓") for i in indices] if recovered else []}
+            # Absolute addresses cannot move another field. An extra position
+            # is out of scope, a duplicate cannot corroborate either reading.
+            if foreign:
+                return {"cells": [*(at(i, "A") for i in indices), {"row": 100, "column": 1, "text": "shifted"}]}
+            cells = [at(i, "A") for i in reversed(indices) if i != 2]
+            if 1 in indices:
+                cells.append(at(1, "conflict"))
+            return {"cells": cells}
+        if scope["scan_stage"] == "reread":
             requested.append(size)
             return {"cells": [{"index": i, "text": "✓"} for i in range(1, size + 1)] if recovered else []}
         if foreign:
@@ -524,12 +607,24 @@ def test_stacked_scan_preserves_each_original_slot_despite_conflicting_and_missi
     manifest = st.transcribe_scanned_pages(source, output, read=read)
     (page,) = manifest.transcribed
     assert page.page == 1 and len(page.pair.grids) == 2
+    if recovered:
+        assert not page.pair.missed
+    else:
+        assert {gap.dpi for gap in page.pair.missed} == set(page.pair.dpis)
+        assert all(gap.failure is ReadFailure.INVALID_OUTPUT for gap in page.pair.missed)
+        assert all(0 not in gap.cells for gap in page.pair.missed)
     assert page.pair.grids[0].ys[-1] <= page.pair.grids[1].ys[0]
     visible, _ = st.compare(*page.pair.readings)
     assert requested
-    disputed = "✓" if recovered else st.UNREADABLE
-    original = "✓" if foreign else "A"
-    assert visible.tables[0][2][0] == (disputed, "", disputed, original, original, original)
+    disputed = "✓" if recovered and not foreign else st.UNREADABLE
+    original = st.UNREADABLE if foreign else "A"
+    row = visible.tables[0][2][0]
+    assert row[:2] == (disputed, "")
+    # A missing tag in one arrangement is not necessarily the same printed
+    # cell in the other. A repaired value still needs corroboration.
+    for column in range(2, len(row)):
+        left, right = (reading.tables[0].rows[0][column] for reading in page.pair.readings)
+        assert row[column] == (left if left is not None and left == right else st.UNREADABLE)
     assert original in visible.tables[1][2][-2]
     run = ClauseExecution("test", None, target="gauge", collect_images=True)
     token = active_clause.set(run)
@@ -759,11 +854,21 @@ def test_reordered_complete_header_pairs_are_accepted():
     assert page.header == (("编制", "甲"), ("复核", "乙"))
 
 
-@pytest.mark.parametrize(("second_part", "expected"), [("零件编号", ("F1-1234",)), ("适用范围", ())])
-def test_scanned_row_identity_requires_both_column_readings_even_with_a_page_id(tmp_path, second_part, expected):
+def scanned_plan_row(source, output, manifest):
     from audit.checker_lib.uaes.msa import MsaFacts
     from audit.contracts import AuditInput, GroupContextInput
 
+    runtime = SimpleNamespace(readable_pdf=lambda _: (str(output), manifest), convert_pdf_to_excel=lambda file, spec, doc_type: convert_pdf_to_excel_auto(file, spec=spec, doc_type=doc_type))
+    doc = Original("plan", source)
+    item = AuditInput(audit_id="plan", file_url=str(source))
+    with bind_runtime(runtime), open_tables(doc, combine(), (PER_PAGE,)) as facts:
+        rows, _ = MsaFacts(doc, GroupContextInput(by_audit_id={"plan": item}), facts).plans(facts.scope, item)
+    (row,) = rows
+    return row
+
+
+@pytest.mark.parametrize(("second_part", "expected"), [("零件编号", ("F1-1234",)), ("适用范围", ())])
+def test_scanned_row_identity_requires_both_column_readings_even_with_a_page_id(tmp_path, second_part, expected):
     def answer(columns):
         table = {"title": None, "columns": columns, "rows": [["卡尺", "长度", "F1-1234", ""]]}
         return {"title": "MSA计划表", "header": [{"label": "零件号", "value": "F1-0000"}], "tables": [table]}
@@ -774,12 +879,7 @@ def test_scanned_row_identity_requires_both_column_readings_even_with_a_page_id(
     source = scanned_pdf(tmp_path / "plan.pdf")
     output = tmp_path / "copy.pdf"
     manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings=readings))
-    runtime = SimpleNamespace(readable_pdf=lambda _: (str(output), manifest), convert_pdf_to_excel=lambda file, spec, doc_type: convert_pdf_to_excel_auto(file, spec=spec, doc_type=doc_type))
-    doc = Original("plan", source)
-    item = AuditInput(audit_id="plan", file_url=str(source))
-    with bind_runtime(runtime), open_tables(doc, combine(), (PER_PAGE,)) as facts:
-        rows, _ = MsaFacts(doc, GroupContextInput(by_audit_id={"plan": item}), facts).plans(facts.scope, item)
-    (row,) = rows
+    row = scanned_plan_row(source, output, manifest)
     assert row.values["量具名称"] == "卡尺" and row.values["特性名称"] == "长度"
     assert row.part_numbers == expected
 
@@ -789,7 +889,29 @@ def test_unreadable_data_row_cannot_borrow_the_roles_of_an_indistinguishable_hea
         return st._Reading.of({"title": None, "header": [], "tables": [{"title": None, "columns": [title], "rows": [[value]]}]})
 
     pair = st.ScanPair(rotation=0, dpis=(150, 200), readings=(reading("量具名称", "千分尺"), reading("测量工具名称", "卡尺")))
-    assert not pair.disputed_headings({1: st.UNREADABLE})
+    assert not st.TranscribedPage(1, pair, (), ()).disputed_headings({1: st.UNREADABLE})
+
+
+@pytest.mark.parametrize(("second_number", "number"), [("编号/No.", "G1"), ("零件编号", None)])
+def test_ruled_plan_below_merged_bands_binds_only_agreed_roles(tmp_path, second_number, number):
+    from documents.pdf.scan_grid import ScanGrid
+
+    def answer(headings):
+        table = dict(title=None, columns=["计划", "", "", ""], rows=[["量具信息", "", "", ""], headings, ["1", "卡尺", "G1", "长度"]])
+        return st._Reading.model_validate(dict(title=None, header=[], tables=[table]))
+
+    spans = ((0, 0, 1, 4), (1, 0, 2, 4), *((r, c, r + 1, c + 1) for r in (2, 3) for c in range(4)))
+    grid = ScanGrid((10, 70, 130, 190, 250), (10, 40, 70, 100, 130), spans)
+    first = answer(["序号", "量具名称", "编号", "检验项目"])
+    second = answer(["序号/S/N", "量具名称 Gauge Name", second_number, "特性名称"])
+    pair = st.ScanPair(rotation=0, dpis=(150, 200), readings=(first, second), grids=(grid,))
+    source = scanned_pdf(tmp_path / "plan.pdf")
+    output = tmp_path / "copy.pdf"
+    with fitz.open(source) as pdf:
+        manifest = st._draw_scans(pdf, output, {1: pair}, {}, {})
+    row = scanned_plan_row(source, output, manifest)
+    assert row.gauge == "卡尺" and row.values["特性名称"] == "长度"
+    assert row.instrument_number == number
 
 
 @pytest.mark.parametrize(
@@ -864,6 +986,99 @@ def test_page_render_failure_preserves_adjacent_scans_and_original_page_numbers(
     manifest = st.transcribe_scanned_pages(tmp_path / "batch.pdf", copy, read=read, workers=1)
     assert manifest.pages == (1, 3) and scanned_pages(copy) == [2]
     assert manifest.failed == (st.FailedPage(2, "render_failed"),)
+
+
+@pytest.mark.parametrize(("area", "rotation", "overlay"), [((50, 200, 510, 660), 0, False), ((50, 200, 370, 520), 90, False), ((0, 100, 600, 760), 0, False), ((50, 200, 510, 660), 0, True)])
+def test_native_caption_keeps_its_position_and_the_embedded_grid_needs_its_own_read(tmp_path, area, rotation, overlay):
+    from audit.clauses import scan_survey_scope
+    from documents.files.printed import printed_text
+    from documents.files.text_rows import page_scanned
+    from documents.model_calls import current_scope
+
+    source, output = tmp_path / "screenshot.pdf", tmp_path / "copy.pdf"
+    box = fitz.Rect(area)
+    with fitz.open() as pdf, fitz.open() as image:
+        grid = image.new_page(width=340, height=340)
+        for line in range(10, 331, 40):
+            grid.draw_line((10, line), (330, line))
+            grid.draw_line((line, 10), (line, 330))
+        grid.insert_text((15, 30), "42")
+        page = pdf.new_page(width=600, height=800)
+        page.insert_image(box, stream=grid.get_pixmap(dpi=150).tobytes("png"), keep_proportion=False)
+        page.insert_text((60, box.y0 - 70), "Measurements")
+        page.insert_text((60, 300), "Invisible", render_mode=3)
+        if overlay:
+            page.insert_text((60, 400), "Independent native observations " * 3, fontsize=6, fill_opacity=0.4)
+        page.set_rotation(rotation)
+        pdf.save(source)
+
+    assert scanned_pages(source) == st.unread_scan_pages(source, st.Manifest()) == [1]
+    (pending,) = scan_survey_scope(ClauseProof(outcomes=()), (), original=Original("test", source))
+    assert pending.page == 1 and not pending.recorded
+    turn = -rotation % 360
+    votes = iter(order.index(turn) + 1 for order in st.ORIENTATION_ORDERS)
+    with fitz.open(source) as pdf:
+        assert not page_scanned(pdf[0])
+        (table,) = st._page_grids(pdf[0], turn, st._render(pdf, 0, 150, turn))
+        anchors = [(r + 1, c + 1) for r, c, *_ in table.spans]
+
+    def observe(images, prompt, schema, name):
+        if name == "page_orientation":
+            return {"title": "Measurements", "upright": next(votes)}
+        answer = []
+        for index, key in enumerate(current_scope()["scan_cells"].split(","), 1):
+            r, c = anchors[int(key)]
+            address = {"row": r, "column": c} if name == "scanned_grid" else {"index": index}
+            answer.append({**address, "text": "42" if (r, c) == (2, 1) else ""})
+        return {"cells": answer}
+
+    manifest = st.transcribe_scanned_pages(source, output, read=observe, workers=1)
+    assert manifest.mixed_pages == manifest.pages == (1,)
+    with fitz.open(source) as original, fitz.open(output) as copy:
+        assert copy[0].search_for("Measurements") == original[0].search_for("Measurements")
+        assert "Invisible" not in printed_text(copy[0])
+        if overlay:
+            assert "Independent native" in printed_text(copy[0])
+        else:
+            assert "42" in printed_text(copy[0])
+        assert fitz.Rect(manifest.page(1).cell_sites(original[0], table)[2, 1].region) in box
+    assert st.unread_scan_pages(output, manifest) == ([1] if overlay else [])
+
+
+@pytest.mark.parametrize("background", [True, False])
+def test_native_table_and_its_illustration_do_not_require_a_second_table_read(tmp_path, background):
+    from audit.clauses import scan_survey_scope
+    from documents.files.printed import printed_text
+
+    source = tmp_path / "screenshot.pdf"
+    with fitz.open() as pdf, fitz.open() as image:
+        page = pdf.new_page(width=600, height=800)
+        page.insert_text((50, 110), "Measurements")
+        picture = image.new_page(width=340, height=340)
+        grid, x, y = (page, 50, 200) if background else (picture, 0, 0)
+        if background:
+            page.insert_image((50, 200, 390, 540), stream=picture.get_pixmap().tobytes("png"))
+        for line in range(10, 331, 40):
+            grid.draw_line((10 + x, y + line), (330 + x, y + line))
+            grid.draw_line((x + line, y + 10), (x + line, y + 330))
+        if not background:
+            picture.draw_line((20, 40), (320, 290))
+            page.draw_rect((40, 140, 400, 550))
+            page.draw_line((40, 190), (400, 190))
+            page.draw_line((190, 140), (190, 190))
+            page.insert_text((255, 175), "Chart")
+            page.insert_image((50, 200, 390, 540), stream=picture.get_pixmap().tobytes("png"))
+        page.insert_text((65, 230 if background else 175), "42")
+        pdf.save(source)
+
+    def unexpected(*args):
+        pytest.fail("The native form must not also be transcribed as a separate picture")
+
+    manifest = st.transcribe_scanned_pages(source, tmp_path / "copy.pdf", read=unexpected, workers=1)
+    assert not manifest.pages and not st.unread_scan_pages(source, manifest)
+    assert not scan_survey_scope(ClauseProof(outcomes=()), (), original=Original("test", source))
+    with fitz.open(source) as pdf:
+        assert "42" in printed_text(pdf[0])
 
 
 def test_native_illustration_and_numbered_scan_strips_are_distinct(tmp_path):
@@ -964,6 +1179,17 @@ def test_numbered_control_plan_requires_the_scanned_body_on_the_original_page(tm
         assert proof.status == "UNABLE" and "第1页" in proof.derive_reason()
 
 
+def test_invisible_search_layer_is_not_a_reason_to_discard_visual_evidence(tmp_path):
+    source = scanned_pdf(tmp_path / "image.pdf")
+    with fitz.open(source) as pdf:
+        pdf[0].insert_text((72, 100), "Gauge list", render_mode=3)
+        pdf.saveIncr()
+    result = {"title": "Gauge list", "header": [], "tables": []}
+    manifest = st.transcribe_scanned_pages(source, tmp_path / "copy.pdf", read=reader(source, readings={150: result, 200: result}))
+    assert not manifest.failed
+    assert manifest.page(1).visible.title == "Gauge list"
+
+
 def test_watermark_over_rotated_scan_still_requires_transcription(tmp_path):
     path = scanned_pdf(tmp_path / "source.pdf")
     with fitz.open(path) as source:
@@ -1026,4 +1252,122 @@ def test_repeated_heading_does_not_hide_other_unique_fields_on_the_same_row():
         _, columns, rows = page.tables[0]
         assert columns == ("编号", st.UNREADABLE, st.UNREADABLE, "读数")
         assert rows[0] == ("A", st.UNREADABLE, st.UNREADABLE, "10")
-        assert not pair.disputed_headings(dict(enumerate(columns, 1)))
+        assert not st.TranscribedPage(1, pair, (), ()).disputed_headings(dict(enumerate(columns, 1)))
+
+
+def test_original_addresses_survive_reordering_missing_numbers_and_explicit_nulls(tmp_path):
+    from documents.model_calls import current_scope
+
+    path = tmp_path / "panel.pdf"
+    with fitz.open() as original, fitz.open() as scan:
+        grid = original.new_page(width=420, height=420)
+        for line in range(10, 411, 40):
+            grid.draw_line((10, line), (410, line))
+            grid.draw_line((line, 10), (line, 410))
+        page = scan.new_page(width=420, height=420)
+        page.insert_image(page.rect, stream=grid.get_pixmap().tobytes("png"))
+        scan.save(path)
+    orient = reader(path)
+    retried = []
+    with fitz.open(path) as pdf:
+        (table,) = st.ruled_grids(pdf[0], 0, st._render(pdf, 0, 150, 0))
+        addresses = [(r + 1, c + 1) for r, c, *_ in table.spans]
+
+    def observe(images, prompt, schema, name):
+        if name == "page_orientation":
+            return orient(images, prompt, schema, name)
+        scope = current_scope()
+        positions = [int(x) for x in scope["scan_cells"].split(",")]
+        retry = scope["scan_stage"] == "reread"
+        if retry:
+            retried.extend(positions)
+        reply = []
+        for i, position in enumerate(positions, 1):
+            if position == 8 and not retry:
+                continue
+            r, c = addresses[position]
+            address = {"row": r, "column": c} if name == "scanned_grid" else {"index": i}
+            reply.append({**address, "text": None if position == 15 else str(position)})
+        return {"cells": list(reversed(reply))}
+
+    manifest = st.transcribe_scanned_pages(path, tmp_path / "copy.pdf", read=observe)
+    assert not manifest.failed and retried == [8, 8]
+    (page,) = manifest.transcribed
+    for data in page.pair.readings:
+        (table,) = data.tables
+        for pos, (row, column, *_) in enumerate(page.pair.grids[0].spans):
+            assert (table.rows[row - 1] if row else table.columns)[column] == (None if pos == 15 else str(pos))
+
+
+def test_scanned_gauge_ids_need_their_own_unobscured_slot_before_an_absence_finding(tmp_path):
+    from audit.checker_core import ProofChecker, proof_text_reader
+    from audit.checkers.uaes.U05.checker import clause_1
+    from audit.contracts import GroupContextInput
+    from audit.presets import preset_clause_text
+    from audit.proofs import Undetermined
+
+    source, output = tmp_path / "plan.pdf", tmp_path / "copy.pdf"
+    blank = [""] * 8
+    headings = ["序号", "零件号", "量具名称", "量具编号", "测量参数", "分析类型", "负责人", "备注"]
+    rows = [[str(i), "AB-4", "卡尺", "", "长度", "GR&R", "", ""] for i in range(1, 5)]
+    with fitz.open() as pdf, fitz.open() as panel:
+        page = panel.new_page(width=595, height=400)
+        for x in range(10, 571, 70):
+            page.draw_line((x, 20), (x, 370))
+        for y in range(20, 371, 70):
+            page.draw_line((10, y), (570, y))
+        for r, row in enumerate((headings, *rows)):
+            for c, text in enumerate(row):
+                if text:
+                    page.insert_text((12 + 70 * c, 52 + 70 * r), text, fontname="china-s", fontsize=8)
+        page.draw_line((247, 127), (254, 127), width=0.5)
+        page.draw_rect((228, 167, 281, 189), fill=(0, 0, 0))
+        page.draw_rect((227, 237, 283, 293), fill=(0, 0, 0))
+        target = pdf.new_page(width=595, height=400)
+        target.insert_image(target.rect, stream=page.get_pixmap(dpi=150).tobytes("png"))
+        pdf.save(source)
+
+    # Two identical OCR results cannot turn a dash into a blank or a mask into text.
+    rows[1][3] = "无"
+    rows[2][3] = "G-01"
+    with fitz.open(source) as pdf:
+        grids = st.ruled_grids(pdf[0], 0, st._render(pdf, 0, 150, 0))
+        table = {"title": None, "columns": blank, "rows": [headings, *rows, blank]}
+        reading = {"title": None, "header": [], "tables": [table]}
+        pair = st.ScanPair(rotation=0, dpis=(150, 200), readings=(reading, reading), grids=grids)
+        manifest = st._draw_scans(pdf, output, {1: pair}, {}, {})
+    (scan,) = manifest.transcribed
+    assert [scan.row_pair(r)[0][3] for r in range(3, 7)] == [None, None, None, ""]
+    with fitz.open(output) as copy_pdf:
+        text = "".join(copy_pdf[0].get_text().split())
+        assert text.count(st.UNREADABLE) == 3 and "G-01" not in text
+
+    group = GroupContextInput()
+    with bind_runtime(SimpleNamespace(readable_pdf=lambda _: (str(output), manifest), convert_pdf_to_excel=convert_pdf_to_excel_auto)):
+        proof = clause_1(Original("plan", source), group).proof
+    output.unlink()
+    (defect,) = [point.defect for point in proof.outcomes if isinstance(point, Violated)]
+    assert "量具编号" in defect.observation
+    assert any(isinstance(point, Undetermined) for point in proof.outcomes)
+    assert proof.image_readings[0].facts == pair.model_dump(mode="json")
+
+    def verify(candidate):
+        return ProofChecker.verify_clause_proof(
+            candidate,
+            target_version="plan",
+            allowed_versions={"plan"},
+            rule_text=preset_clause_text("UAES", "MSA:1"),
+            text_reader=proof_text_reader({"plan": source}, group=group),
+            field_criteria=clause_1.criteria_at(group.audit_at),
+        )
+
+    verified = verify(proof)
+    assert verified.ok, verified.errors
+
+    # Even a self-consistent proof from an unbound text copy cannot omit the printed grid.
+    unbound = st.ScanPair(rotation=0, dpis=pair.dpis, readings=pair.readings)
+    with fitz.open(source) as pdf:
+        manifest = st._draw_scans(pdf, output, {1: unbound}, {}, {})
+    with bind_runtime(SimpleNamespace(readable_pdf=lambda _: (str(output), manifest), convert_pdf_to_excel=convert_pdf_to_excel_auto)):
+        unchecked = clause_1(Original("plan", source), group).proof
+    assert not verify(unchecked).ok

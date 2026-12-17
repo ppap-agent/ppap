@@ -697,6 +697,23 @@ def _scan(title, *, watermark="", mixed=False, count=1, coverage=1.0):
         return result.tobytes()
 
 
+def test_searchable_ocr_must_not_supply_cover_metadata_or_displace_a_scan():
+    import fitz
+    from documents.extractors import get_extractor
+    from worker.intake import file_analysis
+
+    visible = _scan("控制计划", coverage=0.5)
+    with fitz.open(stream=visible, filetype="pdf") as pdf:
+        page = pdf[0]
+        for n in range(6):
+            page.insert_text((80, 80 + 20 * n), f"Hidden OCR part number {n}", render_mode=3)
+        searchable = pdf.tobytes()
+    text, images = file_analysis._pdf_excerpt(searchable)
+    assert not text and len(images) == 1
+    assert images == file_analysis._pdf_excerpt(visible)[1]
+    assert not get_extractor(".pdf").extract_text(searchable)
+
+
 @pytest.mark.parametrize("mixed", [False, True])
 def test_scan_previews_are_bounded_independently_of_the_native_text_budget(monkeypatch, mixed):
     from worker.intake import file_analysis

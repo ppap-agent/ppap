@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -65,6 +66,8 @@ class TitleSectionRule:
     all_of: tuple[str, ...] = ()
     restart_any_of: tuple[str, ...] = ()
     restart_all_of: tuple[str, ...] = ()
+    # Match one normalized line. A changed, explicit "instance" group starts a new form.
+    heading: re.Pattern[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -208,8 +211,8 @@ def validate_pdf_spec(spec: PdfSpec) -> None:
             raise ValueError(f"grouping.section_rules[{index}] must be TitleSectionRule")
         if not rule.label.strip():
             raise ValueError(f"grouping.section_rules[{index}].label must be non-empty")
-        if not rule.any_of and not rule.all_of:
-            raise ValueError(f"grouping.section_rules[{index}] must provide any_of or all_of")
+        if not rule.any_of and not rule.all_of and rule.heading is None:
+            raise ValueError(f"grouping.section_rules[{index}] must provide heading, any_of or all_of")
         if rule.restart_any_of and not any(token.strip() for token in rule.restart_any_of):
             raise ValueError(f"grouping.section_rules[{index}].restart_any_of must contain at least one non-empty token")
         if rule.restart_all_of and not any(token.strip() for token in rule.restart_all_of):

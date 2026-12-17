@@ -11,11 +11,23 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
 from agent.execution.gateway import grant_request, local_gateway
+
+
+def test_gateway_reclaims_an_interrupted_listener_without_displacing_its_successor():
+    with tempfile.TemporaryDirectory(prefix="gateway-", dir="/tmp") as directory:
+        path = Path(directory) / "gateway.sock"
+        with socket.socket(socket.AF_UNIX) as stopped:
+            stopped.bind(str(path))
+        with local_gateway(path, upstream="https://unused.invalid", model="test", provider_key="unused"):
+            with pytest.raises(OSError):
+                with local_gateway(path, upstream="https://unused.invalid", model="test", provider_key="unused"):
+                    pytest.fail("second gateway displaced the active listener")
+            assert grant_request(str(path), "issue", uuid4())["token"]
 
 
 @pytest.mark.parametrize("stage", ["headers", "body", "terminal"])
@@ -205,13 +217,19 @@ def test_files_reviewed_side_by_side_share_a_grant_and_revocation_interrupts_eve
         provider.server_close()
 
 
-@pytest.mark.parametrize("phase", ["connect", "draining", "missing_terminal", "invalid_json", "in_progress"])
+@pytest.mark.parametrize("phase", ["connect", "release_failed", "draining", "missing_terminal", "invalid_json", "in_progress"])
 def test_only_a_request_that_could_have_reached_the_provider_has_uncertain_usage(phase):
     with tempfile.TemporaryDirectory(prefix="pd-c-", dir="/tmp") as directory, patch("agent.execution.gateway.http.client.HTTPSConnection") as provider:
         upstream = provider.return_value
         now = time.monotonic()
-        if phase == "connect":
-            upstream.connect.side_effect = TimeoutError()
+        unsent = phase in {"connect", "release_failed"}
+        if unsent:
+
+            def timed_out():
+                clock.monotonic.return_value += 4
+                raise TimeoutError()
+
+            upstream.connect.side_effect = timed_out
         else:
             response = upstream.getresponse.return_value
             response.status = 200
@@ -226,14 +244,21 @@ def test_only_a_request_that_could_have_reached_the_provider_has_uncertain_usage
         with local_gateway(Path(directory) / "g.sock", upstream="https://provider.example/v1", model="test-model", provider_key="test-only") as gateway:
             execution = uuid4()
             token = grant_request(str(gateway.socket_path), "issue", execution)["token"]
+            if unsent:
+                journal = Mock()
+                journal.reserve.return_value = None
+                if phase == "release_failed":
+                    journal.settle.side_effect = OSError
+                gateway.http.grants.current(token).checkpoints = journal
             conn = http.client.HTTPConnection("127.0.0.1", gateway.http.server_address[1], timeout=3)
             with patch("agent.execution.gateway.time", wraps=time) as clock:
                 clock.monotonic.return_value = now
                 body = {"model": "test-model", "input": "read", "stream": phase == "missing_terminal"}
                 conn.request("POST", "/v1/responses", json.dumps(body), {"Authorization": "Bearer " + token, "X-PPAP-Deadline": str(now + 5)})
                 reply = conn.getresponse()
-                if phase == "connect":
-                    assert reply.status == 502
+                if unsent:
+                    assert reply.status == 502 and reply.getheader("X-PPAP-Receipt") == ("unknown" if phase == "release_failed" else "not_sent")
+                    journal.settle.assert_called_once_with(journal.reserve.call_args.args[1], {"not_sent": True})
                     reply.read()
                     upstream.request.assert_not_called()
                 else:
@@ -246,7 +271,7 @@ def test_only_a_request_that_could_have_reached_the_provider_has_uncertain_usage
                     assert clock.monotonic.return_value < now + 60
             conn.close()
             usage = grant_request(str(gateway.socket_path), "usage", execution)
-            assert not usage["in_flight"] and not usage["completed_requests"] and usage["usage_known"] == (phase == "connect")
+            assert not usage["in_flight"] and not usage["completed_requests"] and usage["usage_known"] == unsent
 
 
 @pytest.mark.parametrize("reason", ["expired", "disconnected", "revoked"])
@@ -285,9 +310,50 @@ def test_requests_that_stop_while_queued_never_reach_provider(reason):
         provider.assert_not_called()
 
 
-@pytest.mark.parametrize("disconnect", [False, True])
-def test_completed_response_and_uncertain_send_are_never_dispatched_twice(disconnect):
-    from agent.execution.checkpoints import GuestSteps
+@pytest.mark.parametrize("after_headers", [False, True])
+def test_revoking_a_connected_grant_cannot_reopen_the_provider_socket(after_headers):
+    execution = uuid4()
+    sockets = []
+    journal = Mock()
+    journal.reserve.return_value = None
+    settled = threading.Event()
+    journal.settle.side_effect = lambda *_: settled.set()
+
+    class Upstream(http.client.HTTPConnection):
+        # Exercise HTTPConnection's own header and body writes. Revoke at a
+        # precise boundary, without relying on thread scheduling.
+        def connect(self):
+            self.sock = Mock()
+            sockets.append(self.sock)
+            if after_headers:
+                self.sock.sendall.side_effect = lambda _: gateway.http.grants.revoke(execution)
+            else:
+                self.sock.settimeout.side_effect = lambda _: gateway.http.grants.revoke(execution)
+
+    with tempfile.TemporaryDirectory(prefix="pd-c-", dir="/tmp") as directory, patch("agent.execution.gateway.http.client.HTTPSConnection", Upstream):
+        with local_gateway(Path(directory) / "g.sock", upstream="https://provider.example/v1", model="test-model", provider_key="test-only") as gateway:
+            grant = grant_request(str(gateway.socket_path), "issue", execution)
+            lease = gateway.http.grants.current(grant["token"])
+            lease.checkpoints = journal
+            conn = http.client.HTTPConnection(grant["base_url"].split("/")[2], timeout=3)
+            try:
+                conn.request("POST", "/v1/responses", json.dumps({"model": "test-model", "input": "read"}), {"Authorization": "Bearer " + grant["token"]})
+                assert conn.getresponse().status >= 400
+            finally:
+                conn.close()
+            if not after_headers:
+                assert settled.wait(1)
+                journal.settle.assert_called_once_with(journal.reserve.call_args.args[1], {"not_sent": True})
+    assert len(sockets) == 1
+    assert sockets[0].sendall.call_count == int(after_headers)
+    if after_headers:
+        journal.settle.assert_not_called()
+        assert not lease.usage_known
+
+
+@pytest.mark.parametrize(("disconnect", "upstream_error"), [(False, None), (True, None), (False, 408), (False, 502), (False, 504)])
+def test_completed_response_and_uncertain_send_are_never_dispatched_twice(disconnect, upstream_error):
+    from agent.execution.checkpoints import GuestSteps, ReceiptUnknown
 
     class Journal:
         def __init__(self):
@@ -300,6 +366,8 @@ def test_completed_response_and_uncertain_send_are_never_dispatched_twice(discon
 
         def reserve(self, key, request_id):
             if key in self.keys:
+                if self.keys[key] not in self.answers:
+                    raise ReceiptUnknown
                 return self.answers[self.keys[key]]
             self.keys[key] = request_id
             return None
@@ -311,6 +379,8 @@ def test_completed_response_and_uncertain_send_are_never_dispatched_twice(discon
             self.saved[slot] = data
 
         def load(self, slot):
+            if slot not in self.saved and set(self.keys.values()) - self.answers.keys():
+                raise ReceiptUnknown
             return self.saved.get(slot)
 
     journal = Journal()
@@ -321,7 +391,7 @@ def test_completed_response_and_uncertain_send_are_never_dispatched_twice(discon
         try:
             conn.request("POST", "/v1/responses", json.dumps({"model": "test-model", "input": prompt}), {"Authorization": "Bearer " + token})
             response = conn.getresponse()
-            return response.status, response.read()
+            return response.status, response.read(), response.getheader("X-PPAP-Receipt")
         finally:
             conn.close()
 
@@ -333,6 +403,7 @@ def test_completed_response_and_uncertain_send_are_never_dispatched_twice(discon
         execution_id = uuid4()
         for attempt in range(2):
             with local_gateway(Path(directory) / "g.sock", upstream="https://provider.example/v1", model="test-model", provider_key="test-only") as gateway:
+                gateway.http.inference_slots = threading.BoundedSemaphore(1)
                 grant = grant_request(str(gateway.socket_path), "issue", execution_id)
                 token, base = grant["token"], grant["base_url"]
                 gateway.http.grants.current(token).checkpoints = journal
@@ -345,8 +416,21 @@ def test_completed_response_and_uncertain_send_are_never_dispatched_twice(discon
                 if disconnect and not attempt:
                     with patch("agent.execution.gateway.Handler.end_headers", side_effect=BrokenPipeError), pytest.raises(http.client.RemoteDisconnected):
                         invoke(base, token, "ok")
-                status, raw = invoke(base, token, "ok")
+                status, raw, _ = invoke(base, token, "ok")
                 assert status == 200 and json.loads(raw) == complete
-                upstream.getresponse.side_effect = ConnectionResetError
-                assert invoke(base, token, "unknown")[0] in {409, 502}
+                if upstream_error:
+                    response.status = upstream_error
+                else:
+                    upstream.getresponse.side_effect = ConnectionResetError
+                assert invoke(base, token, "unknown") == (409 if attempt else 502, b"", "unknown")
+                if not attempt:
+                    # The duplicate is local. The original provider send is still unconfirmed.
+                    assert invoke(base, token, "unknown") == (409, b"", "unknown")
+                    usage = grant_request(str(gateway.socket_path), "usage", execution_id)
+                    assert not usage["in_flight"] and not usage["usage_known"]
+                    failure = usage["transport_failure"]
+                    assert failure["provider_status"] == (upstream_error or 0)
+                    assert failure["client_request_id"] == upstream.request.call_args.args[3]["X-Client-Request-Id"]
+                with pytest.raises(ReceiptUnknown):
+                    steps.load("review:0")
         assert upstream.request.call_count == 2

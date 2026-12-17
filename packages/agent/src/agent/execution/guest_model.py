@@ -18,6 +18,7 @@ from audit.models import Artifact
 from pydantic import BaseModel, Field
 
 from agent.execution.activity import ActivityRelay
+from agent.execution.budget import MAX_BODY
 from agent.execution.secure_files import read_json, read_regular, reject_constant, unique_object
 
 # What Pi loads natively from its agent directory: the fixed instructions (AGENTS.md) and the
@@ -35,9 +36,10 @@ class ModelProtocolError(ValueError):
 
     STOP_REASONS = ("length", "aborted", "error", "missing_final", "sdk_exception", "missing_terminal", "log_limit")
 
-    def __init__(self, message: str, *, stop_reason: object = None) -> None:
+    def __init__(self, message: str, *, stop_reason: object = None, returncode: int | None = None) -> None:
         super().__init__(message)
         self.detail = f"pi_{stop_reason}" if stop_reason in self.STOP_REASONS else type(self).__name__
+        self.returncode = returncode
 
 
 class InvalidModelArtifact(ModelProtocolError):
@@ -257,6 +259,9 @@ class PiRunner(ModelRunner):
             "home": str(home),
             "prompt": str(work / "prompt.txt"),
             "base_url": scoped_base_url,
+            "max_request_bytes": MAX_BODY,
+            "checkpoints": self.grant.checkpoints,
+            "deadline_ms": int((time.time() + (deadline - time.monotonic())) * 1000),
             "token": self.grant.token,
             "model": self.grant.model,
             "reasoning_effort": reasoning_effort,
@@ -269,6 +274,8 @@ class PiRunner(ModelRunner):
             "PATH": str(Path(sys.executable).parent) + ":/usr/local/bin:/usr/bin:/bin",
             "HOME": str(home),
             "LANG": "C.UTF-8",
+            # The child inherits the guest's address-space limit, but starts with a clean environment.
+            "MALLOC_ARENA_MAX": "2",
             "PI_CODING_AGENT_DIR": str(home),
             "PI_OFFLINE": "1",
             "PI_TELEMETRY": "0",
@@ -378,7 +385,7 @@ class PiRunner(ModelRunner):
                     stream_events.append(event)
         if terminal is None:
             self._accumulate_stream_usage(stream_events)
-            raise ModelProtocolError(f"Missing terminal model result (exit {process.returncode})", stop_reason="missing_terminal")
+            raise ModelProtocolError("Missing terminal model result", stop_reason="missing_terminal", returncode=process.returncode)
         # Usage and tool counts are observations. Preserve valid partial counts even when usage_known is False.
         usage = terminal.get("usage")
         counts = [usage.get(name) if isinstance(usage, dict) else None for name in ("input_tokens", "output_tokens")]

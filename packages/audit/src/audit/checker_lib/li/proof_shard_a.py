@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import fitz
+from documents.files.printed import printed_table, printed_text
 from documents.original import Original
 from documents.pdf.observations import graphic_inside
 from documents.table.address import ref
@@ -157,7 +158,7 @@ def _original_footer_row(page: fitz.Page, label_box: fitz.Rect, label: str) -> l
     for table in page.find_tables().tables:
         for row in table.rows:
             for index, box in enumerate(row.cells):
-                if box and center in fitz.Rect(box) and compact(page.get_textbox(box)) == compact(label):
+                if box and center in fitz.Rect(box) and compact(printed_text(page, fitz.Rect(box))) == compact(label):
                     cells = [cell for cell in row.cells[index + 1 :] if cell]
                     # The right-hand row must be continuous. A merged field from the row above is not this label's value.
                     if cells and cells[-1][2] == table.bbox[2] and all(left[2] == right[0] and right[1] == box[1] and right[3] == box[3] for left, right in zip([box, *cells], cells)):
@@ -166,8 +167,11 @@ def _original_footer_row(page: fitz.Page, label_box: fitz.Rect, label: str) -> l
 
 
 def _pdf_footer_cell(page: fitz.Page, box: tuple[float, float, float, float], grid: Grid) -> Read[str] | Unread:
-    value = page.get_textbox(fitz.Rect(box)).strip()
+    obscured: list[fitz.Rect] = []
+    value = printed_text(page, fitz.Rect(box), obscured=obscured).strip()
     source = EvidenceSource(file_version_id=grid.carrier.file_version_id, kind="structure", locator=PdfPage(page=page.number + 1, region=box), excerpt=value[:500])
+    if obscured:
+        return Unread("原件值格中有被遮挡的文字。", source)
     # Use the tolerance of the native grid that supplied this cell's four boundaries.
     if not value and graphic_inside(str(grid.carrier.doc.path), page.number + 1, list(box), DEFAULT_SNAP_TOLERANCE):
         return Unread("原件值格中有尚未辨认的图形。", source)
@@ -176,7 +180,7 @@ def _pdf_footer_cell(page: fitz.Page, box: tuple[float, float, float, float], gr
 
 @dataclass(frozen=True)
 class NativeMeasurements:
-    samples: tuple[Read[str], ...]
+    samples: tuple[Read[str] | Unread, ...]
     result: str
 
 
@@ -210,16 +214,17 @@ def native_measurements(doc: Original) -> dict[tuple[str, str], list[NativeMeasu
             for page in document:
                 page.set_rotation(0)
                 for table in page.find_tables().tables:
-                    for index, cells in enumerate(table.extract()):
+                    obscured: list[fitz.Rect] = []
+                    for index, cells in enumerate(printed_table(page, table, obscured=obscured)):
                         if len(cells) not in (10, 11) or not text(cells[0]).isdigit() or not cells[2] or not cells[-1]:
                             continue
-                        samples = []
+                        samples: list[Read[str] | Unread] = []
                         for value, region in zip(cells[-6:-1], table.rows[index].cells[-6:-1], strict=True):
-                            if not text(value):
+                            if not region or not text(value) and not any(rect.intersects(region) for rect in obscured):
                                 continue
                             locator = PdfPage(page=page.number + 1, region=region)
-                            source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=locator, excerpt=value)
-                            samples.append(Read(_native_sample(value, cells[2]), source))
+                            source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=locator, excerpt=value or "")
+                            samples.append(Unread("原件实测格有遮挡，不能确认读数。", source) if value is None else Read(_native_sample(value, cells[2]), source))
                         record = NativeMeasurements(tuple(samples), text(cells[-1]))
                         records.setdefault(_dimension_key(cells[0], cells[2]), []).append(record)
     except (OSError, RuntimeError, ValueError) as exc:

@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Any
 
 from openpyxl.worksheet.worksheet import Worksheet
 
+from audit.tools.compare import fold_ascii_width
+
 from .contracts import Direction, FieldLabelMatchMode, SectionModel
 
 if TYPE_CHECKING:
@@ -30,8 +32,8 @@ def _has_cjk(text: str) -> bool:
 
 
 def _header_text(text: str) -> str:
-    """Fold slash layout only in whitespace-normalized headings, never in their data."""
-    return text.replace("／", "/").replace(" /", "/").replace("/ ", "/")
+    """Width and slash spacing are layout in a heading. Keep the data intact."""
+    return fold_ascii_width(text).replace(" /", "/").replace("/ ", "/")
 
 
 def _header_aliases(aliases: tuple[str, ...]) -> list[str]:
@@ -169,28 +171,6 @@ def _is_better_row(
     return current is None or candidate > current
 
 
-def _best_anchor_rank_in_row(
-    ops: ExcelOps,
-    ws: Worksheet,
-    *,
-    row: int,
-    col_end: int,
-    aliases: list[str],
-    compact_exact: bool = False,
-) -> int:
-    best_rank = 0
-    for col in range(1, col_end + 1):
-        text = _read_cell_text(ops, ws, row, col)
-        if not text:
-            continue
-        rank = _match_rank(_header_text(text), aliases, compact_exact=compact_exact)
-        if rank > best_rank:
-            best_rank = rank
-            if best_rank == 3:
-                return best_rank
-    return best_rank
-
-
 def find_header_row(
     ops: ExcelOps,
     ws: Worksheet,
@@ -208,18 +188,13 @@ def find_header_row(
 
     best_row: int | None = None
     best_score: tuple[int, int, int] | None = None
-    for row in range(1, row_end + 1):
+    index = ops.effective_row_columns(ws)
+    for row in sorted(r for r in index if r <= row_end):
+        labels = [_header_text(text) for col in index[row] if col <= col_end and (text := _read_cell_text(ops, ws, row, col))]
         row_hits = 0
         row_score = 0
         for aliases in normalized_keyword_map.values():
-            rank = _best_anchor_rank_in_row(
-                ops,
-                ws,
-                row=row,
-                col_end=col_end,
-                aliases=aliases,
-                compact_exact=compact_match,
-            )
+            rank = max((_match_rank(label, aliases, compact_exact=compact_match) for label in labels), default=0)
             if rank > 0:
                 row_hits += 1
                 row_score += rank
@@ -251,21 +226,22 @@ def find_columns_near_header(
     # A neighbouring group can repeat all the same headings (e.g. scores
     # after an action). Its labels cannot identify a column in this group.
     if stop_headers:
-        markers = _normalize_compact_aliases(stop_headers)
+        markers = [_header_text(marker) for marker in _normalize_compact_aliases(stop_headers)]
         for col in range(1, col_end + 1):
-            cells = (_read_compact_cell_text(ops, ws, row, col) for row in range(row_start, header_row + 1))
+            cells = (_header_text(_read_compact_cell_text(ops, ws, row, col)) for row in range(row_start, header_row + 1))
             if any(marker in text for text in cells for marker in markers):
                 col_end = col - 1
                 break
 
     scores: dict[str, tuple[int, int]] = {}
     mapping: dict[str, tuple[int, int]] = {}
+    index = ops.effective_row_columns(ws)
     for row in range(row_start, row_end + 1):
-        for col in range(1, col_end + 1):
+        for col in index.get(row, ()):
+            if col > col_end:
+                break
             text = _header_text(_read_cell_text(ops, ws, row, col))
             if not text:
-                continue
-            if require_unique and (merged := ops.get_detailed_merge_info(ws, row, col)) and col != merged.min_col:
                 continue
             for name, aliases in normalized_aliases.items():
                 if not aliases:
@@ -299,8 +275,11 @@ def find_field_label(
     row_end = min(ws.max_row, max(1, int(max_row)))
     col_end = min(ws.max_column, max(1, int(max_col)))
     contains_fallback: tuple[int, int] | None = None
-    for row in range(1, row_end + 1):
-        for col in range(1, col_end + 1):
+    index = ops.effective_row_columns(ws)
+    for row in sorted(r for r in index if r <= row_end):
+        for col in index[row]:
+            if col > col_end:
+                break
             text = _read_compact_cell_text(ops, ws, row, col).rstrip(":：")
             if not text:
                 continue
@@ -601,13 +580,23 @@ def iter_anchor_rows(
     if direction not in {"down", "up"}:
         raise ValueError(f"Unsupported row direction: {direction}")
 
-    row = max(1, min(ws.max_row, start_row))
+    # Blank spans affect section boundaries but do not require one cell read per row.
+    down = direction == "down"
+    step = 1 if down else -1
+    next_row = max(1, start_row) if down else min(ws.max_row, start_row)
+    rows = sorted(ops.effective_row_columns(ws), reverse=not down)
+    blank_limit = 1 if section_spec.row_stop_on_first_blank else section_spec.row_max_blank_streak
     blank_streak = 0
     seen_data = False
-    stop_on_blank = section_spec.row_stop_on_first_blank
-    blank_limit = section_spec.row_max_blank_streak
-
-    while 1 <= row <= ws.max_row:
+    for row in rows:
+        skipped = (row - next_row) * step
+        if skipped < 0:
+            continue
+        if seen_data:
+            blank_streak += skipped
+            if blank_streak >= blank_limit:
+                break
+        next_row = row + step
         if stop_row_predicate is not None and stop_row_predicate(row):
             break
 
@@ -623,20 +612,10 @@ def iter_anchor_rows(
             yield row
             expand = section_spec.row_expand_merged_anchors or section_spec.row_anchor_match == "any"
             merged = None if expand else ops.get_detailed_merge_info(ws, row, anchor_col)
-            if direction == "down":
-                row = (merged.max_row + 1) if merged else (row + 1)
-            else:
-                row = (merged.min_row - 1) if merged else (row - 1)
-            continue
-
-        if stop_on_blank and seen_data:
-            break
-
-        if seen_data:
+            if merged:
+                next_row = merged.max_row + 1 if down else merged.min_row - 1
+        elif seen_data:
             blank_streak += 1
-            if blank_streak >= blank_limit:
-                break
-        row = row + 1 if direction == "down" else row - 1
 
 
 def data_start_row(

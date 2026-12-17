@@ -10,11 +10,13 @@ from audit.checker_lib.uaes.resources.traceability import (
 )
 from audit.checker_lib.uaes.traceability import LocateIssue, observe_marks, read_regions
 from audit.clauses import ClauseReadError, PreparedProof, read_failure
-from audit.contracts import EvidenceSource, GroupContextInput
+from audit.contracts import GroupContextInput
+from audit.kernel.table_receipts import table_gap as _gap
 from audit.kernel.table_receipts import unread_point
 from audit.proofs import ClauseProof, Met, PackagingContent, ReadScope, TraceableAreas, Undetermined, UnreadGap, Violated, observed_defect, proof_all
 from audit.tools.audit_diagnostics import visual_field_defect, visual_witnesses
 from audit.tools.read import read_form_text
+from audit.tools.text import TextReadError
 from audit.tools.visual import boolean_visual_proof, read_visual_fields
 
 
@@ -22,10 +24,6 @@ def _content_requirement(label: str) -> str:
     if label.startswith("含"):
         return "文件内容标题含“包装方案”"
     return f"有{label.removesuffix('实质内容')}内容块并写有实际内容，小标题可以不同"
-
-
-def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, ...] = ()) -> Undetermined:
-    return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
 
 
 def prove_packaging(doc: Original, batch: GroupContextInput, selection: PackagingContent) -> PreparedProof:
@@ -36,6 +34,8 @@ def prove_packaging(doc: Original, batch: GroupContextInput, selection: Packagin
     errors: list[tuple[str, str, str]] = []
     try:
         observed = read_sections(form, reads)
+    except TextReadError as exc:
+        outcomes.append(_gap("content-read-error", "标题和内容块", exc.problem.reason, tuple(reads.sources), failure=exc.problem))
     except Exception as exc:
         unreadable = read_failure(exc)
         if unreadable.status == "ERR":

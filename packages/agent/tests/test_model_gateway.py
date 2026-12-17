@@ -228,7 +228,8 @@ def test_a_stream_only_model_answers_a_non_streaming_guest_request_only_with_a_c
                 token = grants.issue(execution)
             client = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=2)
             try:
-                client.request("POST", "/v1/responses", json.dumps({"input": "x", "model": "m"}), {"Authorization": "Bearer " + token})
+                # Matching the requested token count does not identify a cause of truncation.
+                client.request("POST", "/v1/responses", json.dumps({"input": "x", "model": "m", "max_output_tokens": 2}), {"Authorization": "Bearer " + token})
                 response = client.getresponse()
                 if terminal == "completed" and not remaining:
                     assert response.status == 200 and response.getheader("Content-Type") == "application/json"

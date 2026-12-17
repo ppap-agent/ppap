@@ -9,14 +9,15 @@ import fitz
 import pytest
 from documents import original
 from documents.original import snapshot
-from documents.pdf import PdfConversionError
+from documents.pdf import CrossCellTextSplitSpec, ExtractionSpec, PdfConversionError, PdfSpec, extract_pdf_tables
+from documents.pdf.observations import snapshot_pdf
 from documents.read_limits import ParserLimitError, ReadLimits
 from documents.table.models import CellRegion, TableGrid
 from documents.table.reader import effective
 from PIL import Image
 
 
-def original_pdf(tmp_path, *, extra_page=None, rotation=0, crop=False, images=False):
+def original_pdf(tmp_path, *, extra_page=None, rotation=0, crop=False, image=None):
     path = tmp_path / "original.pdf"
     with fitz.open() as document:
         page = document.new_page(width=300, height=300)
@@ -27,11 +28,12 @@ def original_pdf(tmp_path, *, extra_page=None, rotation=0, crop=False, images=Fa
             page.draw_line((x, 50), (x, 200))
         for point, text in (((40, 75), "Header"), ((160, 75), "Value"), ((40, 125), "Source row"), ((160, 125), "10.25"), ((40, 175), "Image row")):
             page.insert_text(point, text)
-        if images:
+        if image:
             picture = BytesIO()
-            Image.new("RGB", (10, 10), "black").save(picture, format="PNG")
+            Image.new("RGB", (10, 10), "gray" if image == "behind" else "black").save(picture, format="PNG")
+            left = 220 if image == "beside" else 160
             for top in (110, 160):
-                page.insert_image(fitz.Rect(160, top, 180, top + 25), stream=picture.getvalue())
+                page.insert_image(fitz.Rect(left, top, left + 20, top + 25), stream=picture.getvalue(), overlay=image != "behind")
         if crop:
             page.set_cropbox(fitz.Rect(10, 10, 290, 290))
         page.set_rotation(rotation)
@@ -74,11 +76,44 @@ def test_pdf_native_grid_and_original_text_blocks_keep_their_own_identity(tmp_pa
     assert data["coverage"] == {"page_count": 2, "grid_pages": [1], "unresolved_pages": [2], "unresolved_reasons": {"2": "native_grid_unavailable"}}
 
 
-def test_native_text_survives_image_overlap_but_image_only_content_stays_unknown(tmp_path):
-    data = checked(original_pdf(tmp_path, images=True))
+@pytest.mark.parametrize("image", ["beside", "behind", "over"])
+def test_only_an_image_painted_over_the_digits_prevents_a_numeric_read(tmp_path, image):
+    data = checked(original_pdf(tmp_path, image=image))
     cells = data["tables"][0]["cells"]
-    assert (cells["B2"]["value"], cells["B2"]["state"], cells["B2"]["image_overlap"]) == ("10.25", "known", True)
+    assert cells["B2"]["image_overlap"]
+    if image == "over":
+        assert "10.25" not in data["pages"][0]["text"]
+        assert not cells["B2"]["value"] and cells["B2"]["state"] == "unknown_visual_evidence"
+    else:
+        assert (cells["B2"]["value"], cells["B2"]["state"]) == ("10.25", "known")
     assert (cells["B3"]["state"], cells["B3"]["image_overlap"]) == ("unknown_visual_evidence", True)
+
+
+def test_hidden_ocr_never_supplies_a_block_or_a_cell_in_a_visible_table():
+    with fitz.open() as document:
+        page = document.new_page(width=280, height=120)
+        for x in (20, 140, 260):
+            page.draw_line((x, 20), (x, 100))
+        for y in (20, 60, 100):
+            page.draw_line((20, y), (260, y))
+        page.insert_text((30, 45), "ID")
+        page.insert_text((150, 45), "VALUE")
+        page.insert_text((30, 85), "A01")
+        page.insert_text((150, 85), "18")
+        pixels = page.get_pixmap().samples
+        page.insert_text((190, 85), "10", render_mode=3)
+        page.insert_text((30, 115), "A01 VALUE 10", render_mode=3)
+        assert pixels == page.get_pixmap().samples
+        raw = document.tobytes()
+
+    snapshot = snapshot_pdf(raw, ReadLimits())
+    page_data = snapshot["pages"][0]
+    assert "18" in page_data["text"] and "10" not in page_data["text"]
+    assert all("10" not in block["text"] for block in page_data["blocks"])
+    assert snapshot["tables"][0]["cells"]["B2"]["value"] == "18"
+    spec = PdfSpec(extraction=ExtractionSpec(cross_cell_text_split=CrossCellTextSplitSpec(enabled=True)))
+    grid = extract_pdf_tables(raw, spec=spec).groups[0].table_grid
+    assert next(cell.content for cell in grid.cells if cell.row_start == 1 and cell.col_start == 1) == "18"
 
 
 def vector_pdf(tmp_path, mark=None, *, native_text=False):
@@ -120,6 +155,9 @@ def vector_pdf(tmp_path, mark=None, *, native_text=False):
             page.draw_rect(fitz.Rect(19.8, 59.8, 40, 60.8), color=None, fill=(0, 0, 0))
         if native_text:
             page.insert_text((35, 85), "Native")
+        if mark == "cover":
+            page.insert_text((35, 45), "Release")
+            page.draw_rect((20, 60, 140, 100), color=None, fill=(0, 0, 0))
         document.save(path)
     return path
 
@@ -172,6 +210,18 @@ def test_native_text_remains_observed_when_uninterpreted_vector_overlaps(tmp_pat
     cell = checked(vector_pdf(tmp_path, "circle", native_text=True))["tables"][0]["cells"]["A2"]
     assert (cell["value"], cell["state"], cell["visual_overlap"]) == ("Native", "known", True)
     assert cell["vector_path_indices"] == [7]
+
+
+def test_text_covered_by_a_cell_sized_rectangle_cannot_prove_a_blank_or_a_complete_record(tmp_path):
+    from audit.engine.checkers.text_evidence import native_fragments
+
+    path = vector_pdf(tmp_path, "cover", native_text=True)
+    data = checked(path)
+    cell = data["tables"][0]["cells"]["A2"]
+    assert not cell["value"] and cell["state"] == "unknown_visual_evidence"
+    assert data["tables"][0]["cells"]["A1"]["value"] == "Release"
+    assert "Native" not in data["pages"][0]["text"]
+    assert not native_fragments(original.Original("target", path))
 
 
 @pytest.mark.parametrize("rotation,crop", [(90, False), (0, True)])

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import fitz
+from documents.files.printed import printed_blocks, printed_text
 from documents.original import Original
 
 from audit.checker_lib.uaes.evidence import OriginalReads, Place
@@ -274,14 +275,14 @@ class _XlsWarrant:
             return f"{cell.value:g}" if cell.value != int(cell.value) else str(int(cell.value))
         return str(cell.value).strip()
 
-    def right(self, row: int, column: int) -> tuple[str, tuple[int, int]]:
+    def right(self, row: int, column: int) -> tuple[str, tuple[int, int], tuple[int, int]]:
         cells = []
         for next_column in range(column + 1, self.sheet.ncols + 1):
             if (row, next_column) in self.labels:
                 break
             if self.text(row, next_column):
                 cells.append(next_column)
-        return " ".join(self.text(row, cell) for cell in cells), (row, cells[0] if cells else column)
+        return " ".join(self.text(row, cell) for cell in cells), (row, cells[0] if cells else column), (row, cells[-1] if cells else column)
 
     def option_label(self, box: _Shape, boxes: list[_Shape], end: int) -> tuple[str, tuple[int, int]]:
         row, column, bottom, _ = box.anchor
@@ -391,14 +392,14 @@ class DocumentPage:
         inline = []
         labels = []
         incomplete = set()
-        lines = page.get_text("dict", flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)["blocks"]
         # Text behind a scanned image is an OCR layer, not independent native evidence.
         pictures = [fitz.Rect(image["bbox"]) for image in page.get_image_info()]
-        for block in lines:
-            for line in block.get("lines", []):
+        obscured: list[fitz.Rect] = []
+        for block in printed_blocks(page, obscured=obscured):
+            for line in block["lines"]:
                 spans = line["spans"]
                 box = fitz.Rect(line["bbox"])
-                if any(box.intersects(pic) for pic in pictures) or any(not span.get("alpha", 255) for span in spans):
+                if any(box.intersects(pic) for pic in pictures):
                     continue
                 text = "".join(s["text"] for s in spans).strip()
                 if kind := page_kind(text):
@@ -421,7 +422,8 @@ class DocumentPage:
             peers = [(t, r) for t, r in inline if t and ":" not in t and "：" not in t and 0 <= r.x0 - box.x1 <= box.height * 1.5 and abs(r.y1 - box.y1) <= min(r.height, box.height) / 5]
             if len(peers) == 1 and not any(c.x0 >= box.x1 and c.x0 < peers[0][1].x0 and abs(c.y1 - box.y1) <= box.height / 5 for _, c in labels):
                 value, bound = peers[0]
-                self.native.setdefault(name, []).append((value, list(box | bound)))
+                if not any(mask.intersects(box | bound) for mask in obscured):
+                    self.native.setdefault(name, []).append((value, list(box | bound)))
             else:
                 incomplete.add(name)
         for name in incomplete:
@@ -714,7 +716,11 @@ class WarrantFacts:
             facts[name] = {"present": present, "value": None}
             if cell is not None:
                 labels[name] = cell
-                facts[name]["value"], at = (sheet.right if where == "right" else sheet.above)(*cell)
+                if where == "right":
+                    facts[name]["value"], at, end = sheet.right(*cell)
+                else:
+                    facts[name]["value"], at = sheet.above(*cell)
+                    end = at
                 if name == WEIGHT[0]:
                     caption = sheet.text(*cell)
                     facts[name]["precision_as_written"] = caption
@@ -730,19 +736,20 @@ class WarrantFacts:
                     if re.search(r"(?<![a-z])kg(?![a-z])", caption, re.I) and not re.search(r"kg", value, re.I):
                         value += " kg"
                     facts[name]["value"] = value
-                place(name, at)
+                # A split customer number is one field only within its own label boundary.
+                place(name, cell if name == "customer_part_number" and at != end else at, end)
         tooling = next((cells for words in XLS_TOOLING if (cells := sheet.find(words))), [])
         facts[TOOLING[0]] = {"present": bool(tooling) if len(tooling) <= 1 else None, "value": None}
         if len(tooling) == 1:
-            facts[TOOLING[0]]["value"], at = sheet.right(*tooling[0])
-            place(TOOLING[0], at)
+            facts[TOOLING[0]]["value"], at, end = sheet.right(*tooling[0])
+            place(TOOLING[0], at, end)
         for name, field in XLS_DATES.items():
             owner = labels.get(field)
             dates = [cell for cell in sheet.find(XLS_DATE) if owner is not None and cell[0] == owner[0] and cell[1] > owner[1]]
             facts[name] = {"present": True if len(dates) == 1 else (None if dates or owner is None else False), "value": None}
             if len(dates) == 1:
-                facts[name]["value"], at = sheet.right(*dates[0])
-                place(name, at)
+                facts[name]["value"], at, end = sheet.right(*dates[0])
+                place(name, at, end)
         for name, words in XLS_AREAS.items():
             facts[name] = {"present": one(words)[0]}
         for name, (words, until) in XLS_CHOICES.items():
@@ -750,28 +757,28 @@ class WarrantFacts:
             facts[name] = {"present": present, "options": []}
             if cell is None:
                 continue
-            end = cell[0] + 1
+            stop_row = cell[0] + 1
             if until is not None:
                 ends = [found for found in sheet.find(until) if found[0] > cell[0]]
                 if len(ends) != 1:
                     facts[name]["present"] = None
                     continue
-                end = ends[0][0]
-            boxes = sorted((shape for shape in sheet.shapes if shape.kind in {_CHECKBOX, None} and cell[0] <= shape.anchor[0] < end), key=lambda shape: shape.anchor[:2])
+                stop_row = ends[0][0]
+            boxes = sorted((shape for shape in sheet.shapes if shape.kind in {_CHECKBOX, None} and cell[0] <= shape.anchor[0] < stop_row), key=lambda shape: shape.anchor[:2])
             for box in boxes:
-                label, at = sheet.option_label(box, boxes, end)
+                label, at = sheet.option_label(box, boxes, stop_row)
                 facts[name]["options"].append({"label": label, "checked": box.checked, "cell": at})
             if sheet.drawing.unlocated_checks or any(box.kind is None or box.checked is None for box in boxes) or any(option["checked"] and not option["label"] for option in facts[name]["options"]):
                 facts[name]["present"] = None
                 self.drawing_gaps[name] = "复选框与图形无法唯一对应或状态不明"
             if boxes or sheet.drawing.unlocated_checks:
                 last_column = max([cell[1], *(box.anchor[3] for box in boxes), *(option["cell"][1] for option in facts[name]["options"])])
-                place(name, cell, (end - 1, last_column))
+                place(name, cell, (stop_row - 1, last_column))
         other = next((option for option in facts[REASON[0]]["options"] if any(word in compact(option["label"]) for word in OTHER)), None)
         facts[REASON_OTHER[0]] = {"present": None if other is None else True, "value": None}
         if other is not None:
-            facts[REASON_OTHER[0]]["value"], at = sheet.right(*other["cell"])
-            place(REASON_OTHER[0], at)
+            facts[REASON_OTHER[0]]["value"], at, end = sheet.right(*other["cell"])
+            place(REASON_OTHER[0], at, end)
         present, cell = one(XLS_SIGNATURE)
         facts[SIGNATURE[0]] = {"present": present, "handwritten": None, "value": sheet.right(*cell)[0] if cell else None}
         self._signature_cell = cell
@@ -781,8 +788,8 @@ class WarrantFacts:
             dates = [found for found in sheet.find(XLS_DATE) if found[0] == cell[0] and found[1] > cell[1]]
             facts["signed_date"] = {"present": True if len(dates) == 1 else None, "value": None}
             if len(dates) == 1:
-                facts["signed_date"]["value"], at = sheet.right(*dates[0])
-                place("signed_date", at)
+                facts["signed_date"]["value"], at, end = sheet.right(*dates[0])
+                place("signed_date", at, end)
         self._read_results(sheet, facts, place)
         return facts
 
@@ -978,7 +985,7 @@ class WarrantFacts:
         if actual is None:
             return ReferenceIssue("missing", "说明栏所指" + location + "不存在")
         if actual is _IMAGE_PAGE:
-            return ReferenceIssue("unknown", f"所引{location}含图像，未核实具体数据")
+            return ReferenceIssue("unknown", f"所引{location}未能完整读取，未核实具体数据")
         return LocatedText(actual, location, locator, version_of(item))
 
     def annex_location(self, path: Path, cell, page):
@@ -1031,9 +1038,11 @@ class WarrantFacts:
                 if number > len(doc):
                     return None, locator, location
                 pdf_page = doc[number - 1]
-                if not pdf_page.get_text().strip() or pdf_page.get_images():
+                obscured: list[fitz.Rect] = []
+                text = printed_text(pdf_page, obscured=obscured)
+                if not text.strip() or obscured or pdf_page.get_images():
                     return _IMAGE_PAGE, locator, location
-                return pdf_page.get_text(), locator, location
+                return text, locator, location
         except fitz.FileDataError as exc:
             raise ValueError("invalid PDF") from exc
 

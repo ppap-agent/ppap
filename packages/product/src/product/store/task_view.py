@@ -72,26 +72,33 @@ def public_finding(finding: dict, visible_file_ids: set[str], *, full_round: boo
             "fact_questions",
         }
     }
-    review = public.get("deep_review")
-    if isinstance(review, dict) and review.get("decision") == "amended":
-        # The edit receipt includes old evidence; only the accepted, currently visible sources are public.
-        public["deep_review"] = {key: value for key, value in review.items() if key not in {"patches", "base_receipt"}}
-        if not full_round:
-            # The reviewer's explanation may itself quote the superseded source.
-            public["deep_review"]["reason"] = "已复核原件证据，判定不变。"
     semantic_sources = semantic.get("sources")
     raw_sources = semantic_sources if isinstance(semantic_sources, list) else []
     has_hidden_source = any(isinstance(src, dict) and src.get("file_version_id") not in visible_file_ids for src in raw_sources)
     if isinstance(public.get("sources"), list):
         public["sources"] = [src for src in public["sources"] if isinstance(src, dict) and src.get("file_version_id") in visible_file_ids]
     result = {**finding, "locator": {**locator, "semantic": public}}
-    if isinstance(review, dict) and review.get("decision") == "corrected" and "program_reason" in review:
-        public["deep_review"] = {key: value for key, value in review.items() if key != "program_reason"}
-        if not full_round:
-            # The superseded explanation may quote an original outside this view.
-            public["deep_review"]["reason"] = "已复核原件证据并订正判定。"
-            proof = ClauseProof.model_validate(semantic["clause_proof"])
-            result["suggestions"] = reviewed_finding_reason(proof.derive_reason(), proof.status, public["deep_review"])
+    review = semantic.get("deep_review")
+    if isinstance(review, dict):
+        if full_round:
+            public["deep_review"] = {key: value for key, value in review.items() if key not in {"patches", "base_receipt", "program_reason"}}
+            if (remaining := review.get("pi_unreviewed")) and remaining != review.get("reason"):
+                public["deep_review"]["reason"] = f"{review['reason']}\n{remaining}"
+        else:
+            # Even a rejected review can quote a comparison file absent from the accepted proof.
+            detail = {key: review[key] for key in ("decision", "program_status", "status", "proposed_status", "rejection", "interruption") if key in review}
+            if interrupted_review(finding):
+                detail["reason"] = "深度复核未完成，未核实部分保留标准审核结果。"
+            elif review.get("decision") == "corrected":
+                detail["reason"] = "已按复核证据订正本条结果。"
+            elif review.get("decision") == "rejected":
+                detail["reason"] = "复核建议未采信，保留标准审核结果。"
+            else:
+                detail["reason"] = "已复核原件证据，判定不变。"
+            public["deep_review"] = detail
+            if review.get("decision") == "corrected" and "program_reason" in review and not has_hidden_source:
+                proof = ClauseProof.model_validate(semantic["clause_proof"])
+                result["suggestions"] = reviewed_finding_reason(proof.derive_reason(), proof.status, detail)
     if semantic.get("diagnostic_schema_version") == "2" and has_hidden_source:
         result["suggestions"] = "本条判定引用了当前视图未包含的关联原件，仅保留判定结论。"
     return result
@@ -216,7 +223,7 @@ def _outcome(check: dict, confirmation: dict | None) -> str:
     finding = check["finding"] or {}
     if check["execution"] in {"queued", "running"}:
         return "running"
-    if finding.get("status") == "NG":
+    if finding.get("status") == "NG" or (confirmation or {}).get("status") == "NG":
         return "NG"
     if check["execution"] == "failed" or finding.get("status") == "ERR":
         return "ERR"
@@ -305,7 +312,10 @@ def round_file_audits(round: dict, visible_file_ids: set[str], *, for_report: bo
 def _project_clause(check: dict, confirmation: dict | None, version_id: str, rule_id: str, visible: set[str], *, for_report: bool, full_round: bool) -> None:
     finding = check["finding"] or {}
     machine_status = finding.get("status")
-    if check["execution"] != "completed" or check["coverage"] != "executed" or machine_status != "UNABLE" and not (machine_status == "NG" and confirmation and confirmation.get("status") == "NG"):
+    # A missing read receipt does not invalidate a separate fact confirmed on the same proof.
+    confirmed = (confirmation or {}).get("status")
+    interrupted = check["execution"] == "failed" and confirmed in {"NG", "UNABLE"} and (confirmation or {}).get("clause_proof")
+    if check["coverage"] != "executed" or (check["execution"] != "completed" and not interrupted) or (machine_status != "UNABLE" and not (machine_status == confirmed == "NG")):
         confirmation = None
     check["outcome"] = _outcome(check, confirmation)
     check["evidence"] = [source for source in check["evidence"] if source["file_version_id"] in visible]

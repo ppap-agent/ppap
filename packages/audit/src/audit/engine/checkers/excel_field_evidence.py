@@ -10,11 +10,12 @@ from typing import Any, Callable, Literal, cast
 from urllib.parse import unquote, urlparse
 
 import fitz
+from documents.files.printed import PrintedPage
 from openpyxl.utils.cell import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 from PIL import Image
 
-from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource
+from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
 from audit.engine.checkers.ocr_visual_facts import OcrImage, can_observe_images, observe_ocr_images
 from audit.engine.rule_engine import RuleContext
 from audit.models import ExcelCell
@@ -75,12 +76,13 @@ def observe_excel_region(
                         raise ValueError("Excel field did not render to one page")
                     page = document[0]
                     bounds = pdf_field_region(page, fields)
-                    if not any(page.search_for(keyword) for keyword in keywords):
+                    view = PrintedPage(page)
+                    if not any(view.search(keyword) for keyword in keywords):
                         cache[key] = (dict.fromkeys(fields), [])
                         return dict.fromkeys(fields)
                     scale = min(4, 4096 / max(bounds.width, bounds.height))
                     data = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=bounds, alpha=False).tobytes("png")
-                    native_context = page.get_textbox(bounds)
+                    native_context = view.text(bounds)
                     region_location = {"prepared_page": 1, "prepared_bbox": list(bounds), "prepared_sha256": hashlib.sha256(pdf).hexdigest()}
             else:
                 if cell_range is None:
@@ -176,16 +178,6 @@ def native_cell_evidence(ctx: RuleContext, location: str) -> AuditEvidence | Non
                 excerpt=ctx.cell_excerpt(version, sheet, row, column),
             )
         )
-    diagnostics: tuple[EvidenceDiagnostic, ...] = ()
-    if ctx.cell_reads_truncated():
-        diagnostics = (
-            EvidenceDiagnostic(
-                code="read_locations_truncated",
-                stage="structure",
-                severity="warning",
-                message="本次读取位置超过展示上限。未列出的读取已经执行，展示上限不是完整定位。",
-            ),
-        )
     suffix = Path(unquote(urlparse(location).path)).suffix.lower().lstrip(".")
     source_format = suffix if suffix in {"xlsx", "xls", "xlsm", "pdf", "docx", "doc"} else "xlsx"
     prepared_format = "xlsx" if source_format in {"pdf", "doc"} else source_format if source_format in {"xlsx", "xls", "xlsm", "docx"} else "xlsx"
@@ -195,5 +187,4 @@ def native_cell_evidence(ctx: RuleContext, location: str) -> AuditEvidence | Non
         source_format=cast(Literal["xlsx", "xls", "xlsm", "pdf", "docx", "doc"], source_format),
         prepared_format=cast(Literal["xlsx", "xls", "xlsm", "pdf", "docx"], prepared_format),
         sources=tuple(sources),
-        diagnostics=diagnostics,
     )

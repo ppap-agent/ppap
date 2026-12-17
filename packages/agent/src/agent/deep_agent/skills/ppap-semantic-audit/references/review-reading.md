@@ -17,7 +17,7 @@ PY
 ```
 
 - 合并单元格只在左上角有值；引用合并区域内的格子时，宿主按左上角取值。
-- 公式按缓存值比对；没有缓存值就是未知，不能当成空白或已知值。
+- 公式无缓存时不猜数值。区分读取失败、原件未算出结果和原生公式错误，按本条核实结果要求。
 - 大表先看表头和行数，再按需要的列扫描全部正文行，不要只看前几行就下结论。
 - 工作簿内嵌图片、组合图形、内嵌 OLE 预览或图表 XML 优先从原件归档直接读取，**严禁对整本工作簿运行无范围的 `libreoffice --convert-to pdf`**：
 
@@ -51,17 +51,21 @@ PY
 ```sh
 python - <<'PY'
 import fitz
+from documents.files.printed import printed_text
 doc = fitz.open("files/01-示例.pdf")
 for page in doc:
-    text = page.get_text()
-    print(page.number + 1, len(text.strip()))      # 0 表示没有文字层（扫描页）
-print(doc[2].get_text())                            # 第 3 页的文字层，摘录从这里逐字截取
-doc[2].get_pixmap(dpi=110).save("page-3.png")       # 需要看签章、图样时渲染后再查看图片
+    text = printed_text(page)
+    print(page.number + 1, page.rect, len(text.strip()), len(page.get_image_info()))
+print(printed_text(doc[2]))                         # 从第 3 页的可见文字摘录
+doc[2].get_pixmap(dpi=110).save("page-3.png")       # 先看全页，确认版面、方向与各表位置
+area = fitz.Rect(40, 100, 480, 290) & doc[2].rect  # 按原页定位需要复查的区域
+doc[2].get_pixmap(dpi=300, clip=area).save("detail.png")
 PY
 ```
 
-- 文字顺序不等于表格行序；跨行内容要结合页面图像确认对应关系。
-- 没有文字层的页是扫描页：相关条款保持 UNABLE，不要靠看图订正。
+- 用原页的最终画面核对可见文字和行列位置。隐藏文字层、被遮住的底图和透明像素不能作证。确认打码后保留未知，不移除遮挡或推算原值。
+- 无文字层或只有页眉文字时查看页面图像。分开核对每张表的表头、列角色、合并区域和行边界。局部放大时对照全页，必要时改换裁剪范围查看上下文。
+- 图像模糊、遮挡或行列对应不确定时，指出原页、位置及疑点。禁止借邻格补值或用计算结果倒推原文。图像观察交给内核的视觉读取算子核实。
 
 ## Word（.docx）
 
@@ -80,4 +84,4 @@ PY
 
 ## 图片（.png / .jpg / .jpeg / .webp）
 
-直接用读取工具查看图片文件。证据 `kind` 为 `visual`，摘录写你看到的内容（例如签章文字、签名位置）。看不清的内容保持未知。
+直接用读取工具查看图片文件。理由中写明观察位置和疑点。看不清的内容保持未知。

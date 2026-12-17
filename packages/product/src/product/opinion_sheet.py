@@ -464,16 +464,14 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
             clause = str(check["rule_item"]["id"])
             basis = round.basis(fid, check["rule_item"])
             found = [(fid, clause)]
-            if _interrupted(check):
-                technical.append(round.item(fid, actions=[f"{clause} {check['scope_notice']}"], bases=[basis], findings=found))
-                continue
-            if outcome in {"ERR", "running"}:
+            interrupted = _interrupted(check)
+            if not interrupted and outcome in {"ERR", "running"}:
                 failed.append(round.item(fid, actions=[basis.check()], bases=[basis], findings=found))
                 continue
             semantic = _semantic(check)
             is_v2, points = _check_points(check)
             confirmation = check.get("confirmation") or {}
-            if confirmation and not is_v2 and outcome == "NG":
+            if not interrupted and confirmation and not is_v2 and outcome == "NG":
                 continue
             questions = confirmation.get("fact_questions")
             if questions is None:
@@ -487,7 +485,19 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
             for owner in waits:
                 owner.add("rechecks", [basis.ref()])
             gaps = [action for action in reviewer_actions(actions) if not (action.get("action_kind") == "blocked" and action.get("dependency_resolved") is True and _owner(owners, action) is not None)]
-            if outcome not in {"UNABLE", "uncovered"} and not (outcome == "NG" and (any(prompts) or gaps)):
+            if interrupted:
+                # A technical interruption and a naturally unreadable field may coexist on one clause.
+                interruption = round.item(fid, actions=[f"{clause} {check['scope_notice']}"], bases=[basis], findings=found)
+                failed_reads = {pid for pid, point in points.items() if point.get("kind") == "unread_gap" and point.get("failure")}
+                for gap in gaps:
+                    if gap.get("point_id") in failed_reads:
+                        sources = gap.get("sources", ())
+                        interruption.add("locations", round.places(fid, sources)).add("sites", round.sites(sources))
+                technical.append(interruption)
+                gaps = [gap for gap in gaps if gap.get("point_id") not in failed_reads]
+                if not any(prompts) and not gaps:
+                    continue
+            elif outcome not in {"UNABLE", "uncovered"} and not (outcome == "NG" and (any(prompts) or gaps)):
                 continue
             if outcome != "NG" and actions and len(waits) == len(actions) and not any(prompts):
                 continue
@@ -505,7 +515,10 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
                         if row is None:
                             row = merged_gaps[key] = _Item()
                             customer.append(row)
-                        sources = action.get("sources", ()) or check.get("evidence", ())
+                        # A proof gap without a locator cannot borrow another point's evidence.
+                        sources = action.get("sources", ())
+                        if not sources and not is_v2:
+                            sources = check.get("evidence", ())
                         row.add("files", [round.name(fid)]).add("fids", [fid]).add("locations", round.places(fid, sources)).add("sites", round.sites(sources))
                         row.add("actions", [_clean(action["instruction"])]).add("bases", [basis]).add("findings", found)
                         sig, batch_key = _point_signature(action, points.get(str(action.get("point_id"))), is_v2=is_v2)
@@ -530,7 +543,7 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
                 row = round.item(fid, actions=[prompt for _question, prompt in part], bases=[basis], batch_question=shared, findings=found)
                 # A question says where to look: its own place, not every cell the checker read on the way.
                 asked = [question for question, _prompt in part if place_label(question.get("locator"))]
-                sources = asked or [*check.get("evidence", ()), *questions]
+                sources = asked if is_v2 or asked else [*check.get("evidence", ()), *questions]
                 customer.append(row.add("locations", round.places(fid, sources)).add("sites", round.sites(sources)))
         unmapped = audit.get("unmapped_findings", ())
         for finding in unmapped:

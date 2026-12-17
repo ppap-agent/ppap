@@ -167,9 +167,9 @@ def dvp(rows: list[list[object]] | None = None, *, header_values: dict[str, obje
             sheet.cell(index, column, value)
     if drop and drop in DVP_HEADERS:
         column = DVP_HEADERS.index(drop) + 1
-        for row in (7, 8):
-            if not isinstance(sheet.cell(row, column), MergedCell):
-                sheet.cell(row, column).value = None
+        for header_row in (7, 8):
+            if not isinstance(sheet.cell(header_row, column), MergedCell):
+                sheet.cell(header_row, column).value = None
     return workbook
 
 
@@ -811,13 +811,35 @@ def test_dpvr_pdf_part_or_order_number_is_not_a_report_number(tmp_path, converte
     assert run(clause_of("L03", 1), path).status == "NG"
 
 
-def test_dpvr_pdf_report_number_with_english_label_is_read(tmp_path, converted):
-    path = dpvr_pdf(tmp_path, "报告编号(Report No).: E-NJ24010196A0", converted, dpvr(number=None))
+@pytest.mark.parametrize("label", ["报告编号(Report No).:", "Report No.", "编号"])
+def test_dpvr_pdf_report_number_is_read_with_its_whole_label(tmp_path, converted, label):
+    path = dpvr_pdf(tmp_path, f"{label} E-NJ24010196A0", converted, dpvr(number=None))
 
     item = run(clause_of("L03", 1), path)
 
     assert item.status == "PASS"
     assert item.proof is not None and any(source.locator.kind == "pdf_page" for source in item.proof.cited_sources())
+
+
+@pytest.mark.parametrize(("masked", "expected"), [(False, "PASS"), (True, "UNABLE")])
+def test_report_number_is_bound_to_its_own_visible_position(tmp_path, converted, masked, expected):
+    converted["workbook"] = Workbook
+    path = tmp_path / "fields.pdf"
+    with fitz.open() as document:
+        page = document.new_page()
+        page.insert_text((40, 60), "检测报告编号：", fontname="china-s")
+        page.insert_text((160, 110), "S-5231")
+        page.insert_text((40, 110), "样品编号：", fontname="china-s")
+        page.insert_text((160, 60), "R-1111")
+        if masked:
+            page.draw_rect((158, 45, 207, 65), fill=(0, 0, 0))
+        document.save(path)
+
+    item = run(clause_of("L03", 1), path)
+    assert item.status == expected
+    excerpts = [s.excerpt for s in item.proof.cited_sources()]
+    assert ("R-1111" in excerpts) is not masked
+    assert "S-5231" not in excerpts
 
 
 @pytest.mark.parametrize(("value", "expected"), [("DV/PV", "NG"), ("DV试验", "NG"), ("PV 阶段", "PASS"), ("\n PV ", "PASS")])
@@ -1049,10 +1071,89 @@ def test_fixture_pdf_uses_printed_headers_when_conversion_repeats_a_sheet_name(t
     book["检具认可报告"].title = "检具清单_2"
     guide = book.copy_worksheet(listing)
     guide["A1"] = "项目检具清单填写指南"
+    book.copy_worksheet(listing)["B1"] = "填写指南"
     carrier = CarrierWorkbook(Original("target", tmp_path / "forms.pdf"), book, "pdf")
     assert fixture_list_sheets(carrier) == [listing]
     duplicate = book.copy_worksheet(listing)
     assert fixture_list_sheets(carrier) == [listing, duplicate]
+
+
+def test_fixture_pdf_recognizes_only_the_title_above_its_own_attachment_table(tmp_path):
+    from audit.checker_lib.li.proof_shard_b import fixture_report_sheets
+    from audit.tools.carrier_proofs import CarrierWorkbook
+    from documents.contracts import ConversionArtifact
+
+    path = tmp_path / "forms.pdf"
+    book = fixture_report()
+    report = book.active
+    other = book.copy_worksheet(report)
+    guide = book.copy_worksheet(report)
+    guide.title = "填写指南-检具认可报告"
+    with fitz.open() as pdf:
+        for number, y in enumerate((35, 430, 35, 35), 1):
+            title = "检 具 认 可 报 告" + ("填写指南" if number == 3 else "")
+            pdf.new_page().insert_text((20, y), title, fontname="china-s")
+        pdf.save(path)
+
+    def table(page):
+        return {"A1": (page, (10, 70, 180, 95)), "A20": (page, (10, 210, 180, 230))}
+
+    mapping = {book.index(sheet): table(page) for sheet, page in ((report, 1), (other, 2), (guide, 3))}
+    artifact = ConversionArtifact(success=True, cell_regions=mapping)
+    carrier = CarrierWorkbook(Original("target", path), book, "pdf", conversion_artifact=artifact)
+    assert fixture_report_sheets(carrier) == [report]
+    artifact.cell_regions[book.index(other)] = table(4)
+    assert fixture_report_sheets(carrier) == [report, other]
+
+
+@pytest.mark.parametrize("company", ["li", "nio"])
+def test_fixture_pdf_binds_each_form_to_its_own_printed_header(tmp_path, native_table_pdf, company):
+    from audit.checker_lib.li.proof_shard_b import fixture_list_sheets, fixture_report_sheets
+    from audit.checker_lib.nio.proof_shard_b import fixture_sheets
+    from audit.tools.carrier_proofs import CarrierWorkbook
+    from documents.contracts import ConversionArtifact
+    from documents.table.address import ref
+
+    book = Workbook()
+    book.remove(book.active)
+    path = tmp_path / "forms.pdf"
+    regions = {}
+    with fitz.open() as pdf:
+
+        def form(title, *pages):
+            sheet = book.create_sheet(title)
+            cells = regions[book.index(sheet)] = {}
+            offset = 0
+            for rows in pages:
+                page = tmp_path / "page.pdf"
+                positions = native_table_pdf(page, rows)
+                with fitz.open(page) as original:
+                    pdf.insert_pdf(original)
+                for r, row in enumerate(rows, 1):
+                    sheet.append(row)
+                    for c in range(1, len(row) + 1):
+                        cells[ref(offset + r, c)] = (len(pdf), positions[ref(r, c)][1])
+                offset += len(rows)
+            return sheet
+
+        columns = ["序号", "零件号", "零件名称", "检具号", "检具名称", "检具数量"]
+        form("填写指南-检具清单", [["项目检具清单填写指南"], columns])
+        listing = form("填写指南-检具清单_2", [["检具清单"], columns, [1, "P1", "轴", "F1", "卡具", 1]])
+        # Two unrelated tables cannot supply each other's missing header fields.
+        form("附录", [["设备记录"], ["序号", "检具号"]], [["零件记录"], ["零件号", "检具名称"]])
+        form("填写说明", [["清单中应填写序号、零件号、检具号、检具名称"]])
+        report = form("检具清单_2", [["检具认可报告"], ["所附文件", "状态"], ["A", "合格"]])
+        duplicate = form("报告副本", [["检具认可报告"], ["所附文件", "状态"], ["B", "未完成√"]])
+        pdf.save(path)
+
+    carrier = CarrierWorkbook(Original("target", path), book, "pdf", conversion_artifact=ConversionArtifact(success=True, cell_regions=regions))
+    if company == "li":
+        lists, reports = fixture_list_sheets(carrier), fixture_report_sheets(carrier)
+    else:
+        selected = fixture_sheets(carrier)
+        lists, reports = selected.lists, selected.reports
+    assert tuple(lists) == (listing,)
+    assert set(reports) == {report, duplicate}
 
 
 def test_the_title_can_continue_in_the_cell_to_its_right(tmp_path):
@@ -1062,7 +1163,7 @@ def test_the_title_can_continue_in_the_cell_to_its_right(tmp_path):
     assert check(tmp_path, workbook, "L09", 2).status == "NG"
 
 
-def scanned_fixture(tmp_path, readings, rotation=0):
+def scanned_fixture(tmp_path, readings, rotation=0, *, draw=None):
     from types import SimpleNamespace
 
     from audit.tools import scan_transcription as scans
@@ -1075,6 +1176,8 @@ def scanned_fixture(tmp_path, readings, rotation=0):
             page.draw_line((x, 20), (x, 370))
         for y in range(20, 371, 50):
             page.draw_line((10, y), (570, y))
+        if draw is not None:
+            draw(page)
         target = scan.new_page(width=595, height=400)
         target.insert_image(target.rect, stream=page.get_pixmap(dpi=150).tobytes("png"))
         target.set_rotation(rotation)
@@ -1279,6 +1382,42 @@ def test_a_visual_technical_failure_is_an_execution_error(tmp_path, converted, m
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
 # L10
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+
+@pytest.mark.parametrize(
+    ("number", "visible", "reported", "expected"),
+    [(4, False, False, "UNABLE"), (4, False, True, "UNABLE"), (4, True, True, "PASS"), (5, False, True, "UNABLE"), (5, False, False, "NG")],
+)
+def test_scanned_tooling_keeps_obscured_fields_separate_from_visible_pictures_and_signatures(tmp_path, number, visible, reported, expected):
+    from audit.engine.runtime import bind_runtime
+
+    blank = [""] * 7
+    header = ["工艺类型", "一级分总成零件名称", "模具制造供应商", "实物照片", "模具存放地点", "", ""]
+    body = ["注塑", "壳体", "某厂", "■", "仓库", "", ""]
+    signature = ["编制", "■", "审核", "", "批准", "", ""]
+    table = {"title": None, "columns": blank, "rows": [header, body, blank, signature, *[blank] * 4]}
+    reading = {"title": None, "header": [], "tables": [table]}
+
+    def draw(page):
+        page.draw_rect((250, 20, 330, 70), fill=(0.8,) * 3)
+        page.draw_rect((256, 75, 324, 115), fill=(0, 0, 0))
+        page.draw_rect((98, 179, 162, 190), fill=(0, 0, 0))
+        if visible:
+            photo = BytesIO()
+            Image.linear_gradient("L").save(photo, format="PNG")
+            page.insert_image((256, 126, 324, 165), stream=photo.getvalue())
+
+    def observe(response_schema, **kwargs):
+        return {"_Cells": {"cells": []}, "_PhotoColumn": {"photograph": reported}, "_SignatureMarks": {"editor": reported, "reviewer": reported}}[response_schema["schema"]["title"]]
+
+    path, runtime = scanned_fixture(tmp_path, (reading, reading), rotation=90, draw=draw)
+    runtime.read_ocr_visual_facts = observe
+    with bind_runtime(runtime):
+        item = run(clause_of("L10", number), path)
+    assert item.status == expected
+    if expected == "NG":
+        assert any(isinstance(out, Violated) and "审核" in out.defect.observation for out in item.proof.outcomes)
+
 
 TOOLING_HEADERS = [
     "工艺类型",

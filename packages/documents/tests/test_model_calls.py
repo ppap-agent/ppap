@@ -115,12 +115,17 @@ def test_invalid_vision_output_reports_only_the_final_safe_reason(wire, reason):
     # A previous attempt must not mask the reason for the final failure.
     answers.extend([httpx.Response(200, json=reply("null" if reason != "non_object" else "not JSON")), httpx.Response(200, json=body)])
     kept = Kept()
+    code = "token_limit" if reason == "token_limit" else "invalid_output"
     with model_access_scope(scoped), model_call_recorder(kept), model_call_scope(target="file-1", clause="PFD:3"), model_call_scope(page="2"):
-        with pytest.raises(AIError, match="^invalid_output$"):
+        with pytest.raises(AIError, match=f"^{code}$"):
             run_json("ocr_evidence", purpose="vision", prompt="read", images=[PNG], schema={"type": "object", "properties": {}})
     (record,) = kept.records
     assert len(sent) == 2
-    assert record["code"] == "invalid_output" and record["output_reason"] == reason
+    assert record["code"] == code
+    if code == "token_limit":
+        assert record["usage"] == {"input_tokens": 22, "output_tokens": 14, "source": "provider"}
+    else:
+        assert record["output_reason"] == reason
     assert record["answer"] is None and record["scope"] == {"target": "file-1", "clause": "PFD:3", "page": "2"}
     stored = json.dumps(record)
     assert "private-field" not in stored and not CREDENTIAL.search(stored)

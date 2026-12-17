@@ -10,7 +10,7 @@ from audit.checkers.uaes.U17.checker import clause_1, clause_3, clause_6, clause
 from audit.contracts import AuditInput, GroupContextInput
 from audit.customer_leaves import leaf_rules
 from audit.engine.rule_engine import Decision, ReadAbort
-from audit.proofs import ClauseProof, ConflictDefect, SupplyDefect, UnreadGap
+from audit.proofs import ClauseProof, ConflictDefect, ReadFailure, SupplyDefect, UnreadGap
 from documents.original import Original
 from openpyxl import Workbook
 
@@ -63,9 +63,8 @@ def test_exact_mismatch_and_its_coordinate_survive_an_unclear_peer(tmp_path, mis
     points = checked_proof(result, doc, *files).proof_points()
     (supply,) = (p for p in points if isinstance(p, SupplyDefect))
     assert (supply.mode, supply.part_number, supply.found_part_number) == ("wrong_part", "P-111", "P-999")
-    # The unclear plan read first stays open beside the mismatch; read after the mismatch, it is never opened.
-    assert ("incomplete.xlsx" in result.suggestions and "另未核实" in result.suggestions) is missing_first
-    assert {p.point_id for p in points if isinstance(p, UnreadGap)} == {"plan-header" if missing_first else "plans-unchecked"}
+    assert "incomplete.xlsx" in result.suggestions and "另未核实" in result.suggestions
+    assert {p.point_id for p in points if isinstance(p, UnreadGap)} == {"plan-header"}
     assert "B2零件号“P-999”" in result.suggestions and "B1零件号" not in result.suggestions
     assert result.evidence
     located = [({**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id}, source.excerpt) for source in result.evidence.sources]
@@ -114,7 +113,7 @@ def test_only_an_unreadable_potential_plan_blocks_non_applicability(tmp_path, ro
     assert clause_7(doc, group(doc, unavailable={"peer": role})).status == status
 
 
-def test_missing_peer_is_na_and_a_proved_mismatch_stops_before_the_broken_plan(tmp_path):
+def test_missing_peer_is_na_and_a_broken_plan_does_not_hide_a_proved_mismatch(tmp_path):
     doc = warrant(tmp_path / "warrant.pdf", "Customer Part Number: P-111", "Part Name: Valve body")
     mismatch = plan(tmp_path, "mismatch", ("零件号", "P-999"), ("零件名称", "Valve body"))
     broken_path = tmp_path / "broken.xlsx"
@@ -125,8 +124,8 @@ def test_missing_peer_is_na_and_a_proved_mismatch_stops_before_the_broken_plan(t
     result = clause_7(doc, group(doc, mismatch, broken))
     assert result.status == "NG"
     points = checked_proof(result, doc, mismatch, broken).proof_points()
-    assert any(isinstance(p, UnreadGap) and p.point_id == "plans-unchecked" for p in points)
-    assert "broken.xlsx" not in result.suggestions and "P-999" in result.suggestions
+    assert any(isinstance(p, UnreadGap) and p.failure is ReadFailure.FAILED and "broken.xlsx" in p.reason for p in points)
+    assert any(isinstance(p, SupplyDefect) and p.found_part_number == "P-999" for p in points)
     assert result.evidence and any(source.excerpt == "P-999" for source in result.evidence.sources)
 
 
@@ -214,16 +213,14 @@ def test_missing_or_printed_signature_does_not_hide_the_missing_seal(tmp_path, m
     assert any("联系信息未能辨识" in note for note in proof.notes)
 
 
-def test_a_warrant_own_failure_opens_no_plan_and_claims_no_plan_comparison(tmp_path):
-    doc = warrant(tmp_path / "warrant.pdf", "Customer Part Number: TBD", "Part Name: Valve body")
-    untouched = plan(tmp_path, "p", ("零件号", "P-111"), ("零件名称", "Valve body"))
-
-    result = clause_7(doc, group(doc, untouched))
-
-    assert result.status == "NG"
-    points = checked_proof(result, doc, untouched).proof_points()
-    assert any(isinstance(p, UnreadGap) and p.point_id == "plans-unchecked" for p in points)
-    assert "TBD" in result.suggestions and "表头不一致" not in result.suggestions and "p.xlsx" not in result.suggestions
+def test_missing_warrant_name_does_not_hide_either_wrong_part(tmp_path):
+    doc = warrant(tmp_path / "warrant.pdf", "Customer Part Number: P-111", "Part Name: TBD")
+    plans = [plan(tmp_path, number, ("零件号", number), ("零件名称", "Valve body")) for number in ("P-222", "P-333")]
+    result = clause_7(doc, group(doc, *plans))
+    points = checked_proof(result, doc, *plans).proof_points()
+    assert result.status == "NG" and any(p.point_id == "part_name" for p in points)
+    assert {p.found_part_number for p in points if isinstance(p, SupplyDefect)} == {"P-222", "P-333"}
+    assert not any(isinstance(p, ConflictDefect) for p in points)
 
 
 def test_unseen_contact_field_is_stated_as_unseen_not_missing(tmp_path, monkeypatch):

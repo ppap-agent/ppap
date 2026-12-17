@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 from typing import Any, cast
 
 from audit.checker_lib.report_headers import TEST_REPORT
@@ -47,7 +46,7 @@ def report_seal(query: SearchInput[ReportSeal]) -> ClauseProof | PreparedProof:
                         data = getattr(image, "_ppap_cached_data", None) or image._data()
                         if not data:
                             present = None
-                        elif detect_seal("data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")):
+                        elif detect_seal(data):
                             return ClauseProof(outcomes=(Met(witnesses=(site,), summary="试验报告工作表检测到印章"),))
                     except Exception:
                         present = None

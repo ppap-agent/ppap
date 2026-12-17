@@ -161,12 +161,27 @@ def test_feature_class_is_not_a_defect_owned_by_the_reference_document(tmp_path)
     # Said like the empty or several-row case: which characteristic, what each side marks, and the PFMEA row to mark.
     assert mismatch.kind == "scope_defect"
     assert (mismatch.requirement, mismatch.observation) == ("PFMEA第3行的类别栏标“SC”，与特殊特性清单一致", "特性“椭圆度 3±1”在特殊特性清单标“SC”，PFMEA第3行“椭圆度”的类别栏写的是“CC”")
-    assert [(site["sheet"], site["cell"]) for site in locs(mismatch)] == [("特殊特性清单", "C3"), ("PFMEA", "H3"), ("PFMEA", "A3")]
+    assert {(site["sheet"], site["cell"]) for site in locs(mismatch)} == {("特殊特性清单", "A3"), ("特殊特性清单", "B3"), ("特殊特性清单", "C3"), ("PFMEA", "H3"), ("PFMEA", "A3"), ("PFMEA", "B3")}
     pg = book(tmp_path / "pg.xlsx", "PGQP1", [part, ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备", "公差"], ["孔深", "SC", "光学仪", "13±1"]])
     (absent,) = points(cover_by_keys(pf, batch(pg, "E12")))
     assert absent.kind == "scope_defect"
     assert {(site["sheet"], site.get("cell")) for site in locs(absent)[:2]} == {("PGQP1", "A3"), ("PGQP1", "D3")}
     assert all(site["kind"] == "xlsx_range" and site["sheet"] == "PFMEA" for site in locs(absent)[2:])
+
+
+@pytest.mark.parametrize(("feature", "status"), [("椭圆度", "PASS"), ("夹持偏移", "NG")])
+def test_plan_requires_both_keys_in_the_analysed_fields(tmp_path, feature, status):
+    part = ["零件号", "P-943"]
+    pf = book(
+        tmp_path / "study.xlsx", "PFMEA", [part, ["项目/功能", "要求", "潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "CLASS类别"], ["椭圆度", "3±1", "变形", "夹持偏移", 5, 4, 6, "CC"]]
+    )
+    matching = book(tmp_path / "matching.xlsx", "PGQP1", [part, ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备", "公差"], [feature, "CC", "光学仪", "3±1"]])
+    proof = _proof(cover_by_keys(pf, batch(matching, "E12")))
+    assert proof.status == status
+    if status == "NG":
+        return
+    cells = {(s.locator.sheet, s.locator.cell) for s in proof.cited_sources() if s.locator.kind == "xlsx_cell"}
+    assert {("PGQP1", "A3"), ("PGQP1", "B3"), ("PGQP1", "D3"), ("PFMEA", "A3"), ("PFMEA", "B3"), ("PFMEA", "H3")} <= cells
 
 
 @pytest.mark.usefixtures("frozen_uaes_proofs")
@@ -206,6 +221,130 @@ def test_only_a_process_characteristic_can_match_the_failure_cause(tmp_path, rol
     assert result.status == expected, result.suggestions
 
 
+_FEATURE_HEAD = ["项目/功能", "要求", "潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "CLASS类别", "工序名称"]
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+def test_identical_class_corrections_on_different_pfmea_sheets_remain_independent(tmp_path):
+    part = ["零件号", "P-943"]
+    pf = book(tmp_path / "study.xlsx", "PFMEA 1", [part, _FEATURE_HEAD, ["外径", "3±1", "变形", "定位", 5, 4, 6, "CC"]])
+    workbook = load_workbook(pf)
+    sheet = workbook.copy_worksheet(workbook.active)
+    sheet.title = "PFMEA 2"
+    sheet["B3"] = "6±1"
+    workbook.save(pf)
+    workbook.close()
+    plan = book(tmp_path / "plan.xlsx", "PGQP1", [part, ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备", "公差"], ["外径", "SC", "光学仪", "3±1"], ["外径", "SC", "光学仪", "6±1"]])
+    found = points(cover_by_keys(pf, batch(plan, "E12")))
+    origins = [{s.locator.sheet for s in point.sources if s.locator.kind == "xlsx_cell" and s.locator.cell == "H3"} for point in found]
+    assert len(origins) == 2
+    for title in ("PFMEA 1", "PFMEA 2"):
+        assert {title} in origins
+        assert title in found[origins.index({title})].requirement
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+@pytest.mark.parametrize("plan", [False, True])
+def test_mixed_feature_result_keeps_each_proven_pair_with_its_own_operands(tmp_path, plan):
+    part = ["零件号", "P-943"]
+    pf = book(tmp_path / "study.xlsx", "PFMEA", [part, _FEATURE_HEAD, ["外径", "3±1", "变形", "定位", 5, 4, 6, "CC"], ["内径", "7±1", "变形", "定位", 5, 4, 6, "SC"]])
+    rows = [["外径", "CC", "光学仪", "3±1"], ["孔深", "SC", "光学仪", "5±1"], ["内径", "SC", "光学仪", "7±1"]]
+    if plan:
+        other = book(tmp_path / "plan.xlsx", "PGQP1", [part, ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备", "公差"], *rows])
+        proof = _proof(cover_by_keys(pf, batch(other, "E12")))
+    else:
+        other = book(tmp_path / "list.xlsx", "特殊特性清单", [part, ["特殊特性名称", "特性值", "特殊特性符号"], *[[r[0], r[3], r[1]] for r in rows]])
+        proof = _proof(cover_by_identity_and_keys(pf, batch(other, "T12")))
+    assert proof.status == "NG"
+    assert proof.scope.total == proof.scope.checked == 3
+    witnesses = [{(s.locator.sheet, s.locator.cell) for s in point.witnesses if s.locator.kind == "xlsx_cell"} for point in proof.outcomes if isinstance(point, Met)]
+    assert len(witnesses) == 2
+    for own, peer in [(3, 3), (4, 5)]:
+        keys = {("PFMEA", f"{col}{own}") for col in "ABH"}
+        keys.update(("PGQP1" if plan else "特殊特性清单", f"{col}{peer}") for col in ("ABD" if plan else "ABC"))
+        assert sum(keys <= group for group in witnesses) == 1
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+@pytest.mark.parametrize("other_sheet", [False, True])
+def test_unlabelled_part_candidates_do_not_disappear_when_another_sheet_has_one_code(tmp_path, other_sheet):
+    row = ["外径", "3±1", "变形", "偏移", 5, 4, 6, "CC", "成形"]
+    pf = book(tmp_path / "study.xlsx", "PFMEA", [[None, "XA123Z"], [None, "23Z"], _FEATURE_HEAD, row])
+    if other_sheet:
+        workbook = load_workbook(pf)
+        following = workbook.create_sheet("PFMEA 2")
+        for values in ([None, "XA123Z"], _FEATURE_HEAD, row):
+            following.append(values)
+        workbook.save(pf)
+        workbook.close()
+    scl = book(tmp_path / "list.xlsx", "特殊特性清单", [["零件号", "XA123Z"], ["特殊特性名称", "特性值", "特性类别"], ["外径", "3±1", "CC"]])
+    proof = _proof(cover_by_identity_and_keys(pf, batch(scl, "T12")))
+    assert proof.status == "UNABLE"
+    assert {"B1", "B2"} <= {s.locator.cell for gap in gaps(proof) for s in gap.sources if s.locator.kind == "xlsx_cell" and s.locator.sheet == "PFMEA"}
+
+
+_PROCESS_HEAD = ["过程特殊特性", "过程特性值", "过程特性类别", "工序名称"]
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+@pytest.mark.parametrize(("last", "status"), [("CC", "PASS"), ("SC", "UNABLE")])
+def test_text_feature_proves_every_candidate_and_both_operations(tmp_path, last, status):
+    part = ["零件号", "P-943"]
+    rows = [["工件", "清洁", "残留", "除油", 5, 4, 6, mark, "清洗"] for mark in ("CC", "CC", last)]
+    pf = book(tmp_path / "study.xlsx", "PFMEA", [part, _FEATURE_HEAD, *rows])
+    scl = book(tmp_path / "list.xlsx", "特殊特性清单", [part, _PROCESS_HEAD, ["除油", "清洁", "CC", "清洗"]])
+    proof = _proof(cover_by_identity_and_keys(pf, batch(scl, "T12")))
+    assert proof.status == status
+    sources = proof.outcomes[0].witnesses if status == "PASS" else gaps(proof)[0].sources
+    assert {s.locator.cell for s in sources if s.file_version_id == "counterpart"} >= {"A3", "B3", "C3", "D3"}
+    assert {s.locator.cell for s in sources if s.locator.sheet == "PFMEA"} >= {f"{col}{row}" for col in "BCDHI" for row in (3, 4, 5)}
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+def test_new_operation_can_only_share_merged_characteristic_keys(tmp_path):
+    part = ["零件号", "P-943"]
+    first = ["除油", "清洁", "残留", "未清洗", 5, 4, 6, "CC", "清洗"]
+    second = [None, None, "歪斜", "偏移", 5, 4, 6, "CC", "装配"]
+    pf = book(tmp_path / "study.xlsx", "PFMEA", [part, _FEATURE_HEAD, first, second])
+    scl = book(tmp_path / "list.xlsx", "特殊特性清单", [part, _PROCESS_HEAD, ["除油", "清洁", "CC", "装配"]])
+    (missing,) = points(cover_by_identity_and_keys(pf, batch(scl, "T12")))
+    cells = {(s["sheet"], s.get("cell")) for s in locs(missing)}
+    assert {("特殊特性清单", "D3"), ("PFMEA", "I3")} <= cells
+    assert any(s.get("start") == "D3" and s.get("end") == "D4" for s in locs(missing))
+
+    workbook = load_workbook(pf)
+    for column in ("A", "B"):
+        workbook.active.merge_cells(f"{column}3:{column}4")
+    workbook.save(pf)
+    workbook.close()
+    proof = _proof(cover_by_identity_and_keys(pf, batch(scl, "T12")))
+    assert proof.status == "PASS"
+    written = {s.locator.cell for s in proof.cited_sources() if s.locator.sheet == "PFMEA"}
+    assert {"A3", "B3", "I4", "H4"} <= written and not written & {"A4", "B4"}
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+def test_unknown_operation_defers_only_its_own_text_feature(tmp_path):
+    part = ["零件号", "P-943"]
+    pf = book(tmp_path / "study.xlsx", "PFMEA", [part, _FEATURE_HEAD, ["除油", "清洁", "残留", "未清洗", 5, 4, 6, "CC", None]])
+    scl = book(tmp_path / "list.xlsx", "特殊特性清单", [part, _PROCESS_HEAD, ["除油", "清洁", "CC", "清洗"], ["扭矩", "无松动", "SC", "装配"]])
+    proof = _proof(cover_by_identity_and_keys(pf, batch(scl, "T12")))
+    (missing,) = points(proof)
+    assert "扭矩" in missing.observation
+    assert any("除油" in gap.reason for gap in gaps(proof))
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+def test_numeric_class_mismatch_keeps_all_paired_sites(tmp_path):
+    part = ["零件号", "P-943"]
+    rows = [["孔径", "3±1", "超差", "偏移", 5, 4, 6, mark, "钻孔"] for mark in ("CC", "CC", "CC", "5")]
+    pf = book(tmp_path / "study.xlsx", "PFMEA", [part, _FEATURE_HEAD, *rows])
+    scl = book(tmp_path / "list.xlsx", "特殊特性清单", [part, _PROCESS_HEAD, ["孔径", "3±1", "SC", "钻孔"]])
+    (mismatch,) = points(cover_by_identity_and_keys(pf, batch(scl, "T12")))
+    assert {s["cell"] for s in locs(mismatch) if s["sheet"] == "PFMEA"} >= {f"{col}{row}" for col in "ABHI" for row in range(3, 7)}
+    assert {s["cell"] for s in locs(mismatch) if s["sheet"] == "特殊特性清单"} >= {"A3", "B3", "C3", "D3"}
+
+
 def test_feature_class_left_empty_or_alike_on_several_rows_is_located(tmp_path):
     # An empty class cell is said empty; several paired rows writing the same are one point naming them all.
     part = ["零件号", "P-943"]
@@ -218,11 +357,11 @@ def test_feature_class_left_empty_or_alike_on_several_rows_is_located(tmp_path):
     counterpart = book(tmp_path / "list.xlsx", "特殊特性清单", [part, ["特殊特性名称", "特性值", "特性类别"], ["椭圆度", "3±1", "SC"], ["孔深", "9±1", "SC"]])
     empty, alike = points(cover_by_identity_and_keys(pf, batch(counterpart, "T12")))
     assert (empty.observation, empty.requirement) == ("特性“椭圆度 3±1”在特殊特性清单标“SC”，PFMEA第3行“椭圆度”的类别栏空着", "PFMEA第3行的类别栏标“SC”，与特殊特性清单一致")
-    assert [site["cell"] for site in locs(empty)] == ["C3", "H3", "A3"]
+    assert {site["cell"] for site in locs(empty) if site["sheet"] == "PFMEA"} == {"A3", "B3", "H3"}
     # Several PFMEA rows alike: each named by its own words, and only the one that is the counterpart takes the mark.
     assert alike.observation == "特性“孔深 9±1”在特殊特性清单第4行标“SC”；PFMEA第4行“孔深”、第5行“孔深”的类别栏写的是“CC”"
     assert alike.requirement == "PFMEA第4行、第5行中与特殊特性清单第4行对应的那一行，类别栏标“SC”"
-    assert [site["cell"] for site in locs(alike)] == ["C4", "H4", "H5", "A4", "A5"]
+    assert {site["cell"] for site in locs(alike) if site["sheet"] == "PFMEA"} == {"A4", "B4", "H4", "A5", "B5", "H5"}
 
 
 def test_counterpart_rows_alike_but_marked_differently_never_ask_one_pfmea_row_for_both_marks(tmp_path):
@@ -253,7 +392,7 @@ def test_two_lists_marking_one_characteristic_differently_ask_the_lists_made_one
     )
     assert point.requirement == "确定这一特性的类别，两份特殊特性清单都改成同一个类别，PFMEA第3行的类别栏照它标"
     # Every list's class cell named is located, where the lists are made one.
-    assert {(site.get("file_version_id"), site["cell"]) for site in locs(point) if site["sheet"] == "特殊特性清单"} == {("a", "C3"), ("a", "C4"), ("b", "C3")}
+    assert {(site.get("file_version_id"), site["cell"]) for site in locs(point) if site["sheet"] == "特殊特性清单" and site["cell"].startswith("C")} == {("a", "C3"), ("a", "C4"), ("b", "C3")}
 
 
 def test_classes_written_apart_by_a_space_are_two_classes(tmp_path):
@@ -295,7 +434,8 @@ def test_rows_of_one_list_asking_the_same_pfmea_rows_for_the_same_class_are_one_
         "《b.xlsx》第3行“2#粗糙度 Rz25”标“CC”；《b.xlsx》第4行“3#粗糙度 Rz25”标“CC”；PFMEA第3行“2#粗糙度”、第4行“3#粗糙度”的类别栏写的是“CC”"
     )
     assert alike.requirement == "确定这几个特性各自的类别，两份特殊特性清单对同一特性标成一样，PFMEA第3行、第4行的类别栏照它标"
-    assert {(site.get("file_version_id"), site["cell"]) for site in locs(alike) if site["sheet"] == "特殊特性清单"} == {("a", "C3"), ("a", "C4"), ("b", "C3"), ("b", "C4")}
+    marks = {(site["file_version_id"], site["cell"]) for site in locs(alike) if site["sheet"] == "特殊特性清单" and site["cell"].startswith("C")}
+    assert marks == {("a", "C3"), ("a", "C4"), ("b", "C3"), ("b", "C4")}
     assert (alone.observation, alone.requirement) == ("《a.xlsx》第5行“椭圆度 3±1”标“SC”，PFMEA第5行“椭圆度”的类别栏空着", "PFMEA第5行的类别栏标“SC”，与《a.xlsx》一致")
 
 
@@ -312,20 +452,35 @@ def test_two_list_rows_asking_one_pfmea_row_for_one_class_are_one_complete_point
     assert point.requirement == "PFMEA第3行的类别栏标“SC”，与特殊特性清单一致"
 
 
+def test_missing_detection_does_not_hide_a_proven_same_condition_severity_conflict(tmp_path):
+    path = tmp_path / "partial.xlsx"
+    book(
+        path,
+        "PFMEA",
+        [["潜在失效模式", "潜在失效原因", "预防控制", "探测控制", "严重度", "频度", "探测度"], ["变形", "夹持偏移", "首检", "目视", 6, 2, None], ["变形", "压力过高", "首检", "目视", 7, 2, 3]],
+    )
+    (same,) = [p for p in points(compare_row_values(path)) if p.point_id.startswith("equal-condition-scores")]
+    assert "6/2和7/2" in same.observation
+    assert {site["cell"] for site in locs(same)} == {"A2", "A3", "C2", "D2", "C3", "D3", "E2", "F2", "E3", "F3"}
+
+
 def test_same_failure_scored_differently_is_located_on_both_rows(tmp_path):
     # The second row's failure mode is merged from the first: its scores still locate the point.
     path = tmp_path / "same.xlsx"
     book(
         path,
         "PFMEA",
-        [["潜在失效模式", "潜在失效原因", "预防控制", "探测控制", "严重度", "频度", "探测度"], ["变形", "夹持偏移", "首检", "目视", 6, 2, 3], [None, "夹持偏移", "首检", "目视", 7, 2, 3]],
+        [["潜在失效模式", "潜在失效原因", "预防控制", "探测控制", "严重度", "频度", "探测度"], ["变形", "夹持偏移", "首检", "目视", 6, 2, 3], [None, "压力过高", "首检", "目视", 7, 2, 3]],
     )
+    unbound = compare_row_values(path)
+    assert unbound.status == "UNABLE"
+    assert any("控制条件" in gap.reason for gap in gaps(unbound))
     workbook = load_workbook(path)
     workbook.active.merge_cells("A2:A3")
     workbook.save(path)
     (same,) = [p for p in points(compare_row_values(path)) if p.point_id.startswith("equal-condition-scores")]
-    assert (same.requirement, same.observation) == ("同一失效的评分改成一致", "第2、3行失效模式、起因、控制相同，S/O/D 写成6/2/3和7/2/3")
-    assert {"E2", "F2", "G2", "E3", "F3", "G3"} <= {site["cell"] for site in locs(same)}
+    assert "6/2/3和7/2/3" in same.observation
+    assert {"A2", "C2", "D2", "C3", "D3", "E2", "F2", "G2", "E3", "F3", "G3"} <= {site["cell"] for site in locs(same)}
 
 
 @pytest.mark.usefixtures("frozen_uaes_proofs")
@@ -354,19 +509,19 @@ def test_pdf_neighbouring_scores_need_an_independent_row_boundary(tmp_path, sepa
 
     path = tmp_path / "risk.pdf"
     rows = [
-        ["潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "RPN"],
-        ["弯曲", "压力偏高", "4", "4", "2", "32"],
-        ["弯曲", "压力偏高", "4", "4", "3", "48"],
+        ["潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "RPN", "预防控制", "探测控制"],
+        ["弯曲", "压力偏高", "4", "4", "2", "32", "首检", "目视"],
+        ["弯曲", "压力偏高", "4", "4", "3", "48", "首检", "目视"],
     ]
     with fitz.open() as document:
-        page = document.new_page(width=700, height=300)
-        for x in range(40, 641, 100):
+        page = document.new_page(width=900, height=300)
+        for x in range(40, 841, 100):
             page.draw_line((x, 40), (x, 160))
         for y in [40, 80, 160]:
-            page.draw_line((40, y), (640, y))
+            page.draw_line((40, y), (840, y))
         page.draw_line((40, 120), (440, 120))
         if separator:
-            page.draw_line((540, 120), (640, 120))
+            page.draw_line((540, 120), (840, 120))
         for i, row in enumerate(rows):
             for j, word in enumerate(row):
                 page.insert_text((46 + j * 100, 65 + i * 40), word, fontname="china-s" if not word.isdigit() else "helv", fontsize=11)
@@ -791,7 +946,7 @@ def test_pfmea_retains_the_first_and_last_defects_around_a_timed_out_batch(tmp_p
     result = compare_row_values(book(tmp_path / "risk.xlsx", "PFMEA", rows))
     assert [receipt.failure for receipt in result.proof.text_readings] == [None, ReadFailure.TIMEOUT, None]
     assert {s.locator.cell for point in points(result) for s in point.sources if s.locator.cell.startswith("G")} == {"G2", "G36"}
-    assert {s.locator.cell for gap in gaps(result) if "超时" in gap.reason for s in gap.sources} == {f"B{i}" for i in range(18, 34)}
+    assert {s.locator.cell for gap in gaps(result) if gap.failure is ReadFailure.TIMEOUT for s in gap.sources} == {f"B{i}" for i in range(18, 34)}
     location_sets = [frozenset(s.locator.cell for s in outcome.witnesses) for outcome in result.proof.outcomes if isinstance(outcome, Met)]
     observed = [cells for cells in location_sets if any(cell.startswith("B") for cell in cells)]
     assert len(observed) == len(set(observed))
@@ -811,8 +966,9 @@ def test_pfmea_control_reading_requires_its_own_occurrence_and_severity_when_bot
     observed = [{s.locator.cell for s in outcome.witnesses} for outcome in result.proof.outcomes if isinstance(outcome, Met)]
     assert {"B2", "D2"} in observed and {"H2", "D2", "E2"} in observed
     assert not any(cells & {"H3", "H4"} for cells in observed)
-    assert not any(s.locator.cell in {"H3", "H4"} for defect in points(result) for s in defect.sources)
-    assert {"H3", "H4"} <= {s.locator.cell for gap in gaps(result) for s in gap.sources}
+    # The unmerged O cells are empty. Neither prevention method can be assessed against O from row 2.
+    assert not any(site["cell"] in {"H3", "H4"} for defect in points(result) for site in locs(defect))
+    assert {point.source.locator.cell for point in points(result) if isinstance(point, TargetDefect)} == {"E3", "E4"}
 
 
 @pytest.mark.usefixtures("frozen_uaes_proofs")
@@ -1071,8 +1227,7 @@ def test_flow_nodes_unanchored_text_box_keeps_the_drawing_layer_unclaimed(tmp_pa
     assert [point.point_id for point in gaps(result)] == ["node-annotations"]
 
 
-def test_flow_cells_beyond_the_read_extent_are_not_said_read(tmp_path):
-    # The numbered storage operation is outside the read extent.
+def test_flow_nodes_include_the_last_operation_after_a_long_blank_span(tmp_path):
     path = tmp_path / "long.xlsx"
     workbook = Workbook()
     ws = workbook.active
@@ -1083,18 +1238,12 @@ def test_flow_cells_beyond_the_read_extent_are_not_said_read(tmp_path):
     ws.cell(11000, 3, "受控 成品入库")
     workbook.save(path)
     nodes = cover_groups(path)
-    assert nodes.status == "UNABLE" and not any(isinstance(p, ScopeDefect) for p in nodes.proof.proof_points())
-    assert gaps(nodes)
-    for source in nodes.evidence.sources:
-        for field in ("cell", "start", "end"):
-            address = getattr(source.locator, field, None)
-            if address:
-                assert int(address.lstrip("ABCDEFGHIJKLMNOPQRSTUVWXYZ")) <= 10000
-    assert "各工作表前10000行、前10000列的单元格" in nodes.suggestions and "已读完" not in nodes.suggestions
+    assert [point.point_id for point in points(nodes)] == ["node:异常处理"]
+    assert not gaps(nodes)
+    assert any(getattr(source.locator, "cell", "") == "C11000" for source in nodes.evidence.sources)
 
 
-def test_flow_legend_beyond_the_read_extent_is_not_said_absent(tmp_path):
-    # A legend past row 10000 is not scanned: the missing legend is said of the extent read only.
+def test_flow_legend_after_a_long_blank_span_is_used(tmp_path):
     path = tmp_path / "long.xlsx"
     workbook = Workbook()
     ws = workbook.active
@@ -1104,7 +1253,9 @@ def test_flow_legend_beyond_the_read_extent_is_not_said_absent(tmp_path):
     ws.cell(10050, 1, "○加工")
     workbook.save(path)
     result = compare_symbols(path)
-    assert result.status == "NG" and "流程图工作表“过程流程图”前10000行、前10000列内工序行以外的单元格中未读到符号图例" in result.suggestions
+    (conflict,) = points(result)
+    assert "加工" in conflict.observation
+    assert {"C3", "A10050"} <= {site.get("cell") for site in locs(conflict)}
 
 
 def test_flow_pdf_legend_is_said_of_the_converted_table(tmp_path, monkeypatch):
@@ -1365,3 +1516,41 @@ def test_adjacent_operations_need_their_own_connector(tmp_path, links, expected)
     _book_with_shape(plain, path, "".join(anchors))
     result = clause_6(Original("target", path), GroupContextInput())
     assert result.status == expected
+
+
+@pytest.mark.parametrize("masked", ["■", "见附件"])
+def test_unresolved_controls_cannot_prove_equal_conditions(tmp_path, masked):
+    rows = [
+        ["潜在失效模式", "潜在失效后果", "潜在失效原因", "预防控制", "探测控制", "严重度", "频度", "探测度", "RPN"],
+        ["划痕", "轻微外观", "刮擦", masked, "人工抽检", 4, 4, 4, 64],
+        ["划痕", "轻微外观", "碰擦", masked, "人工抽检", 3, 4, 4, 48],
+    ]
+    result = compare_row_values(book(tmp_path / "masked.xlsx", "PFMEA", rows))
+    assert result.status == "UNABLE"
+    assert {"D2", "D3"} <= {src.locator.cell for gap in gaps(result) for src in gap.sources}
+
+
+@pytest.mark.parametrize("footer", [[], [["版本号", "改版理由"], ["B", "补入工序"]], [["Prepared 编制", "Approved 批准"]], [["编制", "审核", "批准"]]])
+def test_unrated_causes_are_not_part_of_the_footer(tmp_path, footer):
+    rows = [
+        ["潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "RPN"],
+        ["变形", "定位偏移", 4, 4, 4, 64],
+        ["压痕", "修改说明未同步", None, None, None, None, "备注：沿用工装"],
+        [None, "工装错位"],
+        *footer,
+    ]
+    result = compare_row_values(book(tmp_path / "tail.xlsx", "PFMEA", rows))
+    assert {point.source.locator.cell for point in points(result) if isinstance(point, TargetDefect)} == {"C3", "D3", "E3", "C4", "D4", "E4"}
+
+
+def test_uncertain_tail_preserves_the_earlier_product_and_does_not_inherit_a_rating(tmp_path, monkeypatch):
+    monkeypatch.setattr("audit.checker_lib.visual.observe_excel_region", lambda *args, **kwargs: {"footer": None})
+    rows = [
+        ["潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "RPN"],
+        ["变形", "定位偏移", 4, 4, 4, 61],
+        ["补充说明"],
+    ]
+    result = compare_row_values(book(tmp_path / "tail.xlsx", "PFMEA", rows))
+    (defect,) = points(result)
+    assert {s["cell"] for s in locs(defect)} == {"F2", "C2", "D2", "E2"}
+    assert any("第3行" in gap.reason for gap in gaps(result))

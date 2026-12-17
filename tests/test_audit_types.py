@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from audit.checker_core import ProofChecker, proof_text_reader
 from audit.checker_lib.imports import KERNEL_ONLY, company_import_violations, import_violations
-from audit.clauses import Clause
+from audit.clauses import Clause, check_rule_binding
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.customer_leaves import LEAVES, leaf_rules
 from audit.models import ExcelCell
@@ -62,6 +62,7 @@ def test_every_reviewed_obligation_is_bound_once(preset, suites):
         _assert_data_only(program.obligations)
         assert program.customer == preset.customer, identifier
         plan = program.obligations
+        check_rule_binding(plan, preset_clause_text(program.customer, identifier))
         if isinstance(plan, BoundReport):
             assert plan.layout.doc_type.get_type_name() == preset_document_type(preset), identifier
 

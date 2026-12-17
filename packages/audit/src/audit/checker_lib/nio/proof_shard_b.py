@@ -11,6 +11,7 @@ from documents.table.address import ref
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
+from audit.checker_lib.report_headers import fixture_header_sheets
 from audit.contracts import EvidenceSource
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, FileSpan
@@ -476,26 +477,16 @@ class FixtureSheets:
     scope: ReadScope
 
 
-def _mentions(ws: Worksheet, word: str, *, max_rows: int, max_cols: int) -> bool:
-    key = squash(word)
-    return any(
-        key in squash(value)
-        for values in ws.iter_rows(min_row=1, max_row=min(ws.max_row or 1, max_rows), max_col=min(ws.max_column or 1, max_cols), values_only=True)
-        for value in values
-        if value is not None
-    )
-
-
 def fixture_sheets(carrier: CarrierWorkbook) -> FixtureSheets:
     """Fixture list and approval report by sheet name (a name containing “指南” never counts); only when no sheet is named so, by table header."""
     assert carrier.workbook is not None
     scope = carrier.select_sheets()[1]
-    usable = [sheet for sheet in carrier.workbook.worksheets if "指南" not in squash(sheet.title)]
+    usable = [sheet for sheet in carrier.workbook.worksheets if "指南" not in squash(sheet.title)] if carrier.source_format != "pdf" else []
     lists = [sheet for sheet in usable if "检具清单" in squash(sheet.title)]
     reports = [sheet for sheet in usable if "检具认可报告" in squash(sheet.title)]
     if not lists and not reports:
-        reports = [sheet for sheet in usable if _mentions(sheet, "所附文件", max_rows=80, max_cols=12)]
-        lists = [sheet for sheet in usable if header_row_groups(sheet, (("序号",), ("零件号",)), max_rows=20, max_cols=30) >= 2]
+        reports = fixture_header_sheets(carrier, "检具认可报告", ("所附文件",), rows=80, cols=12)
+        lists = fixture_header_sheets(carrier, "检具清单", ("序号", "零件号"), rows=20, cols=30)
     return FixtureSheets(tuple(lists), tuple(reports), scope)
 
 

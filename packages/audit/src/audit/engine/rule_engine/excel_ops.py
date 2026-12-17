@@ -18,7 +18,7 @@ class DefaultExcelOps:
 
     def __init__(self) -> None:
         self._merged_range_lookup_cache: dict[int, dict[tuple[int, int], Any]] = {}
-        self._effective_row_columns_cache: dict[int, dict[int, tuple[int, ...]] | None] = {}
+        self._effective_row_columns_cache: dict[int, dict[int, tuple[int, ...]]] = {}
         self._checkbox_controls_cache: dict[str, list[tuple[int, int, bool]]] = {}
 
     def _build_merged_range_lookup(self, ws: Worksheet) -> dict[tuple[int, int], Any]:
@@ -40,19 +40,14 @@ class DefaultExcelOps:
         lookup = self._build_merged_range_lookup(ws)
         return lookup.get((row, col))
 
-    def _build_effective_row_columns(self, ws: Worksheet) -> dict[int, tuple[int, ...]] | None:
+    def effective_row_columns(self, ws: Worksheet) -> dict[int, tuple[int, ...]]:
         cache_key = id(ws)
         if cache_key in self._effective_row_columns_cache:
             return self._effective_row_columns_cache[cache_key]
 
         cells = getattr(ws, "_cells", None)
         if not isinstance(cells, dict):
-            logger.warning(
-                "Worksheet [%s] does not expose sparse cells; falling back to declared row width",
-                ws.title,
-            )
-            self._effective_row_columns_cache[cache_key] = None
-            return None
+            raise TypeError("Sparse cell scanning requires a loaded worksheet")
 
         columns_by_row: dict[int, set[int]] = {}
         for (row_index, col_index), cell in cells.items():
@@ -75,9 +70,8 @@ class DefaultExcelOps:
         ws: Worksheet,
         row: int,
     ) -> Iterator[str]:
-        columns_by_row = self._build_effective_row_columns(ws)
-        column_indexes = range(1, ws.max_column + 1) if columns_by_row is None else columns_by_row.get(row, ())
-        for col_index in column_indexes:
+        columns_by_row = self.effective_row_columns(ws)
+        for col_index in columns_by_row.get(row, ()):
             yield self.get_effective_cell_value(ws, row, col_index)
 
     def iter_filled_cell_positions(self, ws: Worksheet, *, row_min: int, row_max: int, col_min: int, col_max: int) -> Iterator[tuple[int, int]]:

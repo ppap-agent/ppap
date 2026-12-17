@@ -6,6 +6,7 @@ from audit.policy import DEEP_REVIEW_CONCURRENCY, DEEP_REVIEW_CONCURRENCY_RANGE,
 
 # Idle protection for standard processing including native preparation.
 CHECK_SECONDS = 6 * 60
+MAX_BODY = 8 * 1024 * 1024
 
 
 # One deep task: the review of one file after its programs ran. It keeps its program result when unfinished.

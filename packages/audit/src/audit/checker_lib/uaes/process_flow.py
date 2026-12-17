@@ -11,13 +11,14 @@ from typing import Any, Literal, NamedTuple
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
+from documents.files.printed import printed_blocks, printed_table, printed_text, printed_words
 from documents.files.text_rows import scanned_pages
 from openpyxl.utils.cell import get_column_letter
 from pydantic import Field, PrivateAttr
 
 from audit.checker_lib.uaes.diagnostic_sites import native_pdf_locator
 from audit.checker_lib.uaes.flowchart import _STEP_CODE, _STEP_NUMBER, graphical_mark, placed_drawings
-from audit.checker_lib.uaes.resources import WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS, combine
+from audit.checker_lib.uaes.resources import combine
 from audit.checker_lib.uaes.resources import flowchart as flow_resources
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
@@ -96,10 +97,6 @@ _AIRTIGHT_NAMES = frozenset({"气密", "气密性检测", "气检"})
 _UNREAD = (OSError, ValueError, KeyError, BadZipFile, ParseError, RuntimeError)
 
 
-# The cells read of a sheet larger than the read extent.
-READ_EXTENT = f"各工作表前{WHOLE_SHEET_ROWS}行、前{WHOLE_SHEET_COLS}列的单元格"
-
-
 class StationRow(NamedTuple):
     step: str
     name: str
@@ -120,7 +117,7 @@ def _operation_rows(page) -> list[FlowRow]:
     rows = []
     for table in page.find_tables().tables:
         columns = None
-        for row, line in zip(table.extract(), table.rows, strict=True):
+        for row, line in zip(printed_table(page, table), table.rows, strict=True):
             headers = [set(map(compact, (cell or "").splitlines())) for cell in row]
             step = next((i for i, labels in enumerate(headers) if labels.intersection((*_STEP_HEADERS, "步骤", "step"))), None)
             if step is not None:
@@ -273,11 +270,10 @@ class Chart(TableRead):
             for page in document:
                 legend: dict[str, str] = {}
                 conflicts: set[str] = set()
-                headed = bool(re.search(r"图例|注释|legend|notes", page.get_text(), re.I))
-                for block in page.get_text("dict")["blocks"]:
-                    for line in block.get("lines", ()):
-                        text = " ".join("".join(span["text"] for span in line["spans"]).split())
-                        if headed and (match := entry.fullmatch(text)):
+                text = printed_text(page)
+                if re.search(r"图例|注释|legend|notes", text, re.I):
+                    for line in text.splitlines():
+                        if match := entry.fullmatch(" ".join(line.split())):
                             activity, mark = (match[1], match[2]) if match[2] else (match[4], match[3])
                             activity = " ".join(activity.strip(" ：:").split())
                             if legend.get(mark, activity) != activity:
@@ -379,12 +375,9 @@ class Chart(TableRead):
                 strip |= box
             detail = (strip + (-mark.width / 2, -mark.height * 2, mark.width / 2, mark.height * 2)) & page.rect
             labels = []
+            words = printed_words(page, clip=detail)
             for box in group:
-                fields = [
-                    compact(word)
-                    for x0, _, x1, _, word, *_ in page.get_text("words", clip=detail)
-                    if x0 < box.x1 and x1 > box.x0 and re.search(r"签名|签字|作成|审核|编制|批准|signed|approved|prepared|checked", word, re.I)
-                ]
+                fields = [compact(word) for x0, _, x1, _, word, *_ in words if x0 < box.x1 and x1 > box.x0 and re.search(r"签名|签字|作成|审核|编制|批准|signed|approved|prepared|checked", word, re.I)]
                 if len(fields) != 1:
                     return None
                 labels.append(fields[0])
@@ -414,7 +407,7 @@ class Chart(TableRead):
             for page in document:
                 n = page.number + 1
                 transcribed = self.facts.transcribed_page(version, n) is not None
-                for block in page.get_text("dict", flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)["blocks"]:
+                for block in printed_blocks(page):
                     for line in block.get("lines", ()):
                         text = "".join(span["text"] for span in line["spans"])
                         if transcribed:
@@ -426,7 +419,7 @@ class Chart(TableRead):
         import fitz
 
         with fitz.open(str(self.doc.path)) as document:
-            return [(page.number + 1, _text(page.get_text())) for page in document]
+            return [(page.number + 1, _text(printed_text(page))) for page in document]
 
     def station_parts(self, sheet, header) -> frozenset[str]:
         """Keep conflicting labelled part numbers visible to the three-way match."""

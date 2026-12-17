@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import date, datetime, time
-from functools import cached_property
+from functools import cached_property, lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from documents.excel.drawing_anchors import worksheet_markup
 from documents.read_limits import ReadLimits, preflight, within
 from documents.table.address import ref
+
+if TYPE_CHECKING:
+    from documents.files.printed import PrintedText
 
 
 @dataclass(frozen=True)
@@ -32,6 +36,26 @@ class Original:
     def rendered_regions(self) -> dict[tuple, tuple[bytes, int, int]]:
         """Rendered pixels and dimensions; retain no model observations or document handles."""
         return {}
+
+    @cached_property
+    def printed_page(self) -> Callable[[int], PrintedText | None]:
+        """Keep only the latest cited page. Never keep the PDF handle or render other pages."""
+        import fitz
+
+        from documents.files.printed import PrintedText
+
+        path = self.path
+
+        @lru_cache(maxsize=1)
+        def read(number: int) -> PrintedText | None:
+            with fitz.open(path) as document:
+                if document.needs_pass or not 1 <= number <= document.page_count:
+                    return None
+                page = document[number - 1]
+                page.set_rotation(0)
+                return PrintedText(page)
+
+        return read
 
     @cached_property
     def content(self) -> bytes:

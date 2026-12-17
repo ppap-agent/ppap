@@ -87,7 +87,10 @@ async def read_visual_facts(images: list[bytes], prompt: str, *, response_schema
 
     schema = {**response_schema["schema"], "title": response_schema.get("name", "answer")}
     remaining = clause_seconds_left()
-    timeout = 120.0 if remaining is None else min(120.0, remaining)
+    # Reasoning tokens consume the same response budget as printed text.
+    # Keep a finite call limit and never extend the enclosing review deadline.
+    limit = max(120.0, max_output_tokens / 50)
+    timeout = limit if remaining is None else min(limit, remaining)
     if timeout <= 0:
         raise TimeoutError("原件图像读取超时。")
 

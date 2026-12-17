@@ -29,6 +29,7 @@ class ConversionArtifact(BaseModel):
     xlsx_path: Optional[str] = None
     strategy_used: str = "unknown"
     cell_regions: PdfCellRegions = Field(default_factory=dict)
+    page_sections: dict[int, str] = Field(default_factory=dict)
     diagnostics: Dict[str, Any] = Field(default_factory=dict)
     temp_files: List[str] = Field(default_factory=list)
 

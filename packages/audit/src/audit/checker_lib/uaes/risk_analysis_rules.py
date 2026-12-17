@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
-
+from audit.presets import preset_clause_text
 from audit.proofs import (
-    BoundsCriterion,
+    RiskScores,
     SearchCriterion,
     SearchRole,
 )
@@ -21,4 +20,26 @@ _HISTORY = SearchCriterion(
     }
 )
 
-_INITIAL_SCORE = BoundsCriterion(unit="分", lower=Decimal(1), upper=Decimal(10), integer_only=True, require_number=True)
+SCORE_RULES = RiskScores(
+    safety_min=9,
+    cosmetic=(2, 4),
+    absent_control_max=3,
+    physical_control_min=8,
+    lock_required_at=9,
+    manual_sample_max=3,
+    automatic_min=8,
+    detection_review_below=3,
+    action_severity=9,
+    high_rpn_above=100,
+)
+
+
+def matches_scores(rule: str, plan: RiskScores) -> bool:
+    """Substitute declared score parameters in the reviewed rule, leaving all other obligations intact."""
+    reviewed = preset_clause_text("UAES", "PFMEA:2")
+    wanted = plan.quotes
+    for key, clause in SCORE_RULES.quotes.items():
+        if clause not in reviewed:
+            return False
+        reviewed = reviewed.replace(clause, wanted[key])
+    return reviewed == rule

@@ -14,7 +14,7 @@ def core_response(
 ) -> ExecuteResponse:
     """``deep`` is given exactly for a deep-mode round: the review state of each target for which deep review applies.
 
-    ``reviews`` holds the deep reviewer's record per (file, clause): confirmed, corrected (changed verdict),
+    ``reviews`` holds the deep reviewer's record per (file, clause): confirmed, corrected (new findings or changed verdict),
     amended (changed point evidence only), or rejected (program result retained).
     """
     targets = {target.file_version_id: target for target in snapshot.targets}

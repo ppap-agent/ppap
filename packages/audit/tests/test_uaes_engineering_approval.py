@@ -563,6 +563,32 @@ def test_each_repeated_remark_and_its_qualifications_stay_in_scope(monkeypatch, 
             assert [fact.quote for fact in _read(text)] == [sentence, sentence]
 
 
+@pytest.mark.parametrize("operation", ["cea_remark_facts", "cea_promised_date"])
+def test_approval_unread_route_cannot_establish_a_missing_list_but_a_confirmed_route_can(tmp_path, monkeypatch, operation):
+    from types import SimpleNamespace
+
+    from audit.proofs import ReadFailure
+    from documents.ai import AIError
+
+    def observe(task, **kwargs):
+        if task == operation:
+            raise AIError("receipt_unknown")
+        assert task == "cea_remark_facts"
+        return SimpleNamespace(output={"s1": {"coverage": "complete", "facts": [{"kind": "conditional_approval", "assertion": "affirmed", "scope": "current_approval"}]}})
+
+    monkeypatch.setattr("audit.tools.text.get_runtime", lambda: SimpleNamespace(allow_model_tools=True))
+    monkeypatch.setattr("documents.ai.run_json", observe)
+    book = Workbook()
+    cover(book, "偏差认可，截止2099-12-31")
+    path = save(book, tmp_path / "认可.xlsx")
+    proof = verified(clause_1(path), path)
+    points = proof.proof_points()
+    (gap,) = [p for p in points if isinstance(p, UnreadGap)]
+    assert gap.failure is ReadFailure.RECEIPT_UNKNOWN and [s.locator.cell for s in gap.sources] == ["A9"]
+    assert proof.status == ("UNABLE" if operation == "cea_remark_facts" else "NG")
+    assert [p.document for p in points if isinstance(p, SupplyDefect)] == ([] if operation == "cea_remark_facts" else ["偏差认可汇总清单"])
+
+
 def test_approval_review_binds_the_original_sentence_and_forbids_an_extra_verdict(tmp_path, text_model):
     from types import SimpleNamespace
     from unittest.mock import patch

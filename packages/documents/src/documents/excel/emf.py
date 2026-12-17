@@ -3,6 +3,9 @@
 import io
 import struct
 from pathlib import Path
+from xml.etree import ElementTree as ET
+
+from documents.excel.drawing_anchors import _drawing_object
 
 
 def framed_inscription(data: bytes) -> str | None:
@@ -78,7 +81,30 @@ def framed_inscription(data: bytes) -> str | None:
     return None
 
 
-def placed_inscriptions(path: Path, data: dict):
+def _whole_picture(anchor: ET.Element, relationship: str) -> bool:
+    """The embedded picture alone must account for the entire anchored object."""
+    picture = _drawing_object(anchor, "pic")
+    if picture is None:
+        return False
+    identity = picture.find("{*}nvPicPr/{*}cNvPr")
+    fill = picture.find("{*}blipFill")
+    if identity is None or identity.get("hidden") in {"1", "true"} or fill is None:
+        return False
+    blip = fill.find("{*}blip")
+    embed = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
+    if blip is None or blip.get(embed) != relationship or any(node.tag.rsplit("}", 1)[-1] != "extLst" for node in blip):
+        return False
+    # A cropped, tiled or masked original cannot establish what the sheet actually displays.
+    geometry = picture.find("{*}spPr/{*}prstGeom")
+    return (
+        geometry is not None
+        and geometry.get("prst") == "rect"
+        and fill.find("{*}stretch") is not None
+        and not any(value != "0" for rect in (*fill.findall("{*}srcRect"), *fill.findall("{*}stretch/{*}fillRect")) for value in rect.attrib.values())
+    )
+
+
+def placed_inscriptions(path: Path, data: dict, *, whole_picture: bool = False):
     """Framed inscriptions in placed EMFs, with their own table and anchor."""
     if data["source"]["format"] not in {".xlsx", ".xlsm"}:
         return []
@@ -89,11 +115,21 @@ def placed_inscriptions(path: Path, data: dict):
     if hashlib.sha256(raw).hexdigest() != data["source"]["sha256"]:
         raise ValueError("Source changed while reading placed graphics")
     found = []
+    drawings: dict[str, ET.Element] = {}
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         for table in data["tables"]:
             for visual in table.get("visual_evidence", []):
                 for reference in visual.get("references", []):
                     if str(reference.get("part", "")).lower().endswith(".emf"):
+                        if whole_picture:
+                            if visual["kind"] not in {"oneCellAnchor", "twoCellAnchor"} or len(visual["references"]) != 1:
+                                continue
+                            source = visual["source"]
+                            part = source["part"]
+                            if part not in drawings:
+                                drawings[part] = ET.fromstring(archive.read(part))
+                            if not _whole_picture(drawings[part][source["anchor_index"] - 1], reference["relationship_id"]):
+                                continue
                         text = framed_inscription(archive.read(reference["part"]))
                         if text:
                             found.append((table, visual, text))

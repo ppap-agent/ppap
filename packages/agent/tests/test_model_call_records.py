@@ -12,7 +12,7 @@ import ssl
 from contextlib import contextmanager
 from io import BytesIO
 from threading import BoundedSemaphore, Thread
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
@@ -91,10 +91,12 @@ def guest_call(base_url, token, *, timeout=10):
         return run_json("rule_text_evidence", instructions="judge", prompt="原文片段", max_tokens=50, timeout=timeout)
 
 
-def agent_request(base_url, token):
+def agent_request(base_url, token, *, stream=False):
     """The deep review agent's own request, with an inline image."""
     image = {"type": "input_image", "image_url": "data:image/png;base64," + base64.b64encode(PNG).decode()}
     body = {"model": "text-m", "input": [{"role": "user", "content": [{"type": "input_text", "text": "look"}, image]}]}
+    if stream:
+        body["stream"] = True
     port = int(base_url.split(":")[2].split("/")[0])
     client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
@@ -106,13 +108,39 @@ def agent_request(base_url, token):
 
 
 def test_direct_call_recovers_before_post_without_repeating_the_model_request():
+    import select
+    import time
+
     log = Log()
     with gateway(log) as (base_url, token, upstream):
-        upstream.return_value.connect.side_effect = [ssl.SSLEOFError(), None]
-        assert guest_call(base_url, token).output == {"relation": "supports"}
-    assert upstream.return_value.connect.call_count == 2
+        start = time.monotonic()
+
+        def reconnect():
+            if clock.monotonic.return_value < start + 175:
+                raise ssl.SSLEOFError()
+
+        def advance(r, w, x, timeout):
+            clock.monotonic.return_value += timeout
+            return select.select(r, w, x, 0)
+
+        upstream.return_value.connect.side_effect = reconnect
+        with patch("agent.execution.gateway.time", wraps=time) as clock, patch("agent.execution.gateway.select") as sockets:
+            sockets.select.side_effect = advance
+            clock.monotonic.return_value = start
+            assert guest_call(base_url, token, timeout=327).output == {"relation": "supports"}
     upstream.return_value.request.assert_called_once()
     assert len(log.records) == 1
+
+
+def test_certificate_failure_is_not_retried_or_charged_as_an_unknown_send():
+    log = Log()
+    with gateway(log) as (base_url, token, upstream):
+        upstream.return_value.connect.side_effect = ssl.SSLCertVerificationError()
+        with pytest.raises(AIError, match="not_sent"):
+            guest_call(base_url, token)
+    upstream.return_value.connect.assert_called_once()
+    upstream.return_value.request.assert_not_called()
+    assert not log.records
 
 
 def test_queued_call_and_missing_post_receipt_have_distinct_outcomes():
@@ -128,7 +156,190 @@ def test_queued_call_and_missing_post_receipt_have_distinct_outcomes():
         upstream.return_value.request.assert_called_once()
     [(record, _, _)] = log.records
     assert record["code"] == "receipt_unknown"
+    assert (record["transport_phase"], record["transport_error"], record["provider_status"]) == ("provider_headers", "RemoteDisconnected", 0)
     assert {"queue_ms", "connect_ms", "write_ms"} <= record["gateway_ms"][0].keys()
+
+
+def test_missing_receipt_after_headers_keeps_the_status_of_its_own_request():
+    log = Log()
+    with gateway(log) as (base_url, token, upstream):
+        upstream.return_value.getresponse.side_effect = None
+        response = upstream.return_value.getresponse.return_value
+        response.status = 200
+        response.read1.side_effect = [b"{", ConnectionResetError()]
+        with pytest.raises(AIError, match="receipt_unknown"):
+            guest_call(base_url, token)
+        upstream.return_value.request.assert_called_once()
+    [(record, _, _)] = log.records
+    assert (record["transport_phase"], record["transport_error"], record["provider_status"], record["response_bytes"]) == ("provider_read", "ConnectionResetError", 200, 1)
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n", b"\r"], ids=["lf", "crlf", "cr"])
+def test_sse_receipt_accepts_multiple_data_lines_and_split_separators(newline):
+    log = Log()
+    stream = newline.join([b'\xef\xbb\xbfdata:{"type":"response.completed",', b": keep-alive", b'data: "response":' + json.dumps(REPLY).encode() + b"}", b"", b""])
+    with gateway(log) as (base_url, token, upstream), patch("agent.execution.gateway.streams_only", return_value=True):
+        response = Mock(status=200, length=0)
+        response.read1.side_effect = [bytes([byte]) for byte in stream] + [b""]
+        upstream.return_value.getresponse.side_effect = [response]
+        assert guest_call(base_url, token).output == {"relation": "supports"}
+        upstream.return_value.request.assert_called_once()
+
+
+@pytest.mark.parametrize("events", [("response.failed", "response.completed"), ("response.completed", "error"), ("response.completed", "response.completed")])
+def test_contradictory_stream_cannot_supply_a_reusable_answer(events):
+    log = Log()
+    replies = (REPLY, {**REPLY, "output": []} if events[0] == events[1] else REPLY)
+    stream = b"".join(b"data: " + json.dumps({"type": kind, "response": reply}).encode() + b"\n\n" for kind, reply in zip(events, replies, strict=True))
+    with gateway(log) as (base_url, token, upstream), patch("agent.execution.gateway.streams_only", return_value=True):
+        response = Mock(status=200, length=0)
+        response.read1.side_effect = [stream, b""]
+        upstream.return_value.getresponse.side_effect = [response]
+        with pytest.raises(AIError, match="receipt_unknown"):
+            guest_call(base_url, token)
+        upstream.return_value.request.assert_called_once()
+    [(record, _, _)] = log.records
+    assert record["answer"] is None
+    assert record["transport_phase"] == "provider_read" and record["last_event"] == events[-1]
+    assert record["transport_error"] == "ConflictingProviderEvents"
+
+
+def test_review_does_not_price_a_stream_from_two_conflicting_usage_receipts():
+    log = Log()
+    events = ({"type": "response.failed", "response": {"usage": {"input_tokens": count, "output_tokens": 3}}} for count in (5, 8))
+    wire = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
+    with gateway(log) as (base_url, token, upstream), patch("agent.execution.gateway.streams_only", return_value=True):
+        upstream.return_value.getresponse.side_effect = [Mock(status=200, length=0, read1=BytesIO(wire).read1)]
+        assert agent_request(base_url, token)[0] == 502
+    [(record, _, _)] = log.records
+    assert record["transport_error"] == "ConflictingProviderEvents"
+    assert record["usage"] is None and record["response"] is None
+
+
+def test_interrupted_stream_keeps_the_last_committed_event_without_accepting_or_reposting_the_unfinished_answer():
+    log = Log()
+    created = b'data: {"type":"response.created"}\n\n'
+    unfinished = b'data: {"type":"response.completed","response":' + json.dumps(REPLY).encode() + b"}\n"
+    with gateway(log) as (base_url, token, upstream), patch("agent.execution.gateway.streams_only", return_value=True):
+        response = Mock(status=200, length=0)
+        response.read1.side_effect = [created, unfinished, b""]
+        upstream.return_value.getresponse.side_effect = [response]
+        with pytest.raises(AIError, match="receipt_unknown"):
+            guest_call(base_url, token)
+        upstream.return_value.request.assert_called_once()
+    [(record, _, _)] = log.records
+    assert record["provider_status"] == 200 and record["http_status"] == 502 and record["answer"] is None
+    assert record["last_event"] == "response.created" and record["pending_bytes"] == len(unfinished)
+
+
+@pytest.mark.parametrize("stream_only", [True, False])
+def test_output_limit_keeps_the_receipt_without_accepting_or_resending_a_partial_vision_answer(stream_only):
+    # Even a parseable output is not a complete observation.
+    response = {**REPLY, "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}
+    raw = json.dumps(response).encode()
+    if stream_only:
+        raw = b'data: {"type":"response.incomplete","response":' + raw + b"}\n\n"
+    grants, log, journal = Grants("unconfigured", require_binding=True), Log(), Mock()
+    journal.reserve.return_value = None
+    with gateway(log, grants=grants) as (base_url, token, upstream), patch("agent.execution.gateway.streams_only", return_value=stream_only):
+        lease = grants.current(token)
+        lease.checkpoints = journal
+        upstream.return_value.getresponse.side_effect = lambda: type("R", (), {"status": 200, "read1": BytesIO(raw).read1})()
+        grant = ModelAccess(SecretStr(token), model="text-m", base_url=base_url, source="grant")
+        with model_access_scope(lambda _: grant), model_call_recorder(GatewayCallLog(base_url, token)):
+            for _ in range(2):
+                with pytest.raises(AIError, match="^token_limit$"):
+                    run_json("ocr_evidence", purpose="vision", prompt="Read", images=[PNG], schema={"type": "object", "properties": {}})
+                journal.reserve.return_value = journal.settle.call_args.args[1]
+        upstream.return_value.request.assert_called_once()
+        journal.settle.assert_called_once()
+        assert "body" not in journal.reserve.return_value
+        usage = grants.usage(lease.execution_id)
+        assert (usage["completed_requests"], usage["input_tokens"], usage["output_tokens"]) == (1, 5, 3)
+    [(record, _, _)] = log.records
+    assert record["code"] == "token_limit" and record["answer"] is None
+    assert (record["provider_status"], record["http_status"], record["last_event"]) == (200, 502, "response.incomplete" if stream_only else "none")
+    assert (record["usage"]["input_tokens"], record["usage"]["output_tokens"]) == (5, 3)
+
+
+@pytest.mark.parametrize("event", ["response.completed", "response.failed", "error", "http_error"])
+def test_direct_output_correction_keeps_paid_usage_and_the_final_outcome(event):
+    def stream(kind, response):
+        data = {"type": kind, "response": response} if response else {"type": kind, "message": "private provider detail"}
+        raw = b"data: " + json.dumps(data).encode() + b"\n\n"
+        return Mock(status=200, length=0, read1=BytesIO(raw).read1)
+
+    invalid = json.loads(json.dumps(REPLY))
+    invalid["usage"]["input_tokens_details"]["cached_tokens"] = 2
+    invalid["usage"]["output_tokens_details"]["reasoning_tokens"] = 1
+    invalid["output"][0]["content"][0]["text"] = "invalid JSON"
+    log = Log()
+    with gateway(log) as (base_url, token, upstream), patch("agent.execution.gateway.streams_only", return_value=True):
+        final = Mock(status=503) if event == "http_error" else stream(event, None if event == "error" else REPLY)
+        upstream.return_value.getresponse.side_effect = [stream("response.completed", invalid), final]
+        if event == "response.completed":
+            assert guest_call(base_url, token).output == {"relation": "supports"}
+        else:
+            # A proxy status cannot settle the correction. A model failure event can.
+            with pytest.raises(AIError, match="receipt_unknown" if event == "http_error" else "provider_status"):
+                guest_call(base_url, token)
+        assert upstream.return_value.request.call_count == 2
+    [(record, _, _)] = log.records
+    if event == "response.completed":
+        assert record["code"] == "ok" and "transport_error" not in record
+    else:
+        assert record["answer"] is None and record["http_status"] == 502
+        assert (record["provider_status"], record["last_event"]) == ((503, "none") if event == "http_error" else (200, event))
+        assert "private provider detail" not in json.dumps(record)
+    usage = record["usage"]
+    assert usage["input_tokens_details"]["cached_tokens"] == 2 and usage["output_tokens_details"]["reasoning_tokens"] == 1
+    if event in ("error", "http_error"):
+        assert record["usage_known"] is False
+        assert (usage["input_tokens"], usage["output_tokens"]) == (5, 3)
+    else:
+        assert (usage["input_tokens"], usage["output_tokens"]) == (10, 6)
+
+
+def test_direct_output_correction_does_not_count_a_restored_answer_again():
+    grants, log, journal = Grants("unconfigured", require_binding=True), Log(), Mock()
+    invalid = json.loads(json.dumps(REPLY))
+    invalid["output"][0]["content"][0]["text"] = "invalid JSON"
+    journal.reserve.side_effect = [{"status": 200, "stream": False, "body": base64.b64encode(json.dumps(invalid).encode()).decode()}, None]
+    with gateway(log, grants=grants) as (base_url, token, upstream):
+        grants.current(token).checkpoints = journal
+        assert guest_call(base_url, token).output == {"relation": "supports"}
+        upstream.return_value.request.assert_called_once()
+    [(record, _, _)] = log.records
+    assert (record["usage"]["input_tokens"], record["usage"]["output_tokens"]) == (5, 3)
+
+
+@pytest.mark.parametrize("events", [("response.failed",), ("response.incomplete",), ("error",), ("error", "response.failed"), ("response.failed", "error")])
+def test_stream_failure_reaches_the_agent_but_is_never_an_answer_on_resume(events):
+    grants, log, journal = Grants("unconfigured", require_binding=True), Log(), Mock()
+    journal.reserve.return_value = None
+    limited = "response.incomplete" in events
+    code = "token_limit" if limited else "ProviderStatus"
+    response = {**REPLY, "incomplete_details": {"reason": "max_output_tokens"}}
+    # A standalone failed event can omit its response. A companion error
+    # notification carries neither a second result nor a second charge.
+    usage = REPLY["usage"] if limited or len(events) == 2 else None
+    data = [{"type": kind, "code": "server_error" if kind == "error" else "private-detail", **({"response": response} if kind != "error" and usage else {})} for kind in events]
+    wire = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in data)
+    with gateway(log, grants=grants) as (base_url, token, upstream):
+        grants.current(token).checkpoints = journal
+        upstream.return_value.getresponse.side_effect = lambda: type("R", (), {"status": 200, "read1": BytesIO(wire).read1})()
+        assert agent_request(base_url, token, stream=True) == (200, wire)
+        journal.reserve.return_value = journal.settle.call_args.args[1]
+        journal.settle.assert_called_once()
+        assert journal.reserve.return_value == {"status": 502, "code": code, "usage": usage}
+        assert agent_request(base_url, token, stream=True)[0] in (409, 502)
+        upstream.return_value.request.assert_called_once()
+    [(record, _, _)] = log.records
+    assert record["code"] == code and record["response"] is None
+    assert record["last_event"] == events[-1] and record["provider_status"] == 200
+    assert record.get("provider_error") == ("server_error" if "error" in events else None)
+    assert "private-detail" not in json.dumps(record)
+    assert record["usage"] == usage
 
 
 def test_each_model_call_is_recorded_once_without_key_or_grant():

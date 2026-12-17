@@ -25,11 +25,16 @@ os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
 import httpx2  # noqa: E402
 from openai import AsyncOpenAI  # noqa: E402
+from openai.types.responses import Response  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 from pydantic_ai import Agent, BinaryContent, ModelMessage, ModelResponse, NativeOutput, PromptedOutput, StructuredDict, capture_run_messages  # noqa: E402
 from pydantic_ai.exceptions import ContentFilterError, ModelConnectionError, ModelHTTPError, TransportPhase, UnexpectedModelBehavior  # noqa: E402
+from pydantic_ai.models import ModelRequestParameters  # noqa: E402
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings  # noqa: E402
+from pydantic_ai.profiles.openai import OpenAIModelProfile  # noqa: E402
 from pydantic_ai.providers.openai import OpenAIProvider  # noqa: E402
+from pydantic_ai.settings import ModelSettings  # noqa: E402
+from pydantic_ai.usage import RequestUsage, RunUsage  # noqa: E402
 
 from documents.model_access import MODEL_USER_AGENT, ModelAccess, ModelPurpose, ModelUnavailable, current_model_access, streams_only  # noqa: E402
 from documents.model_calls import CALL_HEADER, FORMAT, CallRecorder, current_recorder, current_scope, image_sha256, recording, text_request  # noqa: E402
@@ -46,10 +51,11 @@ class AIError(RuntimeError):
     ``status`` is the provider's HTTP status for ``provider_status`` (tells a rate limit from an outage); it is a number only.
     """
 
-    def __init__(self, code: str, status: int | None = None, *, phase: TransportPhase | None = None) -> None:
+    def __init__(self, code: str, status: int | None = None, *, phase: TransportPhase | None = None, usage: RequestUsage | None = None) -> None:
         self.code = code
         self.status = status
         self.phase = phase if phase in ("pool", "connect", "write", "read") else None
+        self.usage = usage
         super().__init__(code)
 
 
@@ -80,8 +86,31 @@ def usage_observer(callback: Callable[[str, AIResult | None, float], None]) -> I
         _OBSERVER.reset(token)
 
 
-def _streams(access: ModelAccess) -> bool:
-    return streams_only(access.base_url)
+class _ResponsesModel(OpenAIResponsesModel):
+    """Require a provider receipt before the agent can accept or correct JSON."""
+
+    def _process_provider_details(self, response: Response) -> dict[str, Any]:
+        # The SDK invokes this hook on the JSON response or a terminal SSE event.
+        return {"response_status": "incomplete" if response.incomplete_details is not None else response.status}
+
+    async def request(self, messages: list[ModelMessage], model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters) -> ModelResponse:
+        streaming = self.profile.get("openai_responses_requires_streaming", False)
+        try:
+            response = await super().request(messages, model_settings, model_request_parameters)
+        except UnexpectedModelBehavior:
+            if streaming:  # Includes an empty stream before even the first event.
+                raise AIError("receipt_unknown") from None
+            raise
+        details = response.provider_details or {}
+        status = details.get("response_status")
+        if details.get("finish_reason") == "max_output_tokens":
+            raise AIError("token_limit", usage=response.usage)
+        if status in ("incomplete", "failed", "cancelled"):
+            raise AIError("provider_status", usage=response.usage)
+        # Some compatible non-streaming endpoints send a complete object without status.
+        if status == "completed" or (not streaming and status is None):
+            return response
+        raise AIError("receipt_unknown")
 
 
 def _model(access: ModelAccess, timeout: float) -> OpenAIResponsesModel:
@@ -93,7 +122,8 @@ def _model(access: ModelAccess, timeout: float) -> OpenAIResponsesModel:
         # Retry only TCP/TLS setup, before any POST bytes can reach the provider.
         http_client=httpx2.AsyncClient(transport=httpx2.AsyncHTTPTransport(retries=1, trust_env=False), follow_redirects=False, trust_env=False, timeout=timeout),
     )
-    return OpenAIResponsesModel(access.model, provider=OpenAIProvider(openai_client=client))
+    profile = OpenAIModelProfile(openai_responses_requires_streaming=streams_only(access.base_url))
+    return _ResponsesModel(access.model, provider=OpenAIProvider(openai_client=client), profile=profile)
 
 
 def _settings(
@@ -149,13 +179,8 @@ async def _run(
     content: list[Any] = [prompt, *(BinaryContent(image, media_type="image/png") for image in images)]
     settings = _settings(access, max_tokens, timeout, reasoning_effort, call_id, deadline, task, purpose)
     try:
-        if _streams(access):
-            async with agent.run_stream(content, model_settings=settings) as run:
-                answer = await run.get_output()
-                usage = run.usage
-        else:
-            result = await agent.run(content, model_settings=settings)
-            answer, usage = result.output, result.usage
+        result = await agent.run(content, model_settings=settings)
+        answer, usage = result.output, result.usage
     finally:
         await model.client.close()
     if not isinstance(answer, dict):
@@ -172,7 +197,10 @@ def _error_code(exc: BaseException, *, gateway: bool = False) -> str:
     if gateway and isinstance(exc, ModelHTTPError):
         if exc.status_code == 408:
             return "queue_timeout"
-        if (exc.headers or {}).get("x-ppap-receipt") == "unknown":
+        receipt = (exc.headers or {}).get("x-ppap-receipt")
+        if exc.status_code == 502 and receipt in ("token_limit", "not_sent"):
+            return receipt
+        if exc.status_code in (409, 502) and receipt == "unknown":
             return "receipt_unknown"
     if isinstance(exc, (TimeoutError, httpx2.TimeoutException)) or "timeout" in type(exc).__name__.lower():
         return "timeout"
@@ -188,14 +216,10 @@ def _output_reason(exc: BaseException, messages: Sequence[ModelMessage]) -> str:
     last = messages[-1] if messages else None
     if isinstance(exc, ContentFilterError):
         return "content_filter"
-    if isinstance(last, ModelResponse):
-        if last.finish_reason == "length":
-            return "token_limit"
-        if not last.parts:
-            return "empty_response"
+    if isinstance(last, ModelResponse) and not last.parts:
+        return "empty_response"
     if isinstance(exc, AIError):  # _run received a non-object
         return "non_object"
-    # Streaming supplies the parser error directly. Non-streaming wraps it in an output retry.
     cause = exc.__cause__
     if cause and not isinstance(cause, ValidationError):
         cause = cause.__cause__
@@ -259,7 +283,13 @@ async def run_json_async(
         phase = exc.phase if isinstance(exc, ModelConnectionError) else None
         if recorder is not None and call_id is not None:
             reason = _output_reason(exc, messages) if code == "invalid_output" else None
-            _record(recorder, call_id, task, purpose, access, reasoning_effort, instructions, prompt, images, schema, max_tokens, timeout, replay, None, seconds, code, reason, status, phase)
+            usage = RunUsage()
+            if isinstance(exc, AIError) and exc.usage is not None:
+                usage.incr(exc.usage)
+                for message in messages:
+                    if isinstance(message, ModelResponse):
+                        usage.incr(message.usage)
+            _record(recorder, call_id, task, purpose, access, reasoning_effort, instructions, prompt, images, schema, max_tokens, timeout, replay, None, seconds, code, reason, status, phase, usage)
         if interrupted:
             raise
         raise AIError(code, status, phase=phase) from None
@@ -305,6 +335,7 @@ def _record(
     output_reason: str | None = None,
     http_status: int | None = None,
     phase: TransportPhase | None = None,
+    failed_usage: RunUsage | None = None,
 ) -> None:
     """Hand one call's record to the recorder. Nothing here changes the call's result."""
     record: dict[str, Any] = {"format": FORMAT, "call_id": call_id, "task": task, "purpose": purpose, "code": code}
@@ -334,6 +365,8 @@ def _record(
             duration_ms=max(0, round(seconds * 1000)),
             scope=current_scope(),
         )
+        if failed_usage and (failed_usage.input_tokens or failed_usage.output_tokens):
+            record["usage"] = {"input_tokens": failed_usage.input_tokens, "output_tokens": failed_usage.output_tokens, "source": "provider"}
         recorder.write(record, stored)
     except Exception as exc:  # noqa: BLE001 - a lost record never changes the call
         try:

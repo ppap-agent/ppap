@@ -138,7 +138,7 @@ def test_runtime_without_visual_capability_does_not_bypass_its_boundary(monkeypa
     assert calls == []
 
 
-def test_pdf_context_and_crops_bound_actual_render_allocations(monkeypatch):
+def test_pdf_context_and_crops_bound_actual_render_allocations(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
     import fitz
@@ -146,45 +146,17 @@ def test_pdf_context_and_crops_bound_actual_render_allocations(monkeypatch):
 
     allocations = []
 
-    class Page:
-        rect = fitz.Rect(0, 0, 1_000_000, 500_000)
+    path = tmp_path / "oversize.pdf"
+    with fitz.open() as pdf:
+        pdf.new_page(width=1_000_000, height=500_000)
+        pdf.save(path)
 
-        def set_rotation(self, value):
-            pass
+    def record_render(self, *, matrix, clip, **kwargs):
+        allocations.append((matrix.a * clip.width, matrix.d * clip.height))
+        return SimpleNamespace(width=100, height=50, tobytes=lambda kind: b"controlled-png")
 
-        def get_text(self):
-            return ""
-
-        def get_textbox(self, bounds):
-            return ""
-
-        def search_for(self, text):
-            return []
-
-        def get_image_info(self):
-            return []
-
-        def get_pixmap(self, *, matrix, clip, **kwargs):
-            allocations.append((matrix.a * clip.width, matrix.d * clip.height))
-            return SimpleNamespace(width=100, height=50, tobytes=lambda kind: b"controlled-png")
-
-    class Document:
-        needs_pass = False
-
-        def __len__(self):
-            return 1
-
-        def __getitem__(self, key):
-            return Page()
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-    monkeypatch.setattr("audit.engine.checkers.visual_facts.fitz.open", lambda path: Document())
-    _pdf_images(SimpleNamespace(file_url="unallocated.pdf", audit_id="frozen"), [1], "a" * 64)
+    monkeypatch.setattr(fitz.Page, "get_pixmap", record_render)
+    _pdf_images(SimpleNamespace(file_url=str(path), audit_id="frozen"), [1], "a" * 64)
     assert allocations
     assert all(width * height <= 12_000_000 and max(width, height) <= 4096 for width, height in allocations)
 
@@ -224,52 +196,23 @@ def test_psw_stamp_presence_conflicts_across_business_pages_stay_unknown(monkeyp
     assert observe_ocr_images(frames, {"psw_stamp_present": "保证书实际盖章"}, Mock(), any_fields=_EXISTENCE_FIELDS) == {"psw_stamp_present": None}
 
 
-def test_psw_image_plan_only_magnifies_requested_regions(monkeypatch):
+def test_psw_image_plan_only_magnifies_requested_regions(tmp_path):
     from types import SimpleNamespace
 
     import fitz
     from audit.engine.checkers.visual_facts import _pdf_images
 
-    labels = {"经授权的供方代表签字": (60, 610, 180, 622), "认可情况": (60, 700, 110, 712), "提交结果": (60, 420, 110, 432)}
-
-    class Page:
-        rect = fitz.Rect(0, 0, 595, 842)
-
-        def set_rotation(self, value):
-            pass
-
-        def get_text(self):
-            return ""
-
-        def get_textbox(self, bounds):
-            return ""
-
-        def search_for(self, text):
-            return [fitz.Rect(labels[text])] if text in labels else []
-
-        def get_image_info(self):
-            return [{"bbox": bounds} for bounds in [(60, 50, 130, 70), (150, 612, 200, 638), (430, 615, 490, 675)]]
-
-        def get_pixmap(self, **kwargs):
-            return SimpleNamespace(width=100, height=100, tobytes=lambda kind: b"controlled-png")
-
-    class Document:
-        needs_pass = False
-
-        def __len__(self):
-            return 1
-
-        def __getitem__(self, key):
-            return Page()
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-    monkeypatch.setattr("audit.engine.checkers.visual_facts.fitz.open", lambda path: Document())
-    audit = SimpleNamespace(file_url="unallocated.pdf", audit_id="frozen")
+    path = tmp_path / "warrant.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=595, height=842)
+        for y, label in [(622, "经授权的供方代表签字"), (712, "认可情况"), (432, "提交结果")]:
+            page.insert_text((60, y), label, fontname="china-s")
+        stamp = fitz.Pixmap(fitz.csRGB, (0, 0, 40, 40), False)
+        stamp.clear_with(120)
+        for box in [(60, 50, 130, 70), (150, 625, 200, 651), (430, 615, 490, 675)]:
+            page.insert_image(box, pixmap=stamp, keep_proportion=False)
+        pdf.save(path)
+    audit = SimpleNamespace(file_url=str(path), audit_id="frozen")
     core, _ = _pdf_images(audit, [1], "a" * 64, {"psw_stamp_ending_text": "末端原字", "authorized_signature_present": "签字", "approved_checked": "批准"})
     assert len(core) == 4
     assert core[0].locator["context"] is True

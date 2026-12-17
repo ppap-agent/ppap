@@ -139,10 +139,13 @@ def resolve(snapshot: dict[str, Any], locator: Locator, budget: EvidenceBudget |
             raise ValueError("Evidence range reversed or too large")
         reader = TableReader(table, budget)
         observations = [read_cell(table, row, column, reader=reader) for row in range(r1, r2 + 1) for column in range(c1, c2 + 1)]
-        cells = [("" if item.get("value") is None else str(item["value"]), item.get("state") == "known") for item in observations]
+        # A merged field contributes one printed value. Check readability at
+        # every covered coordinate, including aliases with a visual overlay.
+        values = {item["anchor"]: "" if item.get("value") is None else str(item["value"]) for item in observations}
+        known = all(item.get("state") == "known" for item in observations)
         address = start if start == end else f"{start}:{end}"
         error = displayed_excel_error(observations[0]) if isinstance(locator, ExcelCell) else None
-        return Observation(f"{locator.sheet}!{address}", tuple(cell[0] for cell in cells), all(cell[1] for cell in cells), error)
+        return Observation(f"{locator.sheet}!{address}", tuple(values.values()), known, error)
     if isinstance(locator, WordParagraph):
         if file_format != ".docx" or locator.paragraph > len(snapshot.get("paragraphs", [])):
             raise ValueError("Evidence paragraph unavailable")

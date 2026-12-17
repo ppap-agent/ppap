@@ -2,22 +2,18 @@
 
 from __future__ import annotations
 
-from types import MappingProxyType
-
 from audit.checker_lib.uaes.fmea import (
     _LISTS,
     _PGQP1,
-    _SCORES,
     FORMATS,
 )
-from audit.checker_lib.uaes.risk_analysis_rules import _HISTORY, _INITIAL_SCORE
+from audit.checker_lib.uaes.risk_analysis_rules import _HISTORY, SCORE_RULES
 from audit.clauses import clause
 from audit.proofs import (
     FeatureLists,
     OperationSources,
     PlanFeatures,
     RequiredSearch,
-    RiskScores,
 )
 
 
@@ -26,7 +22,7 @@ def require_citation_and_record() -> None:
     return None
 
 
-@clause("PFMEA:2", title="S/O/D评分合理性七项", formats=FORMATS, obligations=RiskScores(roles=MappingProxyType(_SCORES), bounds=_INITIAL_SCORE))
+@clause("PFMEA:2", title="S/O/D评分合理性七项", formats=FORMATS, obligations=SCORE_RULES)
 def compare_row_values() -> None:
     return None
 

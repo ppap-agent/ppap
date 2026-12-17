@@ -20,7 +20,7 @@ from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.engine.checkers.excel_field_evidence import native_cell_evidence
 from audit.engine.rule_engine import RuleContext
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
-from audit.tools.read import FormInputError, add_sources, evidence_source, labelled_values, original_evidence, retain_source, table_view, worksheets
+from audit.tools.read import FormInputError, add_sources, evidence_source, labelled_values, original_evidence, table_view, worksheets
 
 
 @dataclass(frozen=True)
@@ -42,7 +42,8 @@ def _word_deadline(doc: Original, aliases: tuple[str, ...]) -> CertificateDeadli
 
     def witness(locator, value, version):
         source = evidence_source(version, locator, value)
-        retain_source(sources, source)
+        if source not in sources:
+            sources.append(source)
 
     try:
         value = NativeFacts(str(doc.path), doc.file_version_id, witness).field(aliases, field="lab.deadline")

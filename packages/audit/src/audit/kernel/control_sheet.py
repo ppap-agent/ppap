@@ -16,7 +16,7 @@ _OP = "工序名称"
 
 
 def _detail(proof: Proof, sheet: Sheet, required: Sequence[str]) -> Detail | None:
-    return detail(proof, sheet, CP_COLUMNS, required, header_anchors=(_CLASS, _OP, "控制方法", "频率频次"), row_anchors=(), max_rows=40, max_cols=80, min_hits=1)
+    return detail(proof, sheet, CP_COLUMNS, required, header_anchors=(_CLASS, _OP, "控制方法", "频率频次"), row_anchors=(), min_hits=1)
 
 
 def _layout(carrier: CarrierWorkbook, rule: str, domain: DetailRows, prerequisite: StructuralPrerequisite | None = None) -> DetailLayout:

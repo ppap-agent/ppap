@@ -20,11 +20,12 @@ def native_fragments(doc: Original) -> dict[Locator, str]:
     complete = True
     if data.get("pages"):
         for page in data["pages"]:
-            complete = complete and bool(page.get("text", "").strip()) and not page.get("image_count")
+            if not page.get("text", "").strip() or page.get("image_count") or page.get("state") not in {None, "known"}:
+                return {}
             for index, block in enumerate(page["blocks"]):
                 if block["text"].strip():
                     fragments[PdfBlock(page=page["page"], block=index + 1)] = block["text"]
-        return fragments if complete else {}
+        return fragments
     for paragraph in data.get("paragraphs", []):
         if paragraph["text"].strip():
             fragments[WordParagraph(paragraph=int(paragraph["location"].split(":")[1]))] = paragraph["text"]

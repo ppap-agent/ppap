@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
+from documents.images import visible_rgb
 from documents.word import WordBlock, WordDocument, WordParagraphBlock, WordTableBlock
 from PIL import Image
 
@@ -73,7 +74,7 @@ def read_psw_word_images(dmap: _DocxLocatorMap, version: str, *, signature_image
                 raise VisualFactsUnavailable("原件图像超出本次有界读取范围，尚不能确认视觉事实。")
             original.load()
             output = BytesIO()
-            original.convert("RGB").save(output, format="PNG")
+            visible_rgb(original).save(output, format="PNG")
         locator = {
             "kind": "docx_image",
             "part": item.evidence.source.part,

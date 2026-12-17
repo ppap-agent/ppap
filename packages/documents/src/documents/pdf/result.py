@@ -63,6 +63,8 @@ class ExtractionResult:
     spec: PdfSpec
     groups: list[GroupExtraction]
     diagnostics: dict[str, Any]
+    # One-based original pages with their own title match, never inherited group names.
+    page_sections: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

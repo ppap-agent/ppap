@@ -227,7 +227,7 @@ class InspectionLayout:
     bands: tuple[InspectionBand, ...]
     layout: tuple[PointOutcome, ...]
     searched: tuple[EvidenceSource, ...]
-    native_samples: Callable[[object, object, object], tuple[Read[str], ...]]
+    native_samples: Callable[[object, object, object], tuple[Read[str] | Unread, ...]]
 
 
 def _records(carrier: CarrierWorkbook, layout: InspectionLayout, each: InspectionRows, outcomes: list[PointOutcome]) -> Iterator[SampleRow]:
@@ -258,8 +258,6 @@ def _records(carrier: CarrierWorkbook, layout: InspectionLayout, each: Inspectio
                 start = columns[_DATA]
                 anchors = dict.fromkeys(grid.anchor(row, col) for col in range(start, columns[_RESULT]))
                 cells = tuple(grid.read(r, c) for r, c in anchors if (r != row or c >= start) and grid.is_filled(r, c))
-                if not cells:
-                    continue
             fields: dict[str, RawFact[Any]] = {"检查项目": item}
             if each.check == "tolerance":
                 standard, result = grid.read(row, columns[_STANDARD]), grid.read(row, columns[_RESULT])
@@ -268,6 +266,8 @@ def _records(carrier: CarrierWorkbook, layout: InspectionLayout, each: Inspectio
                     fields["单位"] = grid.read(row, columns["单位"])
                 if isinstance(standard, Read) and isinstance(result, Read):
                     cells = layout.native_samples(serial.raw, standard.raw, result.raw) or cells
+            if each.section and not cells:
+                continue
             fields[_METHOD] = (
                 grid.read(row, columns[_METHOD]) if _METHOD in columns else MissingSlot(ReadScope(total=1, checked=1, searched_sources=(grid.region(band.header, 1, grid.max_row, grid.max_col),)))
             )

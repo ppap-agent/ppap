@@ -1,13 +1,15 @@
 """A new part and layout, not a sample-specific verdict. Exercise the production clause entry."""
 
+from dataclasses import replace
 from operator import itemgetter
 
 import fitz
 import pytest
-from audit.checker_core import ProofChecker
+from audit.checker_core import ProofChecker, proof_text_reader
 from audit.checkers.uaes.U12.checker import reciprocal_coverage, required_fields_and_marks, required_record_fields
-from audit.contracts import AuditInput, GroupContextInput
+from audit.contracts import AuditInput, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
+from audit.presets import preset_clause_text
 from audit.proofs import ClauseProof, ConflictDefect, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
 from audit.tools.records import matching_indices
 from openpyxl import Workbook
@@ -177,30 +179,208 @@ def test_a_resolved_reference_of_another_number_proves_a_mixed_list_mismatch_des
     assert all(point.authority_side is None for point in result.proof.proof_points() if isinstance(point, ConflictDefect))
 
 
+def pgqp1(tmp_path, name, mark, *, spec="10±1", extra=()):
+    path = tmp_path / "baseline.xlsx"
+    book = Workbook()
+    book.active.title = "PGQP1"
+    book.active.append(["Part No/零件号:", "Valve-81"])
+    book.active.append(["Items/项目", "SC/特殊特性", "规格/公差", "Measuring Equipment\n测量设备"])
+    book.active.append([name, mark, spec, "卡尺"])
+    for row in extra:
+        book.active.append(row)
+    book.save(path)
+    book.close()
+    return path
+
+
+def feature_batch(source, reference, rule):
+    peer = AuditInput(audit_id="plan", file_url=str(reference))
+    frozen = RuleInput(rule_id="isolated", rules=[{"id": "SCL:3", "rule_to_check": rule}])
+    return GroupContextInput(by_doc_type={"E12": [peer]}, by_audit_id={"plan": peer}, rules_by_id={source.name: frozen})
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+@pytest.mark.parametrize(
+    ("side", "field", "value"),
+    [("list", 0, "〔看不清〕"), ("list", 1, "=A10"), ("list", 2, "〔看不清〕"), ("plan", 0, "〔看不清〕"), ("plan", 1, "=A10"), ("plan", 2, "〔看不清〕")],
+)
+def test_unread_key_or_class_leaves_only_the_possible_pair_open(tmp_path, side, field, value):
+    listed = ["孔径", "10±1", "CC"]
+    plan = listed.copy()
+    (listed if side == "list" else plan)[field] = value
+    source = submitted(tmp_path, [["Valve-81", "1", *listed], ["Valve-81", "2", "长度", "25±1", "SC"], ["Valve-81", "3", "行程", "30±1", "SC"]])
+    reference = pgqp1(tmp_path, plan[0], plan[2], spec=plan[1], extra=[["长度", "CC", "25±1", "卡尺"]])
+    group = feature_batch(source, reference, preset_clause_text("UAES", "SCL:3"))
+    result = reciprocal_coverage(source, group)
+    points = result.proof.proof_points()
+    assert len(points) == 3
+    (gap,) = [p for p in points if isinstance(p, UnreadGap)]
+    assert any(s.file_version_id == (source.name if side == "list" else "plan") for s in gap.sources)
+    (conflict,) = [p for p in points if isinstance(p, ConflictDefect)]
+    assert conflict.right_source.locator.cell == "E4"
+    (missing,) = [p for p in points if isinstance(p, ScopeDefect)]
+    assert "行程" in missing.observation
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+@pytest.mark.parametrize(("unavailable", "mark", "unmatched", "expected"), [("图纸", "CC", False, "UNABLE"), ("图纸", "CC", True, "UNABLE"), ("E12", "SC", True, "NG")])
+def test_an_unavailable_counterpart_does_not_erase_a_readable_one_or_prove_absence(tmp_path, unavailable, mark, unmatched, expected):
+    rows = [["Valve-81", "1", "孔径", "10±1", "CC"]]
+    if unmatched:
+        rows.append(["Valve-81", "2", "行程", "25±1", "SC"])
+    source = submitted(tmp_path, rows)
+    group = feature_batch(source, pgqp1(tmp_path, "孔径", mark), preset_clause_text("UAES", "SCL:3"))
+    group.unavailable_files["unread"] = unavailable
+    result = reciprocal_coverage(source, group)
+    assert result.status == expected
+    points = result.proof.proof_points()
+    assert any(isinstance(p, UnreadGap) for p in points)
+    assert not any(isinstance(p, ScopeDefect) for p in points)
+    assert any(isinstance(p, ConflictDefect) for p in points) == (mark == "SC")
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+def test_unread_list_identity_cannot_exclude_the_reference_part(tmp_path):
+    source = submitted(tmp_path, [["Valve-82", "1", "长度", "25±1", "SC"], ["〔看不清〕", "2", "孔径", "10±1", "CC"]])
+    group = feature_batch(source, pgqp1(tmp_path, "孔径", "CC"), preset_clause_text("UAES", "SCL:3"))
+    group.by_audit_id["plan"].file_metadata["role"] = "reference"
+    result = reciprocal_coverage(source, group)
+    assert result.status == "UNABLE"
+    assert all(isinstance(p, UnreadGap) for p in result.proof.proof_points())
+
+
+def verify_coverage(clause, proof, source, reference, group):
+    paths = {source.name: source, "plan": reference}
+    return ProofChecker.verify_clause_proof(
+        proof,
+        target_version=source.name,
+        allowed_versions=set(paths),
+        rule_text=group.rules_by_id[source.name].rules[0]["rule_to_check"],
+        text_reader=proof_text_reader(paths, group=group),
+        field_criteria=clause.criteria_at(group.audit_at),
+    )
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("清单中的每一项特殊特性，也须能在图纸或 PGQP1 中找到对应特殊特性", "允许清单自行增加特殊特性"),
+        ("图纸或 PGQP1 中被标为特殊特性的每一项", "图纸和 PGQP1 中均被标为特殊特性的每一项"),
+        ("也属不参加覆盖比较的行", "同样参加覆盖比较"),
+        ("文件之间比是否一致。", "文件之间比是否一致。每项还须比较编号。"),
+        ("文件之间比是否一致。", "文件之间比是否一致。\n每项还须比较编号。"),
+        ("文件之间比是否一致。", "文件之间比是否一致。\n\n每项还须比较编号。"),
+    ],
+)
+def test_coverage_requires_the_reviewed_directions_quantifiers_and_exceptions_even_on_pass(tmp_path, before, after):
+    source = submitted(tmp_path, [["Valve-81", "1", "孔径", "10±1", "CC"]])
+    reference = pgqp1(tmp_path, "孔径", "CC")
+    rule = preset_clause_text("UAES", "SCL:3")
+    baseline = feature_batch(source, reference, rule)
+    original = reciprocal_coverage(source, baseline)
+    assert original.status == "PASS"
+    assert verify_coverage(reciprocal_coverage, original.proof, source, reference, baseline).ok
+    changed = feature_batch(source, reference, rule.replace(before, after))
+    result = reciprocal_coverage(source, changed)
+    assert result.status == "ERR" and result.proof is None
+    assert not verify_coverage(reciprocal_coverage, original.proof, source, reference, changed).ok
+
+
+@pytest.mark.parametrize("direction", ["both", "into_list", "from_list"])
+def test_reviewed_feature_coverage_only_emits_the_declared_missing_counterparts(tmp_path, direction):
+    source = submitted(tmp_path, [["Valve-81", "1", "孔径", "10±1", "CC"], ["Valve-81", "2", "长度", "25±1", "SC"]])
+    reference = pgqp1(tmp_path, "壁厚", "SC")
+    clause = reciprocal_coverage
+    rule = preset_clause_text("UAES", "SCL:3")
+    if direction != "both":
+        forward = "图纸或 PGQP1 的每项特殊特性均须在清单中有对应行。" if direction == "into_list" else None
+        reverse = "清单每项特殊特性须在图纸或 PGQP1 中至少一处有对应。" if direction == "from_list" else None
+        scope = "允许另一侧有额外项。已配对项仍须逐项一致。"
+        original = next(line for line in rule.splitlines() if line.startswith("覆盖按双向认定"))
+        rule = rule.replace(original, (forward or reverse) + scope)
+        if direction == "from_list":
+            rule = rule.replace("特殊特性清单须完整覆盖图纸与 PGQP1 中的全部特殊特性，且", "")
+        plan = replace(clause.obligations, direction=direction, exempt_unmatched_process=False)
+        clause = replace(clause, obligations=plan)
+        frozen = feature_batch(source, reference, preset_clause_text("UAES", "SCL:3"))
+        assert clause(source, frozen).status == "ERR"
+    group = feature_batch(source, reference, rule)
+    if direction != "both":
+        assert reciprocal_coverage(source, group).status == "ERR"
+    result = clause(source, group)
+    assert result.status == "NG"
+    checked = verify_coverage(clause, result.proof, source, reference, group)
+    assert checked.ok, checked.errors
+    defects = result.proof.proof_points()
+    expected = {"both": {"孔径", "长度", "壁厚"}, "into_list": {"壁厚"}, "from_list": {"孔径", "长度"}}[direction]
+    assert len(defects) == len(expected)
+    for name in expected:
+        (point,) = [p for p in defects if isinstance(p, ScopeDefect) and name in p.observation]
+        assert point.scope.is_complete and any(s.excerpt == name for s in point.sources)
+        assert point.rule_quote in rule
+
+
+def test_only_an_unpaired_process_row_is_exempt_and_only_when_declared(tmp_path):
+    source = submitted(
+        tmp_path,
+        [["Valve-81", "1", None, "保压", "20±1", "SC"], ["Valve-81", "2", None, "行程", "10±1", "CC"]],
+        labels=("零件号", "编号", "产品特性", "过程特殊特性", "规格/公差", "分类"),
+    )
+    reference = pgqp1(tmp_path, "行程", "SC")
+    clause = reciprocal_coverage
+    original = preset_clause_text("UAES", "SCL:3")
+    before = clause(source, feature_batch(source, reference, original))
+    (conflict,) = before.proof.proof_points()
+    assert isinstance(conflict, ConflictDefect) and conflict.right_source.locator.cell == "F4"
+    amended = original.replace("清单自己标了特殊特性符号、而图纸和 PGQP1 中都没有的过程特性行，也属不参加覆盖比较的行。", "")
+    group = feature_batch(source, reference, amended)
+    assert clause(source, group).status == "ERR"
+    updated = replace(clause, obligations=replace(clause.obligations, exempt_unmatched_process=False))
+    assert updated(source, feature_batch(source, reference, original)).status == "ERR"
+    after = updated(source, group)
+    checked = verify_coverage(updated, after.proof, source, reference, group)
+    assert checked.ok, checked.errors
+    points = after.proof.proof_points()
+    assert len(points) == 2 and conflict in points
+    assert any(isinstance(p, ScopeDefect) and "保压" in p.observation for p in points)
+
+
+def drawing(tmp_path, monkeypatch, *, view="complete"):
+    from documents.ai import AIError
+    from documents.ocr.observation import current_ocr_observation
+
+    path = tmp_path / "baseline.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=200, height=200)
+        for y, line in ((20, "Drawing"), (155, "Part No.: Valve-81"), (175, "Part Name: Valve")):
+            page.insert_text((10, y), line)
+        pdf.save(path)
+
+    def observe(**_kwargs):
+        if view == "timeout" or view == "second_timeout" and current_ocr_observation() == 2:
+            raise AIError("request_timeout")
+        return {"complete": view != "partial", "items": [{"bbox": [100, 400, 200, 500], "frame": [205, 400, 600, 500], "name": "孔径", "dimension": "10±1", "mark": "SC", "view": ""}]}
+
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", observe)
+    return path
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+def test_each_list_item_can_use_a_different_same_part_reference(tmp_path, monkeypatch):
+    source = submitted(tmp_path, [["Valve-81", "1", "孔径", "10±1", "SC"], ["Valve-81", "2", "壁厚", "10±1", "CC"]])
+    plan = AuditInput(audit_id="plan", file_url=str(pgqp1(tmp_path, "壁厚", "CC")))
+    peer = AuditInput(audit_id="drawing", file_url=str(drawing(tmp_path, monkeypatch)))
+    group = GroupContextInput(by_doc_type={"E12": [plan], "图纸": [peer]}, by_audit_id={"plan": plan, "drawing": peer})
+    result = reciprocal_coverage(source, group)
+    assert result.status == "PASS", result.suggestions
+    assert {item.file_version_id for item in result.proof.cited_sources()} == {source.name, "plan", "drawing"}
+
+
 @pytest.mark.usefixtures("frozen_uaes_proofs")
 @pytest.mark.parametrize(("baseline", "mark"), [("图纸", "SC"), ("PGQP1", "SC"), ("PGQP1", "SC/1"), ("PGQP1", "1")])
 def test_the_paired_feature_class_uses_the_declared_baseline(tmp_path, monkeypatch, baseline, mark):
     source = submitted(tmp_path, [["Valve-81", "1", "孔径", "10±1", "CC"]])
-    if baseline == "PGQP1":
-        path = tmp_path / "baseline.xlsx"
-        book = Workbook()
-        book.active.title = "PGQP1"
-        book.active.append(["Part No/零件号:", "Valve-81"])
-        book.active.append(["Items/项目", "SC/特殊特性", "规格/公差", "Measuring Equipment\n测量设备"])
-        book.active.append(["孔径", mark, "10±1", "卡尺"])
-        book.save(path)
-        book.close()
-    else:
-        path = tmp_path / "baseline.pdf"
-        with fitz.open() as pdf:
-            page = pdf.new_page(width=200, height=200)
-            for y, line in ((20, "Drawing"), (155, "Part No.: Valve-81"), (175, "Part Name: Valve")):
-                page.insert_text((10, y), line)
-            pdf.save(path)
-        monkeypatch.setattr(
-            "audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts",
-            lambda **_kwargs: {"complete": True, "items": [{"bbox": [100, 400, 200, 500], "frame": [205, 400, 600, 500], "name": "孔径", "dimension": "10±1", "mark": "SC", "view": ""}]},
-        )
+    path = pgqp1(tmp_path, "孔径", mark) if baseline == "PGQP1" else drawing(tmp_path, monkeypatch)
     peer = AuditInput(audit_id="baseline", file_url=str(path))
     group = GroupContextInput(by_doc_type={"E12" if baseline == "PGQP1" else baseline: [peer]}, by_audit_id={peer.audit_id: peer})
     result = reciprocal_coverage(source, group)
@@ -213,6 +393,32 @@ def test_the_paired_feature_class_uses_the_declared_baseline(tmp_path, monkeypat
     assert relation.binds(point) and point.authority_side == "left"
     assert (point.left_role, point.left_value, point.left_source.file_version_id) == (baseline, "SC", peer.audit_id)
     assert (point.right_role, point.right_value, point.right_source.file_version_id, point.right_source.locator.cell) == ("清单", "CC", source.name, "E3")
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+@pytest.mark.parametrize("view", ["complete", "partial", "timeout", "second_timeout"])
+def test_pgqp1_missing_feature_does_not_skip_drawing_or_prove_reverse_absence(tmp_path, monkeypatch, view):
+    from audit.proofs import ReadFailure
+
+    source = submitted(tmp_path, [["Valve-81", "1", "孔径", "10±1", "CC"], ["Valve-81", "2", "长度", "25±1", "SC"]])
+    plan = AuditInput(audit_id="plan", file_url=str(pgqp1(tmp_path, "壁厚", "SC")))
+    peer = AuditInput(audit_id="drawing", file_url=str(drawing(tmp_path, monkeypatch, view=view)))
+    group = GroupContextInput(by_doc_type={"E12": [plan], "图纸": [peer]}, by_audit_id={"plan": plan, "drawing": peer})
+    result = reciprocal_coverage(source, group)
+    assert result.status == "NG"
+    points = result.proof.proof_points()
+    assert any(isinstance(p, ScopeDefect) and any(s.file_version_id == "plan" and s.excerpt == "壁厚" for s in p.sources) for p in points)
+    conflicts = [p for p in points if isinstance(p, ConflictDefect)]
+    reverse = [p for p in points if isinstance(p, ScopeDefect) and "长度" in p.observation]
+    gaps = [p for p in points if isinstance(p, UnreadGap)]
+    assert len(reverse) == int(view == "complete")
+    assert bool(gaps) == (view != "complete")
+    if view in {"timeout", "second_timeout"}:
+        assert not conflicts and result.proof.execution_gap == ReadFailure.TIMEOUT.reason
+        assert len(gaps) == 1 and gaps[0].failure is ReadFailure.TIMEOUT and gaps[0].sources[0].file_version_id == "drawing"
+    else:
+        assert [(p.left_source.file_version_id, p.right_source.locator.cell) for p in conflicts] == [("drawing", "E3")]
+        assert result.proof.execution_gap is None
 
 
 def test_a_mixed_list_with_no_drawing_or_pgqp1_says_which_file_writes_which_number_and_where(tmp_path):
@@ -269,7 +475,8 @@ def test_drawing_feature_needs_two_independent_observations_of_the_same_mark(tmp
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", provider)
     source = submitted(tmp_path, [["Valve-81", "1", "孔径", "10±1", "3"]])
     with read_feature_list(Original("list", source), GroupContextInput()) as form:
-        result, pending = form.drawing_marks(AuditInput(audit_id="drawing", file_url=str(path)))
+        result, pending, failures = form.drawing_marks(AuditInput(audit_id="drawing", file_url=str(path)))
+        assert not failures
         assert any(p.file_version_id == "drawing" for p in form.tables.reads.sources)
     assert observed == [1, 2]
     assert current_ocr_observation() is None

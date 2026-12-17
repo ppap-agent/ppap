@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from documents.excel.visual import has_region_graphics
+from documents.files.printed import printed_table, printed_text, printed_words
 from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.pdf import PdfSpec
@@ -25,11 +26,12 @@ from audit.engine.rule_engine import ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.models import ExcelRange, ModelObservation, PdfPage
+from audit.proofs import ReadFailure
 from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.read import evidence_source, table_view
-from audit.tools.text import read_facts, read_indexed
+from audit.tools.text import TextReadError, read_facts, read_indexed
 from audit.tools.visual import Presence, read_visual_fields, transcribe, visual_frame
 
 _DATE = re.compile(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}")
@@ -135,20 +137,22 @@ _PROMISE_INSTRUCTIONS = (
 )
 
 
-def promise_reading(remarks: str, promise: Promise) -> str:
+def promise_reading(remarks: str, promise: Promise) -> str | ReadFailure:
     """The model reads one promised date in its remark: current_commitment, other, unclear, or unread (no model)."""
     plain = _plain(remarks)
     prompt = f"备注：{plain[: promise.start]}【{promise.text}】{plain[promise.end :]}\n标出日期所在分句：{promise.clause}"
     try:
         fact = read_facts("cea_promised_date", sources=prompt, instructions=_PROMISE_INSTRUCTIONS, result=PromiseReading, seconds=60)
         return fact.reading if fact.date_text == promise.text and fact.quote == promise.clause else "unread"
+    except TextReadError as exc:
+        return exc.problem
     except ReadAbort as exc:
         if not exc.unread:
             raise
         return "unread"
 
 
-def read_promises(remarks: str) -> list[tuple[Promise, str]]:
+def read_promises(remarks: str) -> list[tuple[Promise, str | ReadFailure]]:
     return [(promise, promise_reading(remarks, promise) if promise.day else "undated") for promise in promises(remarks)]
 
 
@@ -278,7 +282,10 @@ class ApprovalReport:
         locator = {"kind": "pdf_region", "page": page, "bbox": list(bounds), "coordinate_system": "pdf_points_unrotated"}
         if visual_observation is None:
             with fitz.open(self.doc.path) as original:
-                excerpt = original[page - 1].get_text(clip=bounds)
+                obscured: list[fitz.Rect] = []
+                excerpt = printed_text(original[page - 1], bounds, obscured=obscured)
+                if obscured:
+                    raise unable(f"第{page}页对应栏的文字被遮挡，无法确认原值。")
         else:
             excerpt = visual_observation
         source = evidence_source(self.doc.file_version_id, locator, excerpt, visual=visual_observation is not None)
@@ -347,7 +354,8 @@ class ApprovalReport:
 
         with fitz.open(str(self.doc.path)) as document:
             page = document[0]
-            words = [(fitz.Rect(word[:4]), word[4]) for word in page.get_text("words")]
+            obscured: list[fitz.Rect] = []
+            words = [(fitz.Rect(word[:4]), word[4]) for word in printed_words(page, obscured=obscured)]
             drawings = page.get_drawings()
             images = [fitz.Rect(image["bbox"]) for image in page.get_image_info()]
         heading = [rect for rect, text in words if text == "否决"]
@@ -375,7 +383,7 @@ class ApprovalReport:
 
         if any(item["rect"].intersects(cells) and candidate(item) for item in drawings):
             return None
-        if any(rect.intersects(cells) for rect in images) or any(rect.intersects(cells) for rect, _text in words):
+        if any(rect.intersects(cells) for rect in (*images, *obscured)) or any(rect.intersects(cells) for rect, _text in words):
             return None
         anchor = self.pdf_witness(1, cells, "封面否决列：未见图形标记")
         return dict.fromkeys(CATEGORIES, Veto("absent", (anchor,)))
@@ -532,7 +540,7 @@ class ApprovalReport:
                 matches = [
                     bounds
                     for table in page.find_tables().tables
-                    for row, values in zip(table.rows, table.extract(), strict=True)
+                    for row, values in zip(table.rows, printed_table(page, table), strict=True)
                     for bounds, value in zip(row.cells, values, strict=True)
                     if bounds and compact(REMARK) in compact(value) and remarks and compact(remarks) in compact(value)
                 ]
@@ -589,7 +597,7 @@ class ApprovalReport:
             return None
         with fitz.open(str(self.doc.path)) as document:
             page = document[0]
-            words = [(fitz.Rect(word[:4]), word[4]) for word in page.get_text("words")]
+            words = [(fitz.Rect(word[:4]), word[4]) for word in printed_words(page)]
             images = [fitz.Rect(image["bbox"]) for image in page.get_image_info()]
         labels = {}
         for role in ROLES:

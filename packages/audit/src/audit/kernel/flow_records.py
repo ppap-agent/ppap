@@ -12,7 +12,6 @@ from audit.checker_lib.nio.proof_shard_c import (
     PFD_LEGENDS,
     PFD_SCL_FIELDS,
     SCL,
-    file_source,
     find_label,
     flow_legend_cell,
     flow_process_names,
@@ -54,7 +53,7 @@ def _detail(proof: Proof, *, required: tuple[str, ...], roles: tuple[str, ...], 
     carrier = proof.carrier
     sheets, selection = named_sheets(carrier, include=FLOW_NAMES, visible=False)
     if not sheets:
-        proof.miss("未找到过程流程图工作表", *selection.searched_sources)
+        proof.missing_sheet(carrier, "未找到过程流程图工作表", *selection.searched_sources)
         return ()
     rows, headers, scope = table_rows(
         carrier,
@@ -171,8 +170,12 @@ def following(query: SearchInput[FollowingStep]) -> ClauseProof | PreparedProof:
         sheets, selection = named_sheets(carrier, include=FLOW_NAMES, visible=False)
         requirement = query.obligation
         field = requirement.field
+        if sheets and carrier.source_format == "pdf":
+            for candidate in workbook(carrier).worksheets:
+                if candidate not in sheets and find_label(candidate, (field,), exact=True):
+                    proof.gap("有工序名称列的原页未能确认所属流程图", span(carrier, candidate))
         for sheet in sheets:
-            rows, _, scope = table_rows(
+            rows, headers, scope = table_rows(
                 carrier,
                 sheet,
                 {field: ColumnBindSpec((field,), exact=True)},
@@ -181,6 +184,9 @@ def following(query: SearchInput[FollowingStep]) -> ClauseProof | PreparedProof:
                 stop="说明",
                 header_rows=80,
             )
+            if field not in headers:
+                header_problem(proof, scope, f"缺少过程流程图列：{field}")
+                continue
             processes = [item for row in rows if (item := result_cell(row.fields[field])) is not None and (item.unread or item.present())]
             before = len(proof.outcomes)
             for index, process in enumerate(processes):
@@ -201,7 +207,7 @@ def following(query: SearchInput[FollowingStep]) -> ClauseProof | PreparedProof:
             elif len(proof.outcomes) == before:
                 proof.met(*(item.source for item in processes))
         if not sheets:
-            proof.miss("未找到过程流程图工作表", *selection.searched_sources)
+            proof.missing_sheet(carrier, "未找到过程流程图工作表", *selection.searched_sources)
         return proof.finish(*selection.searched_sources)
 
 
@@ -234,7 +240,7 @@ def list_coverage(query: SearchInput[ListCoverage]) -> ClauseProof | PreparedPro
             for reference in references:
                 sheet = scl_sheet(reference)
                 if sheet is None:
-                    proof.miss("缺少特殊特性清单，请补充", file_source(reference))
+                    proof.missing_sheet(reference, "缺少特殊特性清单，请补充")
                     continue
                 if not part_identity(
                     proof,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,8 +27,8 @@ def title_key(value: object) -> str:
     return re.sub(r"[\s:：()（）\[\]【】_.。-]", "", normalized)
 
 
-def source_title_location(data: dict[str, Any], titles: Iterable[str]) -> tuple[Locator, str] | None:
-    """Find a complete native title; body references and row data are not titles."""
+def title_matcher(titles: Iterable[str]) -> Callable[[object], bool] | None:
+    """Match whole titles, including bilingual headings and revision numbers."""
     normalized_titles = {title_key(title) for title in titles} - {""}
     if not normalized_titles:
         return None
@@ -36,8 +36,17 @@ def source_title_location(data: dict[str, Any], titles: Iterable[str]) -> tuple[
     # A form number and revision can surround a title. Arbitrary words cannot.
     pattern = re.compile(r"(?:(?:apqp|ppap)|[a-z]{0,8}[0-9][0-9/]*[a-z]?)?(?:" + names + r"){1,3}(?:(?:v|rev|revision)[0-9]+[a-z]?)?")
 
-    def matches(value):
+    def matches(value: object) -> bool:
         return pattern.fullmatch(title_key(value)) is not None
+
+    return matches
+
+
+def source_title_location(data: dict[str, Any], titles: Iterable[str]) -> tuple[Locator, str] | None:
+    """Find a complete native title; body references and row data are not titles."""
+    matches = title_matcher(titles)
+    if matches is None:
+        return None
 
     own_title_labels = {"标题", "表名", "图名", "文件名称", "文档名称", "title", "documenttitle", "documentname", "tablename"}
 

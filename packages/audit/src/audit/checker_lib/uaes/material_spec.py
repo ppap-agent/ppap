@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Literal
 from xml.sax.saxutils import unescape
 
+from documents.files.printed import printed_text
 from documents.files.text_rows import pdf_line_regions, word_body_paragraphs, worksheet_rows
 from documents.pdf.observations import drawing_title_image
 from documents.table.address import ref
@@ -156,7 +157,7 @@ def drawing_title_material(item: AuditInput, reads: OriginalReads) -> tuple[list
     import fitz
 
     with fitz.open(path) as document:
-        if not len(document) or not document[0].get_text().strip():
+        if not len(document) or not printed_text(document[0]).strip():
             return [], ()  # Scanned drawing pages are not an OCR source.
         page = document[0]
         image, bbox = drawing_title_image(page)

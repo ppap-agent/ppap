@@ -1,10 +1,13 @@
-"""Physical image observations: extraction, seals, and signatures."""
+"""Visible image pixels used by visual readers and stamp detection."""
 
-from .detectors import detect_seal, detect_signature_or_stamp
-from .image import extract_images_from_bytes
+from PIL import Image
 
-__all__ = [
-    "detect_seal",
-    "detect_signature_or_stamp",
-    "extract_images_from_bytes",
-]
+
+def visible_rgb(image: Image.Image) -> Image.Image:
+    """Flatten transparency onto document paper before dropping alpha or resizing."""
+    if not image.has_transparency_data:
+        return image.convert("RGB")
+    layer = image.convert("RGBA")
+    paper = Image.new("RGB", image.size, "white")
+    paper.paste(layer, mask=layer.getchannel("A"))
+    return paper

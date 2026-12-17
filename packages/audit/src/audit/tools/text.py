@@ -3,6 +3,7 @@
 import json
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import replace
 from typing import Any, Self, TypeVar
@@ -25,7 +26,7 @@ MIN_READ_SECONDS = 30
 _T = TypeVar("_T", bound=ModelObservation)
 
 
-class _FailedRead(ReadAbort):
+class TextReadError(ReadAbort):
     def __init__(self, failure: ReadFailure) -> None:
         super().__init__(Decision.UNABLE if failure in {ReadFailure.INVALID_OUTPUT, ReadFailure.OVERSIZE} else Decision.ERR, failure.reason + "。")
         self.problem = failure
@@ -42,7 +43,8 @@ def read_facts(task: str, *, sources: dict[str, str] | str, instructions: str, r
     if not sources:
         raise ReadAbort(Decision.UNABLE, "原文范围为空。")
     run = active_clause.get()
-    if run is not None and run.supplied is not None:
+    # Only the Deep reader may request a new span, and only after the frozen prefix.
+    if run is not None and run.supplied is not None and (not run.inspect_gaps or len(run.text_readings) < len(run.supplied.text_readings)):
         index = len(run.text_readings)
         if index >= len(run.supplied.text_readings):
             raise ReadAbort(Decision.UNABLE, "尚无该段原文的读取事实。")
@@ -51,11 +53,11 @@ def read_facts(task: str, *, sources: dict[str, str] | str, instructions: str, r
             raise ReadAbort(Decision.UNABLE, "读取事实与本次原文范围不符。")
         if reading.failure is not None and not reading.invalid_fields:
             run.text_readings.append(reading)
-            raise _FailedRead(reading.failure)
+            raise TextReadError(reading.failure)
         if reading.invalid_fields and not issubclass(result, _IndependentCells):
             raise ReadAbort(Decision.UNABLE, "该读取操作不接受分批失败回执。")
         if len(prompt) > _MAX_PROMPT:
-            raise _FailedRead(ReadFailure.OVERSIZE)
+            raise TextReadError(ReadFailure.OVERSIZE)
         try:
             observed = result.model_validate(reading.facts)
         except ValidationError:
@@ -65,17 +67,18 @@ def read_facts(task: str, *, sources: dict[str, str] | str, instructions: str, r
         run.text_readings.append(reading)
         return observed
 
-    def failure(problem: ReadFailure) -> _FailedRead:
+    def failure(problem: ReadFailure) -> TextReadError:
         if run is not None:
             run.text_readings.append(TextReading(operation=task, spans=sources, facts={}, failure=problem))
-        return _FailedRead(problem)
+        return TextReadError(problem)
 
     if len(prompt) > _MAX_PROMPT:
         raise failure(ReadFailure.OVERSIZE)
-    if not getattr(get_runtime(), "allow_model_tools", False):
+    runtime = get_runtime()
+    if not getattr(runtime, "allow_model_tools", False):
         raise ReadAbort(Decision.UNABLE, "本次运行没有可用的文本模型，未核实原文。")
     try:
-        with model_request_time():
+        with getattr(runtime, "model_wait", nullcontext)(), model_request_time():
             left = clause_seconds_left()
             timeout = seconds if left is None else min(seconds, left - AFTER_READ_SECONDS)
             if timeout < MIN_READ_SECONDS:
@@ -204,7 +207,7 @@ def read_cells(task: str, cells: Mapping[_Cell, type[CellState]], *, instruction
                 max_tokens=4800,
                 seconds=_CELL_BATCH_SECONDS,
             )
-        except _FailedRead as exc:
+        except TextReadError as exc:
             return {alias: exc.problem for rep in batch.values() for alias in fanout[rep]}
         except ReadAbort as exc:
             if exc.failed:

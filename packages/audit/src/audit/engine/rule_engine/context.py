@@ -14,7 +14,6 @@ from . import resolver
 from .contracts import Decision, DomainTokensModel, RuleResource, SheetModel
 from .excel_ops import DefaultExcelOps
 
-MAX_CELL_READS = 32
 _EMPTY_RESOURCE = RuleResource(
     sheets=MappingProxyType({}),
     sections=MappingProxyType({}),
@@ -109,6 +108,8 @@ class ResolvedField:
 
 
 class ExcelOps(Protocol):
+    def effective_row_columns(self, ws: Worksheet) -> dict[int, tuple[int, ...]]: ...
+
     def iter_filled_cell_positions(self, ws: Worksheet, *, row_min: int, row_max: int, col_min: int, col_max: int) -> Iterator[tuple[int, int]]: ...
 
     def iter_effective_row_values(
@@ -160,10 +161,7 @@ class RuleContext:
         self._field_block_cache: dict[str, ResolvedFieldBlock] = {}
         self._field_cache: dict[tuple[str, str], ResolvedField | None] = {}
         self._group_cache: dict[tuple[int, str, str], tuple[tuple[int, str], ...]] = {}
-        self._cells: list[tuple[str, str, int, int]] = []
-        self._cell_index: set[tuple[str, str, int, int]] = set()
         self._cell_excerpts: dict[tuple[str, str, int, int], str] = {}
-        self._cells_truncated = False
         self._file_version_id = str(file_version_id or "").strip()
         self._workbook_versions: dict[int, str] = {}
         self._version_workbooks: dict[str, Any] = {}
@@ -226,6 +224,9 @@ class RuleContext:
             worksheet = workbook[title]
         except Exception:
             return
+        key = (version, title, row, column)
+        if key in self._cell_excerpts:
+            return
         # openpyxl recounts a sheet's dimensions on every access; measure each sheet once.
         dimensions = self._dimensions.get(id(worksheet))
         if dimensions is None:
@@ -239,31 +240,13 @@ class RuleContext:
         else:
             value = getattr(source, "value", None)
             stored = "" if value is None else str(scalar(value)).replace("\n", " ").replace("\r", " ").strip()[:500]
-        key = (version, title, row, column)
-        if key in self._cell_index:
-            return
-        version_count = sum(1 for item in self._cells if item[0] == version)
-        if version_count >= MAX_CELL_READS:
-            for index, item in enumerate(self._cells):
-                if item[0] != version:
-                    continue
-                dropped = self._cells.pop(index)
-                self._cell_index.discard(dropped)
-                self._cell_excerpts.pop(dropped, None)
-                self._cells_truncated = True
-                break
-        self._cell_index.add(key)
-        self._cells.append(key)
         self._cell_excerpts[key] = stored
 
     def cell_excerpt(self, version: str, sheet: str, row: int, column: int) -> str:
         return self._cell_excerpts.get((version, sheet, row, column), "")
 
     def cell_reads(self) -> tuple[tuple[str, str, int, int], ...]:
-        return tuple(self._cells)
-
-    def cell_reads_truncated(self) -> bool:
-        return self._cells_truncated
+        return tuple(self._cell_excerpts)
 
     def _raise_or_ignore(self, decision: Decision, message: str) -> None:
         if decision == Decision.IGNORE:

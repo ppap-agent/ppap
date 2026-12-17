@@ -9,6 +9,7 @@ import fitz
 
 from documents.excel import load_excel_workbook
 from documents.excel.visual import sheet_rich_cells
+from documents.files.printed import printed_lines, printed_text
 
 
 def _sheet_values(path: str, sheet):
@@ -39,13 +40,12 @@ def worksheet_rows(path: str) -> Iterator[tuple[str, Iterator[tuple[str, ...]]]]
 
 def pdf_page_text(path: str) -> list[str]:
     with fitz.open(path) as document:
-        return [page.get_text() for page in document]
+        return [printed_text(page) for page in document]
 
 
 def page_scanned(page: fitz.Page, *, text: str | None = None) -> bool:
     """A page number or watermark over a scan is not a usable text layer."""
-    text = page.get_text() if text is None else text
-    if not text.strip():
+    if text is not None and not text.strip():
         return True
     # Image boxes are reported before page rotation. Include scans stored as adjacent strips.
     bounds = page.rect * page.derotation_matrix
@@ -54,55 +54,66 @@ def page_scanned(page: fitz.Page, *, text: str | None = None) -> bool:
         return False
     placements = {fitz.Rect(image["bbox"]) & bounds for image in page.get_image_info()}
     coverage = sum(abs(rect) for rect in placements) / area
-    if coverage >= 0.8:
+    if bounds in placements:
         return True
-    # Distinct text alone can establish a native page without inspecting its spans.
-    if coverage < 0.25 or sum(map(len, {"".join(line.split()) for line in text.splitlines()})) >= 64:
-        return False
+    if coverage < 0.25:
+        return text is None and not any(line.strip() for line, _, _ in printed_lines(page))
 
     # Scans fitted inside margins can occupy less than half the sheet. A separate
     # caption in the body is native content, unlike a watermark over the image
-    # or a page number in the header/footer. Use text boxes, not rasterization.
+    # or a page number in the header/footer.
     margin = bounds.height * 0.1
     side = bounds.width * 0.1
     marks = set()
     characters = 0
-    for block in page.get_text("dict", flags=0)["blocks"]:
-        for line in block.get("lines", ()):
-            spans = line["spans"]
-            token = "".join("".join(span["text"] for span in spans).split())
-            box = fitz.Rect(line["bbox"])
-            # A narrow column or vertical caption can be part of the actual report.
-            stamp = re.fullmatch(r"copy|confidential|复印件|副本|机密|保密", token, re.I)
-            if stamp and box.height > box.width and (box.x1 <= bounds.x0 + side or box.x0 >= bounds.x1 - side):
+    separate = False
+    for label, box, translucent in printed_lines(page):
+        token = "".join(label.split())
+        # A narrow column or vertical caption can be part of the actual report.
+        stamp = re.fullmatch(r"copy|confidential|复印件|副本|机密|保密", token, re.I)
+        if stamp and box.height > box.width and (box.x1 <= bounds.x0 + side or box.x0 >= bounds.x1 - side):
+            continue
+        # Only collapse repeated stamps or translucent overlays. Count repeated measurements separately.
+        if stamp or translucent:
+            if token in marks:
                 continue
-            # Only collapse repeated stamps or translucent overlays. Count repeated measurements separately.
-            if stamp or all(span.get("alpha", 255) < 128 for span in spans):
-                if token in marks:
-                    continue
-                marks.add(token)
-            characters += len(token)
-            if characters >= 64:
+            marks.add(token)
+        characters += len(token)
+        if coverage < 0.8 and characters >= 64:
+            return False
+        if re.fullmatch(r"(?:page|第)?\d+(?:(?:/|of|页共)\d+)?页?", token, re.I):
+            continue
+        if not any(box.intersects(rect) for rect in placements):
+            if coverage < 0.8 and bounds.y0 + margin < (box.y0 + box.y1) / 2 < bounds.y1 - margin:
                 return False
-            if re.fullmatch(r"(?:page|第)?\d+(?:(?:/|of|页共)\d+)?页?", token, re.I):
-                continue
-            if bounds.y0 + margin < (box.y0 + box.y1) / 2 < bounds.y1 - margin and not any(box.intersects(rect) for rect in placements):
-                return False
-    return True
+            separate |= not (stamp or translucent)
+    # Keep a printed title outside the image even if the table uses most of the sheet.
+    return not (separate and _has_picture_grid(page))
+
+
+def _has_picture_grid(page: fitz.Page) -> bool:
+    from documents.pdf.scan_grid import embedded_grids
+
+    return any(embedded_grids(page, -page.rotation))
+
+
+def page_needs_transcription(page: fitz.Page) -> bool:
+    """A native caption does not make the cells of an embedded scan readable."""
+    return page_scanned(page) or _has_picture_grid(page)
 
 
 def scanned_pages(path: str | Path) -> list[int]:
     if Path(path).suffix.lower() != ".pdf":
         return []
     with fitz.open(path) as document:
-        return [page.number + 1 for page in document if page_scanned(page)]
+        return [page.number + 1 for page in document if page_needs_transcription(page)]
 
 
 def pdf_line_regions(path: str) -> Iterator[tuple[int, list[tuple[str, list[float]]]]]:
     """Yield each page with its ordered text lines and their original bounding boxes."""
     with fitz.open(path) as document:
         for page in document:
-            lines = [("".join(span["text"] for span in line["spans"]).strip(), list(line["bbox"])) for block in page.get_text("dict", flags=0)["blocks"] for line in block.get("lines", [])]
+            lines = [(text.strip(), list(box)) for text, box, _ in printed_lines(page)]
             yield page.number + 1, lines
 
 
@@ -171,7 +182,7 @@ def unread_text_reason(path: str | Path) -> str | None:
     suffix = path.suffix.lower()
     if suffix == ".pdf":
         with fitz.open(path) as document:
-            blank_pages = [str(page.number + 1) for page in document if not page.get_text().strip()]
+            blank_pages = [str(page.number + 1) for page in document if not printed_text(page).strip()]
             pictured = [str(page.number + 1) for page in document if page.get_images()]
         if blank_pages:
             return f"原件第{'、'.join(blank_pages)}页没有文字层"

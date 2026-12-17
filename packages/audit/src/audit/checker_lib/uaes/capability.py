@@ -11,10 +11,11 @@ from pathlib import Path
 from typing import Any
 
 import fitz
+from documents.files.printed import printed_text, printed_words
 from documents.table.address import ref
 from openpyxl.utils.cell import coordinate_to_tuple
 
-from audit.checker_lib.uaes.diagnostic_sites import checked_text_range, examined_range, native_pdf_locator, native_range_site
+from audit.checker_lib.uaes.diagnostic_sites import checked_text_range, examined_range, native_pdf_locator, native_range_site, verifiable_range
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, labelled_number
 from audit.checker_lib.uaes.materials import drawing_pages
@@ -49,6 +50,18 @@ class StudyRegion:
     graphic_labels: tuple[str, ...] | None
 
 
+@dataclass(frozen=True)
+class SampleCount:
+    """Bounds on one report's reading count, with the original evidence for them."""
+
+    sources: tuple[EvidenceSource, ...] = ()
+    minimum: int = 0
+    maximum: int | None = None
+
+    def excludes(self, number: int | Decimal) -> bool:
+        return number < self.minimum or (self.maximum is not None and number > self.maximum)
+
+
 @dataclass
 class Report:
     """One capability certification report: each index read as a number, or why it could not be."""
@@ -58,8 +71,8 @@ class Report:
     gaps: dict[str, str] = field(default_factory=dict)
     # A located result field has a written value that cannot be read as a measurement.
     errors: dict[str, str] = field(default_factory=dict)
-    # The readings count is an upper bound: every number in the measured-results area.
-    bounded: bool = False
+    # A standalone grid identifies a report even without a statistics section.
+    grid: SampleCount | None = None
     only_cpk: bool = False
     cells: dict[str, tuple[Sheet, int, int]] = field(default_factory=dict)
     originals: dict[str, EvidenceSource] = field(default_factory=dict)
@@ -163,27 +176,44 @@ def solid_fill(cell) -> str | None:
 _QUAL = {"定性", "目视", "纯目视", "外观目视", "qualitative", "visual"}
 
 
-def header(sheet, aliases, required, *, limits=(2000, 256)):
-    """An unambiguous row of declared field labels, else a 2–3 row header band; returns (last header row, role -> column).
+@dataclass
+class _HeaderBand:
+    rows: range
+    roles: dict[str, set[int]] = field(default_factory=dict)
 
-    A single row is always preferred. A band is read only when no single row carries every required label, and only when
-    it really is one header: every row of it names a field and a label cell is merged down across two of its rows (574's
-    尺寸编号 spans 序号/名称 rows while 实测能力值 heads its Ppk sub-row). Its last row is the bottom of those label merges.
-    """
-    rows, cols = sheet.ws.max_row, sheet.ws.max_column
-    if rows > limits[0] or cols > limits[1]:
-        raise unable(f"“{sheet.title}”的范围过大，不能确认已读全。")
-    cells = {(cell.row, cell.column): cell.value for row in sheet.ws.iter_rows(max_row=rows, max_col=cols) for cell in row if isinstance(cell.value, str)}
+    def include(self, sheet: Sheet, row: int, labels: dict[int, tuple[str, ...]]) -> bool:
+        """Only a vertical label can join another row to this heading."""
+        linked = False
+        for column, roles in labels.items():
+            for role in roles:
+                self.roles.setdefault(role, set()).add(column)
+            merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, column)
+            if merged and merged.max_row > row:
+                linked = True
+                self.rows = range(self.rows.start, max(self.rows.stop, merged.max_row + 1))
+        return linked
+
+    def columns(self, sheet: Sheet) -> dict[str, int]:
+        if any(len(cols) != 1 for cols in self.roles.values()) or len({c for cols in self.roles.values() for c in cols}) != len(self.roles):
+            raise unable(f"“{sheet.title}”第{self.rows.start}行表头与列不能唯一对应。")
+        return {key: next(iter(matches)) for key, matches in self.roles.items()}
+
+
+def _label_rows(sheet, aliases):
+    cells = {(cell.row, cell.column): cell.value for _, row in sheet.written_rows() for cell in row if isinstance(cell.value, str)}
+    return header_roles(cells, aliases, exact=aliases)
+
+
+def header(sheet, aliases, required):
+    """Prefer a complete row. A 2–3 row heading requires a vertically merged label."""
     hits: dict[int, dict[int, tuple[str, ...]]] = {}
-    for index, hit_columns in header_roles(cells, aliases, exact=aliases):
-        found: dict[str, list[int]] = {}
+    for index, hit_columns in _label_rows(sheet, aliases):
+        found: dict[str, set[int]] = {}
         for column, roles in hit_columns.items():
             for role in roles:
-                found.setdefault(role, []).append(column)
+                found.setdefault(role, set()).add(column)
         if all(key in found for key in required):
-            if any(len(matches) > 1 for matches in found.values()):
-                raise unable(f"“{sheet.title}”第{index}行重复列名，不能唯一定位。")
-            return index, {key: col[0] for key, col in found.items()}
+            return index, _HeaderBand(range(index, index + 1), found).columns(sheet)
         if hit_columns:
             hits[index] = hit_columns
     for first in sorted(hits):
@@ -191,42 +221,60 @@ def header(sheet, aliases, required, *, limits=(2000, 256)):
             band = range(first, first + depth)
             if any(row not in hits for row in band):
                 break
-            spread: dict[str, set[int]] = {}
-            last, linked = band[-1], False
+            heading = _HeaderBand(band)
+            linked = False
             for row in band:
-                for column, roles in hits[row].items():
-                    for role in roles:
-                        spread.setdefault(role, set()).add(column)
-                    merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, column)
-                    if merged and merged.max_row > row:
-                        linked |= row < band[-1]
-                        last = max(last, merged.max_row)
-            if not linked or not all(key in spread for key in required):
-                continue
-            if any(len(matches) > 1 for matches in spread.values()):
-                raise unable(f"“{sheet.title}”第{band[0]}–{band[-1]}行表头重复列名，不能唯一定位。")
-            return last, {key: next(iter(col)) for key, col in spread.items()}
+                if heading.include(sheet, row, hits[row]) and row < band[-1]:
+                    linked = True
+            if linked and all(key in heading.roles for key in required):
+                return heading.rows[-1], heading.columns(sheet)
     return None
 
 
-def header_mentions(sheet: Sheet, last: int, columns: dict[str, int], term: str, *, depth: int = 3) -> bool:
-    """Whether a header cell outside the located columns, in the header rows ending at `last`, still names `term`."""
+def header_mentions(sheet: Sheet, rows: range, columns: dict[str, int], term: str) -> bool:
+    """Whether a header cell outside the located columns still names the field."""
     used = set(columns.values())
     wanted = compact(term)
-    for row in sheet.ws.iter_rows(min_row=max(1, last - depth + 1), max_row=last):
+    for row in sheet.ws.iter_rows(min_row=rows.start, max_row=rows[-1]):
         for cell in row:
             if cell.column not in used and isinstance(cell.value, str) and wanted in compact(cell.value):
                 return True
     return False
 
 
-def declared_header(sheet: Sheet, section: str, *required: str):
+def _aliases(sheet: Sheet, section: str):
     """Project the existing resource vocabulary while retaining duplicate physical positions."""
     resource = sheet.ctx.resource
-    spec = resource.sections[section]
     lead = f"{section}:"
-    aliases = {name.removeprefix(lead): column.aliases for name, column in resource.columns.items() if column.section_name == section and name.startswith(lead)}
-    return header(sheet, aliases, required, limits=(spec.header_search_max_row, spec.header_search_max_col))
+    return {name.removeprefix(lead): column.aliases for name, column in resource.columns.items() if column.section_name == section and name.startswith(lead)}
+
+
+def declared_header(sheet: Sheet, section: str, *required: str):
+    return header(sheet, _aliases(sheet, section), required)
+
+
+def summary_headers(sheet: Sheet, metrics: tuple[str, ...]):
+    """Each result or goal table ends at the next heading, including an ambiguous one."""
+    labels = _aliases(sheet, capability.SUMMARY_SECTION)
+    spec_titles = {compact(alias) for alias in capability.COMBINED_SPEC_FIELDS}
+    bands: list[_HeaderBand] = []
+    for index, hits in _label_rows(sheet, labels):
+        if not hits:
+            continue
+        # A vertical label can join a result tier even if the top tier already names a goal.
+        if not bands or index not in bands[-1].rows:
+            bands.append(_HeaderBand(range(index, index + 1)))
+        elif "name" in bands[-1].roles:
+            # A characteristic under a specification group describes the spec, not a second row identity.
+            for col in [column for column, roles in hits.items() if roles == ("name",)]:
+                parent = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, index - 1, col)
+                if parent and parent.min_col < parent.max_col and compact(sheet.ws.cell(parent.min_row, parent.min_col).value) in spec_titles:
+                    del hits[col]
+        bands[-1].include(sheet, index, hits)
+    tables = [band for band in bands if "name" in band.roles and band.roles.keys() & {"Cpk", "Ppk", "tCpk", "tPpk"}]
+    for i, band in enumerate(tables):
+        if any(metric in band.roles for metric in metrics):
+            yield band, tables[i + 1].rows.start if i + 1 < len(tables) else None
 
 
 def metric(value, *, target=False):
@@ -290,7 +338,7 @@ class ReportTableReads(TableRead):
         region = self.page_region(sheet, row, column)
         return f"第{region[0]}页" if region else "PDF汇总表"
 
-    def pdf_column_marks(self, sheet: Sheet, header_row: int, columns: dict[str, int], rows: list[int], aliases: tuple[str, ...]) -> dict[int, EvidenceSource | None] | None:
+    def pdf_column_marks(self, sheet: Sheet, heading: range, columns: dict[str, int], rows: list[int], aliases: tuple[str, ...]) -> dict[int, EvidenceSource | None] | None:
         """Per summary row, whether the column printed under one of `aliases` is written there, read in the PDF text layer.
 
         For a column the table conversion did not keep (574 folds 日期, the 备注 header and every remark cell into R9:R23).
@@ -304,7 +352,7 @@ class ReportTableReads(TableRead):
         name = columns["name"]
         first = self.page_region(sheet, rows[0], name)
         tops = []
-        for r in range(max(1, header_row - 2), header_row + 1):
+        for r in heading:
             for column in columns.values():
                 if sheet.ws.cell(r, column).value not in (None, "") and (region := self.page_region(sheet, r, column)) and region[0] == (first[0] if first else None):
                     tops.append(region[1][1])
@@ -314,7 +362,8 @@ class ReportTableReads(TableRead):
         wanted = {compact(alias) for alias in aliases}
         with fitz.open(str(self.doc.path)) as document:
             page = document[page_number - 1]
-            words = page.get_text("words")
+            obscured: list[fitz.Rect] = []
+            words = printed_words(page, obscured=obscured)
             heads = [w for w in words if compact(w[4]) in wanted and top <= (w[1] + w[3]) / 2 <= bottom]
             if not heads:
                 return None
@@ -352,7 +401,7 @@ class ReportTableReads(TableRead):
                 if (box[2] - box[0] >= 1 or box[3] - box[1] >= 1) and box[0] < right and box[2] > left and box[1] < high and box[3] > low and box[1] >= low - 1 and box[3] <= high + 1
             ]
             drawn = any(_inside(drawing["rect"], cell) for drawing in drawings)
-            if not written and (inside or drawn):
+            if any(box.intersects(cell) for box in obscured) or (not written and (inside or drawn)):
                 marks[r] = None
             else:
                 marks[r] = self.facts.reads.record({"kind": "pdf_region", "page": page_number, "bbox": list(cell), "coordinate_system": "pdf_points_unrotated"}, written)
@@ -387,7 +436,7 @@ class ReportTableReads(TableRead):
         ranges = []
         for sheet in self._inventory_sheets():
             rows, columns = sheet_extent(sheet)
-            if (rows, columns) != (sheet.ws.max_row, sheet.ws.max_column) or sheet.ws._images:
+            if sheet.ws._images:
                 return ()
             area = checked_text_range(self.facts, sheet, 1, 1, rows, columns)
             if area is None:
@@ -491,6 +540,11 @@ class ReportTableReads(TableRead):
         bounds = fitz.Rect()
         for row in range(header, last + 1):
             for col in columns:
+                # A subgroup heading spanning more than one row is still a heading.
+                # Its image must not hide samples below it, or count as a sample.
+                merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, col)
+                if merged and merged.min_row <= header < row:
+                    continue
                 region = self.page_region(sheet, row, col)
                 if region is None or page_number is not None and region[0] != page_number:
                     return None
@@ -504,69 +558,165 @@ class ReportTableReads(TableRead):
             page.set_rotation(0)
             if not page.rect.contains(bounds) or any(bounds.intersects(image["bbox"]) for image in page.get_image_info()):
                 return None
-            tokens = sum(len(_NUMBER.findall(word[4])) for word in page.get_text("words") if bounds.intersects(word[:4]))
-            if not tokens:
+            obscured: list[fitz.Rect] = []
+            tokens = sum(len(_NUMBER.findall(word[4])) for word in printed_words(page, obscured=obscured) if bounds.intersects(word[:4]))
+            if not tokens or any(bounds.intersects(box) for box in obscured):
                 return None
             return tokens, self.record_page(page_number, "")
 
+    def _samples(self, sheet: Sheet, header: int, left: int, last: int, columns: list[int]) -> SampleCount:
+        """A native anchor contributes at most one cell. A PDF conversion can pack several cells together."""
+        if not columns or last <= header:
+            return SampleCount()
+        minimum = maximum = 0
+        unread = False
+        for row in range(header + 1, last + 1):
+            for col in columns:
+                merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, col)
+                if merged and (merged.min_row, merged.min_col) != (row, col):
+                    continue
+                cell = sheet.ws.cell(row, col)
+                raw = cell.value
+                if self.pdf:
+                    if UNREADABLE in str(raw):
+                        return SampleCount()
+                    maximum += len(_NUMBER.findall(str(raw)))
+                elif cell.data_type == "e":
+                    # A displayed Excel error is known, but is not a reading.
+                    self.facts.cite(sheet, row, col)
+                    unread = True
+                elif raw in (None, ""):
+                    if self.uncomputed(sheet, row, col):
+                        maximum += 1
+                        unread = True
+                else:
+                    maximum += 1
+                    if metric(raw) is not None and not re.search(r"\d\s+\d", str(raw)):
+                        minimum += 1
+        if self.pdf:
+            observed = self._pdf_sample_bound(sheet, header, last, columns)
+            if observed is None:
+                return SampleCount()
+            printed, site = observed
+            return SampleCount((site,), 0, max(maximum, printed))
+        source = examined_range(self, sheet, header, left, last, max(columns))
+        if source is None:
+            return SampleCount()
+        sites = verifiable_range(self.facts, source) if unread else (source,)
+        return SampleCount(sites, minimum, maximum)
+
     def grid_reports(self, sheet: Sheet) -> list[Report]:
-        """When adjacent report blocks share a sheet, each team/subgroup header starts a new report."""
+        """Each team/subgroup header starts a new report. Do not join adjacent reports."""
         rows, columns = sheet_extent(sheet)
         team = {compact(alias) for alias in sheet.ctx.resource.columns["组号"].aliases}
-        starts = [cell.row_index for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns) if compact(cell.value()) in team]
+        starts = [cell for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns) if compact(sheet.ws.cell(cell.row_index, cell.col_index).value) in team]
         reports = []
-        for index, start in enumerate(starts):
-            end = starts[index + 1] - 1 if index + 1 < len(starts) else rows
-            subgroups = [cell.col_index for cell in sheet.scan_non_empty(row_min=start, row_max=start, col_min=1, col_max=columns) if re.fullmatch(capability.SUBGROUP, str(cell.value()).strip())]
-            label_column = next(cell.col_index for cell in sheet.scan_non_empty(row_min=start, row_max=start, col_min=1, col_max=columns) if compact(cell.value()) in team)
-            count = 0
-            unknown_cells = 0
-            last_sample_row = start
+        for index, anchor in enumerate(starts):
+            start, left = anchor.row_index, anchor.col_index
+            end = starts[index + 1].row_index - 1 if index + 1 < len(starts) else rows
+            subgroups = [
+                cell.col_index for cell in sheet.scan_non_empty(row_min=start, row_max=start, col_min=left + 1, col_max=columns) if re.fullmatch(capability.SUBGROUP, str(cell.value()).strip())
+            ]
+            last = start
             for row in range(start + 1, end + 1):
-                merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, label_column)
-                label = "" if merged and merged.min_row != row else str(sheet.cell(row, label_column).value() or "").strip()
-                # The control-limit and analysis rows after the samples are not readings.
+                merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, left)
+                label = "" if merged and merged.min_row != row else str(sheet.cell(row, left).value() or "").strip()
+                # Limits and analysis rows after the samples are not readings.
                 if label and not compact(label).startswith(capability.SAMPLE_ROW):
                     break
-                last_sample_row = row
-                for column in subgroups:
-                    merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, column)
-                    if merged and (merged.min_row, merged.min_col) != (row, column):
-                        continue
-                    raw = sheet.cell(row, column).value()
-                    if raw is None and self.uncomputed(sheet, row, column) or isinstance(raw, str) and UNREADABLE in raw:
-                        unknown_cells += 1
-                    elif raw is not None:
-                        count += len(_NUMBER.findall(str(raw)))
-            report = Report(Place.of(f"“{sheet.title}”第{start}行起的实测数据", sheet, start, label_column), bounded=True)
-            if unknown_cells and self.pdf:
-                report.gaps["读数次数"] = "实测区域有未读清的转换单元格，不能确定原件有读数的单元格上限"
-            elif count:
-                # One unresolved native cell can supply at most one further populated sample cell.
-                site = None
-                if self.pdf:
-                    observed = self._pdf_sample_bound(sheet, start, last_sample_row, subgroups)
-                    if observed is None:
-                        report.gaps["读数次数"] = "实测区域未能完整定位到同一原页的可读单元格"
-                        reports.append(report)
-                        continue
-                    printed, site = observed
-                    count = max(count, printed)
-                else:
-                    site = examined_range(self, sheet, start, label_column, last_sample_row, max(subgroups))
-                report.values["读数次数"] = Decimal(count + unknown_cells)
-                if site:
-                    report.originals["读数次数"] = site
-            else:
-                # No number read is a reading gap, never a count of zero.
-                report.gaps["读数次数"] = Place.of(f"“{sheet.title}”第{start}行起的实测数据区未读出任何数值", sheet, start, label_column)
-            reports.append(report)
+                last = row
+            where = Place.of(f"“{sheet.title}”第{start}行起的实测数据", sheet, start, left)
+            reports.append(Report(where, grid=self._samples(sheet, start, left, last, subgroups)))
         return reports
+
+    def measured_count(self, report: Report) -> SampleCount | None:
+        """Bind an independent measured area only to its own statistics block."""
+        if report.grid is not None or not report.cells:
+            return report.grid
+        sheet, _, _ = next(iter(report.cells.values()))
+        count = self._statistics_grid(sheet)
+        if self.pdf and count is not None:
+            stated = report.cells.get("读数次数")
+            region = self.page_region(*stated) if stated else None
+            if not region or any(getattr(s.locator, "page", None) != region[0] for s in count.sources):
+                return SampleCount(count.sources)
+        return count
+
+    def _statistics_grid(self, sheet: Sheet) -> SampleCount | None:
+        rows, cols = sheet_extent(sheet)
+        # Inspect header candidates without recording unrelated calculations as observed data.
+        positions = sheet.ctx.ops.iter_filled_cell_positions(sheet.ws, row_min=1, row_max=rows, col_min=1, col_max=cols)
+        labels = {(r, c): str(sheet.ws.cell(r, c).value).strip() for r, c in positions}
+        team = {compact(alias) for alias in sheet.ctx.resource.columns["组号"].aliases}
+        if any(compact(v) in team for v in labels.values()) and self._optional_section(sheet, "实测数据区") is not None:
+            grids = [r.grid for r in self.grid_reports(sheet) if r.grid is not None]
+            if len(grids) == 1:
+                return grids[0]
+            return SampleCount(tuple(s for g in grids for s in g.sources))
+
+        titles = [pos for pos, text in labels.items() if re.match(r"^实测结果(?:$|[\s(（:：])", text)]
+        if titles:
+            if len(titles) != 1:
+                return SampleCount()
+            # A merged heading owns only its columns. A neighbouring field can
+            # also start on an earlier header row and span down beside this one.
+            top, left = titles[0]
+            title = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, top, left)
+            header = title.max_row if title else top
+            band = sheet.ctx.ops.iter_filled_cell_positions(sheet.ws, row_min=top, row_max=header, col_min=left, col_max=cols)
+            adjacent = min((c for _, c in band if c > left), default=cols + 1)
+            right = title.max_col if title and title.max_col > left else cols
+            if adjacent <= right:
+                return SampleCount()
+            body = [(r, c) for r, c in labels if r > header and c < adjacent]
+            if not body or any(not left <= c <= right or metric(labels[r, c]) is None and sheet.ws.cell(r, c).data_type != "e" for r, c in body):
+                return SampleCount()
+            if len({r for r, _ in body}) != max(r for r, _ in body) - header:
+                return SampleCount()
+            return self._samples(sheet, header, left, rows, list(range(left, right + 1)))
+
+        # Some studies continue the subgroup numbers across blocks. Count only the intersections
+        # of numbered subgroups and numbered samples, not adjacent chart data or averages.
+        sizes = [pos for pos, v in labels.items() if compact(v).endswith("numberofreadingspersubgroup")]
+        groups = [(r, c) for (r, c), text in labels.items() if compact(text) == "n" and (_text_count(labels.get((r, c + 1))) or _text_count(labels.get((r + 1, c))) == 1)]
+        if self.pdf or not sizes or not groups:
+            return None
+        if len(sizes) != 1:
+            return SampleCount()
+        r, c = sizes[0]
+        merge = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, r, c)
+        size = _text_count(labels.get((r, (merge.max_col if merge else c) + 1)))
+        next_group = 1
+        sources: list[EvidenceSource] = []
+        minimum = maximum = 0
+        for top, left in sorted(groups):
+            columns = []
+            for col in range(left + 1, cols + 1):
+                number = _text_count(labels.get((top, col)))
+                if number is None:
+                    break
+                if number != next_group:
+                    return SampleCount(tuple(sources))
+                next_group += 1
+                columns.append(col)
+            last = top
+            while _text_count(labels.get((last + 1, left))) == last + 1 - top:
+                last += 1
+            if size != last - top:
+                return SampleCount(tuple(sources))
+            block = self._samples(sheet, top, left, last, columns)
+            if block.maximum is None:
+                return SampleCount(tuple(sources))
+            sources.extend(block.sources)
+            minimum += block.minimum
+            maximum += block.maximum
+        return SampleCount(tuple(sources), minimum, maximum)
 
     def page_metric(self, report: Report, page: fitz.Page, name: str) -> None:
         """Bind a printed Ppk/Cpk label to its value on the same physical line."""
         page.set_rotation(0)
-        words = page.get_text("words", sort=True)
+        obscured: list[fitz.Rect] = []
+        words = printed_words(page, sort=True, obscured=obscured)
         prefix = name.casefold() + "="
         candidates = []
         for index, word in enumerate(words):
@@ -579,7 +729,8 @@ class ReportTableReads(TableRead):
                 token += end[4]
                 field, sep, number = token.casefold().partition("=")
                 if sep and field == name.casefold() and (value := metric(number)) is not None:
-                    candidates.append((word, end, value))
+                    if not any(mask.intersects(fitz.Rect(word[:4]) | fitz.Rect(end[:4])) for mask in obscured):
+                        candidates.append((word, end, value))
                     break
                 if not prefix.startswith(token.casefold()):
                     break
@@ -599,10 +750,10 @@ class ReportTableReads(TableRead):
     def pdf_indices(self, reports: list[Report]) -> None:
         """Read the two indices of the original PDF report pages outside the converted grid."""
         with fitz.open(self.readable_path()) as document:
-            pages = [page for page in document if capability.PDF_CPK in (text := page.get_text()) and capability.PDF_PPK in text]
+            pages = [page for page in document if capability.PDF_CPK in (text := printed_text(page)) and capability.PDF_PPK in text]
             if len(pages) != len(reports):
                 for report in reports:
-                    if report.bounded:
+                    if report.grid is not None:
                         for name in ("Cpk", "Ppk"):
                             report.gaps[name] = f"PDF文字层的报告页数（{len(pages)}）与读出的实测数据表数（{len(reports)}）不一致，{name}不能对应到报告"
                 return
@@ -684,7 +835,7 @@ class ReportTableReads(TableRead):
                 for report in grids:
                     yield sheet, report
                 continue
-            headings = [cell for row in sheet.ws.iter_rows() for cell in row if compact(cell.value) in titles]
+            headings = [cell for _, row in sheet.written_rows() for cell in row if compact(cell.value) in titles]
             if headings or any(title in compact(sheet.title) for title in titles):
                 report = Report(f"“{sheet.title}”")
                 aliases = capability.MEASURED_FIELDS
@@ -721,17 +872,18 @@ class ReportTableReads(TableRead):
         found = self.read_reports(ctx)
         # Read each independently identified grid page, not summary values: the
         # original reader only joins pages whose text contains *both* index labels.
-        if not all(r.bounded for r in found):
+        if not all(r.grid is not None for r in found):
             return found
         with fitz.open(self.readable_path()) as source:
             grid = []
             for page in source:
-                text = page.get_text()
+                obscured: list[fitz.Rect] = []
+                text = printed_text(page, obscured=obscured)
                 if re.search(r"\bteam\b", text, re.I) and re.search(r"\bno\.\s*1\b", text, re.I) and re.search(r"\bsample\s*1\b", text, re.I):
-                    grid.append((page, text))
+                    grid.append((page, text, bool(obscured)))
             if len(grid) != len(found):
                 return found
-            for report, (page, text) in zip(found, grid):
+            for report, (page, text, covered) in zip(found, grid):
                 number = page.number + 1
                 if report.where == f"第{number}页" and "Ppk" in report.originals:
                     continue
@@ -740,7 +892,7 @@ class ReportTableReads(TableRead):
                 report.originals.pop("Ppk", None)
                 self.page_metric(report, page, "Ppk")
                 # A transcription or a page with pictures cannot prove the field is absent.
-                if "Ppk" not in report.values and not page.get_image_info() and not self.facts.transcribed_page(self.doc.file_version_id, number):
+                if "Ppk" not in report.values and not covered and not page.get_image_info() and not self.facts.transcribed_page(self.doc.file_version_id, number):
                     if re.search(r"(?im)^\s*cpk\s*=\s*[-+]?\d", text) and not re.search(r"\bppk\b|performance\s+index", text, re.I):
                         report.only_cpk = True
                         report.ppk_scope = self.record_page(number, next(line.strip() for line in text.splitlines() if re.match(r"^\s*cpk\s*=", line, re.I)))
@@ -772,7 +924,7 @@ class ReportTableReads(TableRead):
     def identities(self, sheet, labels, *, full_sheet=False, unresolved: list[str] | None = None, operands: dict[str, EvidenceSource] | None = None):
         wanted = {compact(v) for v in labels}
         values = set()
-        rows = sheet.ws.iter_rows() if full_sheet else sheet.ws.iter_rows(max_row=min(sheet.ws.max_row, 24), max_col=min(sheet.ws.max_column, 80))
+        rows = (cells for _, cells in sheet.written_rows()) if full_sheet else sheet.ws.iter_rows(max_row=min(sheet.ws.max_row, 24), max_col=min(sheet.ws.max_column, 80))
         for row in rows:
             for c in row:
                 label = compact(c.value)
@@ -816,7 +968,7 @@ class ReportTableReads(TableRead):
 
         return [sheet for sheet in worksheets(ctx) if is_directory(sheet)] if ctx.workbook is not None else []
 
-    def characteristic_rows(self, sheet: Sheet, header: int, name: int) -> tuple[range, Callable[[int, int], bool]]:
+    def characteristic_rows(self, sheet: Sheet, header: int, name: int, *, stop: int | None = None) -> tuple[range, Callable[[int, int], bool]]:
         """Read through the last possible name, including drawings beyond the stored grid."""
         doc, _ = self.facts.originals[self.scope.version_for_worksheet(sheet.ws)]
         native = doc.path.suffix.lower() in TABLE_FORMATS
@@ -826,7 +978,8 @@ class ReportTableReads(TableRead):
         def unread(row: int, column: int) -> bool:
             return native and (self.drawn(sheet, row, column) is not False or (sheet.ws.cell(row, column).value is None and self.uncomputed(sheet, row, column)))
 
-        return range(header + 1, max(sheet.ws.max_row, last) + 1), unread
+        end = max(sheet.ws.max_row, last) + 1
+        return range(header + 1, min(stop, end) if stop else end), unread
 
     def directory_scope(self, ctx) -> tuple[EvidenceSource, ...]:
         """Bind the checked native directory column and each observed entry, never an absent row."""
@@ -922,7 +1075,9 @@ class ReportTableReads(TableRead):
         """Only a named dimension-unit field in the introductory metadata, not subsequent attachments."""
         units = []
         labels = {compact(label) for label in capability.DIMENSION_UNIT_FIELDS}
-        for row in sheet.ws.iter_rows(max_row=end):
+        for index, row in sheet.written_rows():
+            if index > end:
+                break
             for cell in row:
                 label, _, inline = unicodedata.normalize("NFKC", str(cell.value)).partition(":")
                 if compact(label) not in labels:
@@ -937,10 +1092,10 @@ class ReportTableReads(TableRead):
         # Only component/combined fields explicitly attached to this study; never derive nominal from limits.
         components: list[LocatedComponents] = [{}, {}, {}]
         unread = []
-        first_stats = next((cell.row for row in sheet.ws.iter_rows() for cell in row if compact(cell.value) in {"descriptivestatistics", "統計値descriptivestatistics"}), sheet.ws.max_row + 1)
+        first_stats = next((cell.row for _, row in sheet.written_rows() for cell in row if compact(cell.value) in {"descriptivestatistics", "統計値descriptivestatistics"}), sheet.ws.max_row + 1)
         sheet_units = self.declared_units(sheet, first_stats - 1) if first_stats > 1 else ()
         combined = {compact(label) for label in capability.COMBINED_SPEC_FIELDS}
-        for cell in (c for row in sheet.ws.iter_rows() for c in row):
+        for cell in (c for _, row in sheet.written_rows() for c in row):
             heading, unit = split_unit_header(str(cell.value))
             label = compact(heading)
             combo = label in combined
@@ -974,31 +1129,76 @@ def counted_fields(ctx):
         return
     wanted = {compact(label) for label in _PLANNED}
     for sheet in Table(ctx).find_sheets("能力报告"):
-        rows, columns = sheet_extent(sheet)
         plans = {}
-        for cells in sheet.ws.iter_rows(min_row=1, max_row=rows, max_col=columns):
-            for i, cell in enumerate(cells):
+        last_column = sheet.ws.max_column
+        for _, cells in sheet.written_rows():
+            for cell in cells:
                 if compact(cell.value) not in wanted:
                     continue
                 merged = ctx.ops.get_detailed_merge_info(sheet.ws, cell.row, cell.column)
-                j = merged.max_col if merged else i + 1
-                if j < len(cells) and (raw := _text_count(cells[j].value)) is not None:
-                    plans.setdefault(raw, cells[j])
+                column = (merged.max_col if merged else cell.column) + 1
+                if column <= last_column:
+                    adjacent = sheet.ws.cell(cell.row, column)
+                    if (raw := _text_count(adjacent.value)) is not None:
+                        plans.setdefault(raw, adjacent)
         yield sheet, plans
 
 
-def target_table_rows(read: ReportTableReads, sheet, section, metrics):
+def summary_cell(sheet: Sheet, row: int, columns: dict[str, int], field: str, body: range, records: list[int] | None = None):
+    """Return the physical anchor, or None if the field cannot be attributed to this row."""
+    column = columns[field]
+    span = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, column)
+    if not span:
+        return sheet.ws.cell(row, column)
+    if span.min_row not in body or span.max_row not in body:
+        return None
+    anchor = sheet.ws.cell(span.min_row, span.min_col)
+    if any(span.min_col <= col <= span.max_col and col != column for col in columns.values()):
+        return None
+    # A name or scalar target can span several records in its own column.
+    # A shared measurement or plan need not describe each independent result.
+    if records and span.min_row < span.max_row and field not in {"name", "tCpk", "tPpk"} and anchor.value is not None:
+        if any(span.min_row <= other <= span.max_row and other != row for other in records):
+            return None
+    return anchor
+
+
+def _plan_heading(read: ReportTableReads, sheet: Sheet, before: int) -> bool:
+    """Bind the plan inside its E12 original. A title can survive a renamed worksheet."""
+    doc, _ = read.facts.originals[read.scope.version_for_worksheet(sheet.ws)]
+    if doc.path.suffix.lower() in TABLE_FORMATS and compact(sheet.title) == "pgqp1":
+        return True
+    for r, cells in sheet.written_rows():
+        if r >= before:
+            break
+        if len(cells) == 1 and compact(cells[0].value) in {"pgqp1", "采购件质量计划(pgqp1)"}:
+            read.cite(sheet, r, cells[0].column)
+            return True
+    return False
+
+
+def target_table_rows(read: ReportTableReads, sheet: Sheet):
     """Keep targets hidden by graphics or uncached formulas distinct from absent targets."""
-    for key in metrics:
-        table = declared_header(sheet, section, "name", key)
-        if table:
-            start, cols = table
-            rows, unread = read.characteristic_rows(sheet, start, cols["name"])
+    metrics = ("tCpk", "tPpk")
+    tables = list(summary_headers(sheet, metrics))
+    if not tables:
+        return
+    identified = _plan_heading(read, sheet, tables[0][0].rows.start)
+    for band, stop in tables:
+        cols = band.columns(sheet)
+        rows, unread = read.characteristic_rows(sheet, band.rows[-1], cols["name"], stop=stop)
+        for key in metrics:
+            if key not in cols:
+                continue
             for r in rows:
-                name = compact(sheet.ws.cell(r, cols["name"]).value)
-                cell = sheet.ws.cell(r, cols[key])
-                if name and (compact(cell.value) not in _EMPTY or unread(r, cell.column)):
-                    yield name, key, cell
+                cell = summary_cell(sheet, r, cols, key, rows)
+                if cell is not None and compact(cell.value) in _EMPTY and not unread(cell.row, cell.column):
+                    continue
+                label = summary_cell(sheet, r, cols, "name", rows)
+                if label is None or label.data_type == "e" or compact(label.value) in _EMPTY:
+                    raise unable(f"“{sheet.title}”第{r}行目标值对应的特性未能核实。")
+                wanted = metric(cell.value, target=True) if identified and cell is not None else None
+                yield compact(label.value), key, sheet.ws.cell(r, cols[key]), wanted
 
 
 def read_named_parameters(sheet, aliases, *, stop, pattern):

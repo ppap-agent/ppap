@@ -798,8 +798,9 @@ def test_measurement_report_lists_only_missing_signer_fields(suffix):
         book.close()
     result = run_uaes_clause("U02", suffix, stream.getvalue())
     assert result["status"] == "NG"
-    assert all(name not in result["suggestions"] for name in present)
-    assert all(name in result["suggestions"] for name in ["“供应商”", "“UAES测量部门”"])
+    suggestions = "".join(result["suggestions"].split())
+    assert all(name not in suggestions for name in present)
+    assert all(name in suggestions for name in ["“供应商”", "“UAES测量部门”"])
     assert {source["excerpt"] for source in result["evidence"]["sources"]} >= set(present)
 
 
@@ -913,3 +914,53 @@ def test_frozen_scans_are_shared_only_within_the_current_host_verification(tmp_p
             assert runtime.frozen_pdf("other", rebuild) != first
             assert len(paths) == (index + 1) * 2
         assert not list(tmp_path.iterdir())
+
+
+def test_parallel_image_reads_release_the_original_once_and_keep_receipts_in_document_order(monkeypatch):
+    from contextlib import closing, contextmanager
+    from threading import Barrier, Event, Lock, current_thread
+
+    from audit.clause_execution import ClauseExecution, active_clause
+    from audit.engine.checkers import ocr_visual_facts
+    from audit.engine.runtime import bind_runtime
+    from audit.models import PdfPage
+    from audit.tools.scan_transcription import GridContext, read_grid_views
+    from audit.tools.visual import read_detail, visual_frame
+
+    owner = current_thread()
+    original = Lock()
+    both, last_returned = Barrier(2, timeout=5), Event()
+
+    @contextmanager
+    def waiting():
+        assert current_thread() is owner
+        original.release()
+        try:
+            yield
+        finally:
+            original.acquire()
+
+    def request(*, images, **_):
+        assert not original.locked()
+        both.wait()
+        if images[0] == b"first":
+            assert last_returned.wait(5)
+        else:
+            last_returned.set()
+        return {"cells": [{"row": 1, "column": 1, "text": images[0].decode()}]}
+
+    def view(page, image):
+        frame = visual_frame(PdfPage(page=page), version="scan")
+        return lambda: read_detail(image, "读取原格", GridContext, frame).addressed({(1, 1)})
+
+    run = ClauseExecution("scan", None, collect_images=True)
+    token = active_clause.set(run)
+    monkeypatch.setattr(ocr_visual_facts, "request_ocr_visual_facts", request)
+    try:
+        with closing(CheckerRuntime(allow_model_tools=True, model_wait=waiting, inference_slots=2)) as runtime, bind_runtime(runtime), original:
+            values = list(read_grid_views([view(1, b"first"), view(2, b"second")]))
+            assert original.locked()
+    finally:
+        active_clause.reset(token)
+    assert values == [{(1, 1): "first"}, {(1, 1): "second"}]
+    assert [reading.frames[0].locator.page for reading in run.image_readings] == [1, 2]

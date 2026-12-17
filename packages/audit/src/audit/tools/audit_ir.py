@@ -20,6 +20,7 @@ from audit.proofs import (
     Met,
     NonEmptyExpect,
     NotApplicable,
+    ReadFailure,
     ScalarExpect,
     ScopeDefect,
     TargetCheckpoint,
@@ -100,6 +101,7 @@ class MissingSlot:
 class Unread:
     reason: str
     source: EvidenceSource | None = None
+    failure: ReadFailure | None = None
 
 
 RawFact: TypeAlias = Read[_T] | MissingSlot | Unread
@@ -114,7 +116,7 @@ def _non_read(
     merge_scope: Literal["clause", "file", "batch"] = "clause",
 ) -> ClauseProof:
     if isinstance(fact, Unread):
-        gap = UnreadGap(point_id=point_id, scope_label=field, reason=fact.reason, sources=(fact.source,) if fact.source else (), merge_scope=merge_scope)
+        gap = UnreadGap(point_id=point_id, scope_label=field, reason=fact.reason, sources=(fact.source,) if fact.source else (), merge_scope=merge_scope, failure=fact.failure)
         return ClauseProof(outcomes=(Undetermined(gap=gap),))
 
     scope = fact.searched

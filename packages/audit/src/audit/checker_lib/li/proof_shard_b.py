@@ -12,17 +12,19 @@ from pathlib import Path
 from typing import Any
 
 import fitz
+from documents.files.printed import PrintedPage, printed_blocks, printed_text
 from documents.original import Original
+from documents.pdf.scan_grid import graphic_covers
 from documents.table.address import ref
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.checker_lib.report_headers import FIXTURE_REPORT_FIELDS, absent_header
+from audit.checker_lib.report_headers import FIXTURE_REPORT_FIELDS, absent_header, fixture_header_sheets
 from audit.clauses import UnreadableOriginal
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.evidence import native_pdf_cells
 from audit.kinds import PpapDocumentType
-from audit.models import ExcelCell, ExcelRange, FileSpan, ModelObservation, PdfCell, PdfPage
+from audit.models import ExcelCell, ExcelRange, ModelObservation, PdfCell, PdfPage
 from audit.proofs import InSetExpect, ReadScope
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, serial_is_data
 from audit.tools.carrier_proofs import (
@@ -165,40 +167,6 @@ def sheet_cells(carrier: CarrierWorkbook) -> list[Worksheet]:
     return list(carrier.workbook.worksheets) if carrier.workbook is not None else []
 
 
-def pick_sheets(carrier: CarrierWorkbook, terms: Sequence[str], *, exclude: Sequence[str] = (), identity: Sequence[str] = (), rows: int = 30, cols: int = 20) -> list[Worksheet]:
-    """Worksheets named for a document part (a guide sheet never counts); when no name fits, the ones whose header holds every identity text."""
-    keys, banned = [compact(term) for term in terms], [compact(word) for word in exclude]
-    eligible = sheet_cells(carrier)
-    # PDF conversion can carry a preceding page's worksheet name onto an
-    # entirely different form. Only the printed header identifies that form.
-    if carrier.source_format != "pdf":
-        eligible = [sheet for sheet in eligible if not any(word in compact(sheet.title) for word in banned)]
-        named = [sheet for sheet in eligible if any(key in compact(sheet.title) for key in keys)]
-        if named or not identity:
-            return named
-    wanted = [compact(item) for item in identity]
-    found = []
-    for sheet in eligible:
-        grid = Cells(carrier, sheet)
-        labels = [compact(grid.text(r, c)) for r in range(1, min(grid.max_row, rows) + 1) for c in range(1, min(grid.max_col, cols) + 1)]
-        if carrier.source_format == "pdf" and any(key in label and word in label for label in labels for key in keys for word in banned):
-            continue
-        head = "".join(labels)
-        if all(item in head for item in wanted):
-            found.append(sheet)
-    return found
-
-
-FIXTURE_LIST_TERMS = ("检具清单",)
-
-FIXTURE_REPORT_TERMS = ("检具认可报告",)
-
-FIXTURE_GUIDE = ("指南",)
-
-FIXTURE_LIST_IDENTITY = ("序号", "零件号", "检具号", "检具名称")
-
-FIXTURE_REPORT_IDENTITY = ("检具认可报告", "所附文件")
-
 FIXTURE_RESPONSIBLE = ("检具认可负责人：verifiedbytpm", "检具认可负责人", "verifiedbytpm")
 
 FIXTURE_DATE = ("日期date:", "日期date", "日期")
@@ -232,11 +200,19 @@ _ATTACHMENT_BLANK_STREAK = 6
 
 
 def fixture_list_sheets(carrier: CarrierWorkbook) -> list[Worksheet]:
-    return pick_sheets(carrier, FIXTURE_LIST_TERMS, exclude=FIXTURE_GUIDE, identity=FIXTURE_LIST_IDENTITY)
+    if carrier.source_format != "pdf":
+        named = [s for s in sheet_cells(carrier) if "检具清单" in compact(s.title) and "指南" not in s.title]
+        if named:
+            return named
+    return fixture_header_sheets(carrier, "检具清单", ("序号", "零件号", "检具号", "检具名称"), rows=30, cols=20)
 
 
 def fixture_report_sheets(carrier: CarrierWorkbook) -> list[Worksheet]:
-    return pick_sheets(carrier, FIXTURE_REPORT_TERMS, exclude=FIXTURE_GUIDE, identity=FIXTURE_REPORT_IDENTITY)
+    if carrier.source_format != "pdf":
+        named = [s for s in sheet_cells(carrier) if "检具认可报告" in compact(s.title) and "指南" not in s.title]
+        if named:
+            return named
+    return fixture_header_sheets(carrier, "检具认可报告", ("检具认可报告", "所附文件"), rows=30, cols=20)
 
 
 def _region_scope(grid: Cells, rows: int, cols: int) -> ReadScope:
@@ -714,10 +690,10 @@ def picture_anchors(carrier: CarrierWorkbook, sheet: Worksheet) -> list[Anchor]:
 
 
 def _pdf_spans(page: Any) -> tuple[list[dict[str, Any]], list[tuple[float, float, float, float]]]:
-    blocks = page.get_text("dict").get("blocks", [])
-    spans = [span for block in blocks if block.get("type") == 0 for line in block.get("lines", []) for span in line.get("spans", [])]
-    images = [tuple(float(value) for value in block.get("bbox", (0, 0, 0, 0))) for block in blocks if block.get("type") == 1]
-    return spans, images  # type: ignore[return-value]
+    spans = [span for block in printed_blocks(page) for line in block["lines"] for span in line["spans"]]
+    bounds = page.rect * page.derotation_matrix
+    images = [image["bbox"] for image in page.get_image_info() if bounds.intersects(image["bbox"])]
+    return spans, images
 
 
 def pdf_picture_under_column(path: Path, label: str) -> tuple[int, ...]:
@@ -793,7 +769,7 @@ class _SignatureMarks(ModelObservation):
     reviewer: bool | None
 
 
-def _scanned_marks(grid: Cells, *, photo: bool) -> dict[str, PictureArea]:
+def _scanned_marks(grid: Cells, *, signatures: Mapping[str, tuple[int, int, int]] | None = None) -> dict[str, PictureArea]:
     """A raster page is neither a picture in the photo column nor a signature in either box."""
     if not grid.carrier.scans.transcribed:
         return {}
@@ -805,6 +781,7 @@ def _scanned_marks(grid: Cells, *, photo: bool) -> dict[str, PictureArea]:
     scan = grid.carrier.scans.page(number)
     if scan is None:
         return {}
+    photo = signatures is None
     prompt = (
         "定位实物照片列。该列标题下的数据区域是否有实物照片？表格线、底色、文字、扫描页本身均不是照片。"
         if photo
@@ -813,29 +790,53 @@ def _scanned_marks(grid: Cells, *, photo: bool) -> dict[str, PictureArea]:
     observations = []
     table = grid.carrier.scan_table(grid.sheet)
     box = None
+    regions: dict[str, Anchor] = {}
+    obscured: set[str] = set()
+    blocked: dict[str, PictureArea] = {}
+    covers: set[tuple[int, int, int, int]] = set()
     if table is not None:
         layout = table.pair.grids[0]
-        if photo:
+
+        if signatures is None:
             header = tooling_header(grid)
             if header and "实物照片" in header.cells:
-                r, c = header.cells["实物照片"]
-                box = layout.box((r - 1, c - 1, grid.max_row, c))
+                r, c, bottom, right = grid.bounds(*header.cells["实物照片"])
+                box = layout.box((r - 1, c - 1, grid.max_row, right))
+                regions["实物照片"] = bottom + 1, c, grid.max_row, right
         else:
-            rows = [r for r in range(1, grid.max_row + 1) if any("编制" in (v or "") for row in table.row_pair(r) for v in row)]
-            if len(rows) == 1:
-                r = rows[0]
+            for role, (r, left, right) in signatures.items():
+                regions[role] = r, left, r, right
+            if len(signatures) == 2:
                 # Include both signing boxes and the next printed boundary when visible.
-                ends = {c for row in table.row_pair(r) for c, value in enumerate(row, 1) if "批准" in (value or "")}
-                end = ends.pop() if len(ends) == 1 else grid.max_col
-                box = layout.box((r - 1, 0, r, end))
+                rows = [row for row, _, _ in signatures.values()]
+                end = max(right for _, _, right in signatures.values())
+                box = layout.box((min(rows) - 1, 0, max(rows), min(end + 1, grid.max_col)))
     with fitz.open(grid.carrier.doc.path) as original:
         page = original[number - 1]
         for dpi in scan.pair.dpis:
             matrix = render_matrix(page, dpi, scan.pair.rotation)
             pixels = page.get_pixmap(matrix=matrix)
+            factor = dpi / scan.pair.dpis[0]
+            if factor == 1 and table and regions:
+                # A clear picture elsewhere in the same column suffices. A
+                # negative answer cannot establish absence behind a cover.
+                marked = table.ink[0]
+                masks = graphic_covers(pixels, layout, marked)
+                for role, (top, left, bottom, right) in regions.items():
+                    anchors = {grid.anchor(r, c) for r in range(top, bottom + 1) for c in range(left, right + 1)}
+                    if hidden := anchors & masks.keys():
+                        obscured.add(role)
+                        covers.update(masks[key] for key in hidden)
+                        if not (anchors - hidden) & marked.keys():
+                            blocked[role] = PictureArea(site, None, f"原页上的{role}区域有遮挡")
+                if len(blocked) == (1 if photo else 2):
+                    return blocked
+            for hidden_box in covers:
+                hidden_rect = fitz.IRect(*(round(v * factor) for v in hidden_box))
+                hidden_rect += (pixels.x, pixels.y, pixels.x, pixels.y)
+                pixels.set_rect(hidden_rect, (255, 255, 255))
             if box:
                 # The footprint belongs to the upright raster, including rotated scans.
-                factor = dpi / scan.pair.dpis[0]
                 rect = fitz.IRect(*(round(v * factor) for v in box))
                 rect += (pixels.x, pixels.y, pixels.x, pixels.y)
                 crop = fitz.Pixmap(pixels.colorspace, rect, False)
@@ -850,7 +851,17 @@ def _scanned_marks(grid: Cells, *, photo: bool) -> dict[str, PictureArea]:
                 marks = transcribe([image], request, _SignatureMarks, frames=(site,))
                 observations.append({"编制": marks.editor, "审核": marks.reviewer})
     first, second = observations
-    return {role: PictureArea(site, site if seen and second[role] else None, None if seen is not None and seen == second[role] else f"原页上的{role}区域未能一致读清") for role, seen in first.items()}
+    areas = {}
+    for role, seen in first.items():
+        if role in blocked:
+            areas[role] = blocked[role]
+        elif seen and second[role]:
+            areas[role] = PictureArea(site, site)
+        elif seen is False and second[role] is False and role not in obscured:
+            areas[role] = PictureArea(site, None)
+        else:
+            areas[role] = PictureArea(site, None, f"原页上的{role}区域未能一致读清")
+    return areas
 
 
 def tooling_photos(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, FormValue]:
@@ -858,7 +869,7 @@ def tooling_photos(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str
     areas: list[PictureArea | MissingSlot] = []
     for sheet in tooling_sheets(carrier):
         grid = Cells(carrier, sheet)
-        if scanned := _scanned_marks(grid, photo=True):
+        if scanned := _scanned_marks(grid):
             areas.append(scanned[role])
             continue
         header = tooling_header(grid)
@@ -886,10 +897,17 @@ def tooling_signatures(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict
         return dict.fromkeys(roles, MissingSlot(carrier.select_sheets()[1]))
     sheet = sheets[0]
     grid = Cells(carrier, sheet)
-    scanned = _scanned_marks(grid, photo=False)
     rows, cols = min(grid.max_row, 120), min(grid.max_col, 40)
     aliases = {"编制": ("编制Edit", "编制"), "审核": ("审核Check", "审核"), "批准": ("批准Approve", "批准")}
     labels = {role: cells[0] for role, names in aliases.items() if (cells := grid.labelled(names, rows=rows, cols=cols, lines=True))}
+    signatures = {}
+    for role in roles:
+        if role in labels:
+            row, col = labels[role]
+            right = grid.bounds(row, col)[3]
+            stop = min((c - 1 for r, c in labels.values() if r == row and c > right), default=right + 8)
+            signatures[role] = (row, right + 1, min(stop, right + 8))
+    scanned = _scanned_marks(grid, signatures=signatures)
     error = None
     pages: dict[str, tuple[int, ...]] = {}
     try:
@@ -905,12 +923,11 @@ def tooling_signatures(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict
             result[role] = SignatureBox(scanned[role], Unread(f"未能确认{role}的文字签名", scanned[role].label)) if role in scanned else MissingSlot(_region_scope(grid, rows, cols))
             continue
         row, col = labels[role]
-        right = grid.bounds(row, col)[3]
-        stop = min((c - 1 for r, c in labels.values() if r == row and c > right), default=right + 8)
-        hits = [box for box in anchors if box[0] <= row <= box[2] and right < box[1] <= min(stop, right + 8)]
+        _, start, stop = signatures[role]
+        hits = [box for box in anchors if box[0] <= row <= box[2] and start <= box[1] <= stop]
         area = scanned.get(role) or _picture_area(carrier, sheet, grid.source(row, col), hits, pages.get(role, ()), error)
         value = grid.inline_value(row, col, aliases[role])
-        text = value or (_value_right_of(grid, (row, col), min(stop - right, 8), frozenset()) if stop > right and right < grid.max_col else None)
+        text = value or (_value_right_of(grid, (row, col), stop - start + 1, frozenset()) if start <= min(stop, grid.max_col) else None)
         result[role] = SignatureBox(area, text)
     return result
 
@@ -1034,10 +1051,6 @@ def phase_keys(value: object) -> set[str]:
     return {phase for phase, tokens in DPVR_PHASES if any(token in key for token in tokens)}
 
 
-def dedupe(items: Iterable[Read[str]]) -> list[Read[str]]:
-    return list(dict.fromkeys(item for item in items if item.raw.strip()))
-
-
 @dataclass(frozen=True)
 class Dpvr:
     """What a test report offers the six clauses: its report sheets, the original PDF (when it is one) and its page texts."""
@@ -1046,18 +1059,21 @@ class Dpvr:
     sheets: tuple[Worksheet, ...]
     pdf: Path | None
 
-    def pdf_text(self) -> str:
+    def obscured_field(self, role: str) -> Unread | None:
+        """Only needed when the full report search found no matching field."""
         if self.pdf is None:
-            return ""
+            return None
         try:
             with fitz.open(self.pdf) as document:
-                return "\n".join(page.get_text("text") for page in document)
+                for page in document:
+                    obscured: list[fitz.Rect] = []
+                    printed_text(page, obscured=obscured)
+                    if obscured:
+                        site = PdfPage(page=page.number + 1, region=tuple(obscured[0]))
+                        return Unread(f"报告原件有遮挡，无法确认是否缺少{role}。", EvidenceSource(file_version_id=self.carrier.file_version_id, kind="structure", locator=site))
         except Exception as exc:
             raise UnreadableOriginal("PDF 文字层读取失败，未能核实报告内容。", None) from exc
-
-    def pdf_source(self, text: str) -> EvidenceSource:
-        """Where a text read from the PDF stands: the page that holds it, or the whole file when no page text holds it."""
-        return self.carrier.translate_source(EvidenceSource(file_version_id=self.carrier.file_version_id, kind="structure", locator=FileSpan(), excerpt=text.strip()[:500]))
+        return None
 
 
 def dpvr_sheets(carrier: CarrierWorkbook) -> tuple[Worksheet, ...]:
@@ -1313,7 +1329,9 @@ def report_field_facts(report: Dpvr, labels: tuple[str, ...], *, phase: bool = F
     return facts
 
 
-def pdf_field_values(report: Dpvr, labels: Sequence[str], *, column_headers: Mapping[PdfCell, fitz.Rect] | None = None, next_line: bool = False) -> list[Read[str] | Unread]:
+def pdf_field_values(
+    report: Dpvr, labels: Sequence[str], *, column_headers: Mapping[PdfCell, fitz.Rect] | None = None, next_line: bool = False, suffix: re.Pattern[str] | None = None
+) -> list[Read[str] | Unread]:
     """Read original inline fields, their right-hand value, or the next line when the clause specifies it."""
     if report.pdf is None:
         return []
@@ -1323,24 +1341,26 @@ def pdf_field_values(report: Dpvr, labels: Sequence[str], *, column_headers: Map
         with fitz.open(report.pdf) as document:
             for page in document:
                 page.set_rotation(0)
-                text = page.get_text(sort=True)
-                if not matches_any_label(text, labels):
+                view = PrintedPage(page)
+                if not matches_any_label(view.text(), labels):
                     continue
+                obscured = view.obscured
+                lines = [(fitz.Rect(line["bbox"]), "".join(char["c"] for span in line["spans"] for char in span["chars"]).strip()) for line in view.lines]
                 inline_boxes = [box for loc, box in (column_headers or {}).items() if loc.page == page.number + 1]
-                lines = [
-                    (fitz.Rect(line["bbox"]), "".join(span["text"] for span in line["spans"]).strip())
-                    for block in page.get_text("dict", flags=fitz.TEXTFLAGS_TEXT)["blocks"]
-                    for line in block.get("lines", ())
-                ]
                 for index, (box, content) in enumerate(lines):
                     parts = re.split(r"[:：]", content, maxsplit=1)
+                    if suffix and len(parts) == 1 and (match := suffix.fullmatch(content)):
+                        parts = list(match.groups())
                     label = parts[0].strip()
                     if not field_label_only(label, names) or any(covered.contains(box) for covered in inline_boxes):
                         continue
                     locator = PdfPage(page=page.number + 1, region=tuple(box))
                     source = EvidenceSource(file_version_id=report.carrier.file_version_id, kind="structure", locator=locator, excerpt=content[:500])
-                    if len(parts) == 2 and (value := parts[1].strip()):
-                        values.append(Read(value, source, inline_label=label))
+                    if any(box.intersects(mask) for mask in obscured):
+                        values.append(Unread("报告原件字段有遮挡。", source))
+                        inline_boxes.append(box)
+                    elif len(parts) == 2 and (value := parts[1].strip()):
+                        values.append(Read(value, source, inline_label=label if re.search(r"[:：]", content) else None))
                         inline_boxes.append(box)
                     elif next_line:
                         # The full bilingual label is one operand; its English half is never a value.
@@ -1357,20 +1377,20 @@ def pdf_field_values(report: Dpvr, labels: Sequence[str], *, column_headers: Map
                             selector = FollowingLine(after_label=label)
                         else:
                             value_box, value = box, ""
-                        if value and not re.search(r"[:：]", value) and is_layered_value(value, labels):
-                            excerpt = str(page.get_text(clip=value_box)).strip()
+                        if value and not re.search(r"[:：]", value) and is_layered_value(value, labels) and not any((box | value_box).intersects(mask) for mask in obscured):
+                            excerpt = view.text(value_box).strip()
                             if (inline_field_value(excerpt, selector) if selector is not None else excerpt) == value:
                                 place = PdfPage(page=page.number + 1, region=tuple(value_box))
                                 value_source = EvidenceSource(file_version_id=report.carrier.file_version_id, kind="structure", locator=place, excerpt=excerpt[:500])
                                 values.append(Read(value, value_source, label_source=source, inline_label=selector))
                                 continue
-                        values.append(Unread("试验类型标签后的原件填写位置未读清。", source))
+                        values.append(Unread(f"{label}标签后的原件填写位置未读清。", source))
                 if next_line:
-                    # Every complete phase label was read above. A mention inside a remark is not another field.
+                    # Only complete field labels count. A mention inside a remark is not another field.
                     continue
-                words = page.get_text("words")
+                words = view.words
                 for label in labels:
-                    for anchor in page.search_for(label):
+                    for anchor in view.search(label):
                         if any(box.contains(anchor) for box in inline_boxes):
                             continue
                         groups: dict[tuple[int, int], list[Any]] = {}
@@ -1379,6 +1399,12 @@ def pdf_field_values(report: Dpvr, labels: Sequence[str], *, column_headers: Map
                                 continue
                             groups.setdefault((word[5], word[6]), []).append(word)
                         candidates = sorted(groups.values(), key=lambda group: min(word[0] for word in group))
+                        end = max(word[2] for word in candidates[0]) if candidates else page.rect.x1
+                        slot = fitz.Rect(anchor.x1, anchor.y0, end, anchor.y1)
+                        if any(slot.intersects(mask) for mask in obscured):
+                            locator = PdfPage(page=page.number + 1, region=tuple(anchor | slot))
+                            values.append(Unread("报告字段右侧的原件填写位置有遮挡。", EvidenceSource(file_version_id=report.carrier.file_version_id, kind="structure", locator=locator)))
+                            continue
                         if candidates:
                             value = " ".join(word[4] for word in sorted(candidates[0], key=lambda word: word[0]))
                             if is_layered_value(value, labels):
@@ -1394,16 +1420,12 @@ def pdf_field_values(report: Dpvr, labels: Sequence[str], *, column_headers: Map
 
 
 def pdf_report_numbers(report: Dpvr) -> list[Read[str]]:
-    """Report numbers written after the field name in the original PDF: at least four letters, digits, ``-`` or ``_`` with a digit."""
-    text = report.pdf_text()
-    if not text:
-        return []
-    found = re.findall(
-        r"(?:试验报告编号|检测报告编号|报告编号|文件编号|(?<![一-鿿])编号)\s*(?:[(（]?\s*Report\s*No\s*[)）]?\s*\.?|No\.?)?\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9_-]{3,})",
-        text,
-        flags=re.IGNORECASE,
-    )
-    return dedupe(Read(value, report.pdf_source(value)) for value in found if re.search(r"\d", value))
+    """Bind the complete report label to its printed value before testing the PDF identifier format."""
+    labels = ("试验报告编号", "检测报告编号", "报告编号", "文件编号", "编号", "Report No")
+    number = r"(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9][A-Za-z0-9_-]{3,}"
+    suffix = re.compile(r"(.*?(?:编号|Report\s*No)[)）.]*)\s*(" + number + ")", re.IGNORECASE)
+    fields = pdf_field_values(report, labels, next_line=True, suffix=suffix)
+    return [field for field in fields if isinstance(field, Read) and re.fullmatch(number, field.raw)]
 
 
 @contextmanager

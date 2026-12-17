@@ -17,9 +17,9 @@ from audit.tools.read import FormInputError
 from audit.tools.visual import VisualFactsUnavailable
 
 
-def evaluate_original(plan: ir.OriginalObligation, doc: Original, batch: GroupContextInput, rule: str) -> CheckResult:
+def evaluate_original(plan: ir.OriginalObligation, doc: Original, batch: GroupContextInput) -> CheckResult:
     try:
-        return _evaluate(plan, doc, batch, rule)
+        return _evaluate(plan, doc, batch)
     except (ReadAbort, VisualFactsUnavailable, FormInputError, FileDataError, UnavailableSourceError, AIError, ModelUnavailable) as exc:
         failure = read_failure(exc)
         if failure.status == "ERR":
@@ -27,7 +27,7 @@ def evaluate_original(plan: ir.OriginalObligation, doc: Original, batch: GroupCo
         return PreparedProof(_read_gap(failure.message), priority="P1")
 
 
-def _evaluate(plan: ir.OriginalObligation, doc: Original, batch: GroupContextInput, rule: str) -> CheckResult:
+def _evaluate(plan: ir.OriginalObligation, doc: Original, batch: GroupContextInput) -> CheckResult:
     if isinstance(plan, ir.Accreditation):
         from audit.kernel.accreditation import certificate
 
@@ -117,13 +117,21 @@ def _evaluate(plan: ir.OriginalObligation, doc: Original, batch: GroupContextInp
                 case ir.DrawingCoverage():
                     proof = capability.complete_key_agreement(tests, plan)
             return finish_read(tests, proof)
-    if isinstance(plan, ir.RequiredSearch) and not plan.criterion.matches_rule(rule):
-        raise ClauseReadError("搜索角色与冻结条文不一致。", None)
     if isinstance(plan, ir.RiskAnalysis) or isinstance(plan, ir.RequiredSearch) and plan.domain == "history":
+        import fitz
+        from documents.files.text_rows import page_scanned
+
         from audit.checker_lib.uaes import fmea
         from audit.kernel import risk_analysis as risks
 
-        with fmea.TABLES(doc, batch) as risk:
+        # With several targets a part number can distinguish two missing documents.
+        # For a single scanned target the submission inventory alone proves absence.
+        directory_only = False
+        if isinstance(plan, ir.PlanFeatures) and doc.path.suffix.lower() == ".pdf" and not batch.get_files_by_type(plan.document):
+            if all(item.audit_id == doc.file_version_id or item.file_metadata.get("role") == "reference" for item in batch.by_audit_id.values()):
+                with fitz.open(doc.path) as pdf:
+                    directory_only = all(page_scanned(page) for page in pdf)
+        with (fmea.NATIVE_PAGES if directory_only else fmea.TABLES)(doc, batch) as risk:
             match plan:
                 case ir.RequiredSearch(criterion=criterion):
                     proof = criterion.prove(risks.require_citation_and_record(criterion, risk))

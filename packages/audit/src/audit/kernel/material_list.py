@@ -60,7 +60,7 @@ from audit.proofs import (
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.audit_ir import Read
 from audit.tools.batch import candidate_files, counterpart_kind_matches, original_name
-from audit.tools.compare import all_of, compact, match_by_keys, missing
+from audit.tools.compare import all_of, compact, match_by_keys, missing, part_number_in_excerpt
 from audit.tools.label_binding import bind_label
 from audit.tools.visual import is_present
 
@@ -465,15 +465,6 @@ def required_signatures(form: MaterialList, selection: RequiredSignatures) -> Cl
     return met(form, "供应商负责工程师、UAES NE工程师、UAES SQD/SQE工程师三方均已签字" + layer + "。", reminder)
 
 
-def _written_part(record: dict, anchor: EvidenceSource, expected: str) -> str | None:
-    """The drawing's part number as the anchor cell literally writes it."""
-    for candidate in (record.get("part"), record.get("part_number"), record.get("number"), anchor.excerpt.strip()):
-        text = str(candidate or "").strip()
-        if text and stated(text, anchor) and "".join(text.split()) != "".join(expected.split()):
-            return text
-    return None
-
-
 def drawing_identity(form: MaterialList, selection: DrawingIdentity) -> ClauseProof:
     ctx = form.tables.scope
     sheets = form.lists(ctx)
@@ -532,25 +523,25 @@ def drawing_identity(form: MaterialList, selection: DrawingIdentity) -> ClausePr
             return undecided(form, "drawing-identity-unread", "图纸类型与零件号", "尚不能确认图纸类型或本件零件号：" + "、".join(unknown) + lists + "。")
         if not drawings:
             return proof(form, [Violated(defect=SupplyDefect(point_id=f"document:图纸:{part}", mode="missing", document="图纸", part_number=part))], ("同批次没有图纸独立文件" + lists,))
-        details = "；".join(f"{r['where']} {r['part_basis']}“{r['part']}”" for r in drawings)
-        outcomes: list[Violated | Undetermined] = []
-        for r in drawings:
-            anchor = r.get("sites", {}).get("part_number" if r.get("part_field") else "number")
-            if not anchor:
-                continue
-            origin = (part_site, anchor) if part_site else (anchor,)
-            written = _written_part(r, anchor, part)
-            point_id = f"wrong-document:图纸:{part}:{anchor.file_version_id}:{anchor.locator.model_dump_json()}"
-            if written is not None:
-                outcomes.append(Violated(defect=SupplyDefect(point_id=point_id, mode="wrong_part", document="图纸", part_number=part, found_part_number=written, sources=origin)))
+        if part_site is None or part_site.file_version_id != form.doc.file_version_id or not part_number_in_excerpt(part, part_site.excerpt):
+            return undecided(form, "drawing-list-number", "清单零件号", "未能在清单原件定位完整零件号，无法确认图纸是否属于本件。", sites(part_site))
+        located: list[tuple[str, EvidenceSource]] = []
+        unresolved: list[Undetermined] = []
+        for index, r in enumerate(drawings):
+            field = "part_number" if r.get("part_field") or r.get("part_number") else "number"
+            anchor = r.get("sites", {}).get(field)
+            if anchor is None or anchor.file_version_id == part_site.file_version_id or not part_number_in_excerpt(r["part"], anchor.excerpt):
+                sources = (part_site, anchor) if anchor else (part_site,)
+                unresolved.append(gap(f"drawing-part:{index}", "图纸零件号", f"{r['where']}的{r['part_basis']}未能在原件核实，无法确认是否属于本件。", sources))
             else:
-                outcomes.append(
-                    observed_defect(
-                        point_id=point_id, requirement=f"图纸零件号与清单零件号“{part}”一致", observation=f"{r['where']}的图纸零件号写“{r['part']}”", rule_quote=DRAWING_PROJECT, sources=origin
-                    )
-                )
-        if not outcomes:
-            outcomes.append(Violated(defect=SupplyDefect(point_id=f"document:图纸:{part}", mode="missing", document="图纸", part_number=part)))
+                located.append((r["part"], anchor))
+        if unresolved:
+            return proof(form, unresolved)
+        outcomes: list[Violated | Undetermined] = []
+        for number, anchor in located:
+            point_id = f"wrong-document:图纸:{part}:{anchor.file_version_id}:{anchor.locator.model_dump_json()}"
+            outcomes.append(Violated(defect=SupplyDefect(point_id=point_id, mode="wrong_part", document="图纸", part_number=part, found_part_number=number, sources=(part_site, anchor))))
+        details = "；".join(f"{r['where']} {r['part_basis']}“{r['part']}”" for r in drawings)
         return proof(form, outcomes, (f"零件号不一致：清单零件号“{part}”；{details}。没有同号图纸，未比较零件名称{lists}",))
     # Project and designation cannot obscure an already established wrong-number source.
     try:
@@ -604,44 +595,57 @@ def drawing_identity(form: MaterialList, selection: DrawingIdentity) -> ClausePr
     return proof(form, outcomes, (f"零件名称不一致：同项目、同号图纸名称“{names}”，清单名称“{name}”",), relation_checks=tuple(relations))
 
 
+def _trace_part(label: str, fields: tuple[EvidenceSource, ...]) -> str | Undetermined | None:
+    """A same-batch chart without a number field remains eligible. A disputed field cannot decide a pairing."""
+    if not fields:
+        return None
+    numbers = {next(iter(labelled_number(field.excerpt)), None) if not placeholder(field.excerpt) else None for field in fields}
+    if len(numbers) == 1 and None not in numbers:
+        return numbers.pop()
+    return gap(occurrence("trace-part", fields), f"{label}的零件号", f"{label}的零件号栏未能确定唯一件号，尚不能确认对应范围。", fields)
+
+
 def process_trace(form: MaterialList, selection: ProcessTrace) -> ClauseProof:
     ctx = form.tables.scope
     typed = {item.audit_id for kind, items in form.batch.by_doc_type.items() if counterpart_kind_matches(kind, selection.charts, customer="UAES") for item in items}
-    flows = [item for item in candidate_files(form.batch, form.doc.file_version_id, selection.charts, customer="UAES").items if item.audit_id in typed or not flow_text_absent(item)]
-    if not flows:
+    charts = [item for item in candidate_files(form.batch, form.doc.file_version_id, selection.charts, customer="UAES").items if item.audit_id in typed or not flow_text_absent(item)]
+    if not charts:
         return proof(form, [NotApplicable(basis="同批次未提交过程流程图，本条不适用（不记作通过）", witnesses=tuple(form.tables.reads.sources))])
-    sheets = form.lists(ctx)
-    try:
-        part = form.field_value(ctx, sheets[0], "零件号", selection.number) if len(sheets) == 1 else ""
-    except ReadAbort:
-        part = ""
-    part_numbers = labelled_number(part) if not placeholder(part) else set()
-    if len(part_numbers) == 1:
-        own_part = next(iter(part_numbers))
-        written = [(item, form.flow_part(ctx, item)) for item in flows]
-        # Compare definitive identities before reading any material or operation rows. An unresolved identity
-        # is not evidence of a different part, so keep it on its existing reading path.
-        flows = [item for item, value in written if value is None or value == own_part]
-        if not flows:
-            others = "；".join(f"《{original_name(item)}》零件号“{value}”" for item, value in written)
-            return proof(
-                form,
-                [
-                    NotApplicable(
-                        basis=f"清单零件号为“{part}”，同批次的过程流程图{others}，零件号不同，不是本零件的过程流程图；同批次没有本零件的过程流程图，本条不适用（不记作通过）",
-                        witnesses=tuple(form.tables.reads.sources),
-                    )
-                ],
-            )
+    fields = tuple(form.tables.cite(sheet, cell.row_index, cell.col_index) for sheet in form.lists(ctx) for cell in form.beside(ctx, sheet, selection.number))
+    part = _trace_part("分供清单", fields)
+    if isinstance(part, Undetermined):
+        return proof(form, [part])
+    outcomes: list[Violated | Undetermined] = []
+    flows, others = [], []
+    identified: dict[str, tuple[EvidenceSource, ...]] = {}
+    for item in charts:
+        fields = form.flow_parts(ctx, item)
+        value = _trace_part(f"流程图《{original_name(item)}》", fields)
+        if isinstance(value, Undetermined):
+            outcomes.append(value)
+        elif part and value and value != part:
+            others.append(f"《{original_name(item)}》零件号“{value}”")
+        else:
+            flows.append(item)
+            if value:
+                identified[value] = fields
+    if not part and len(identified) > 1:
+        area = tuple(site for group in identified.values() for site in group)
+        outcomes.append(gap("trace-parts", "分供清单与流程图的归属", "同批流程图件号不同，清单未指明对应件号，不能跨件归并。", area))
+        return proof(form, outcomes)
+    if not flows:
+        if outcomes:
+            return proof(form, outcomes)
+        basis = f"清单零件号为“{part}”，同批次的过程流程图{'；'.join(others)}，零件号不同；同批次没有本零件的过程流程图，本条不适用（不记作通过）"
+        return proof(form, [NotApplicable(basis=basis, witnesses=tuple(form.tables.reads.sources))])
     records, known = form.trace_records(ctx)
     if not records:
-        return undecided(form, "trace-list-unread", "分供清单的材料或外协项", "未从分供清单的原件记录行取得材料或外协项名称，不能据此判不存在。")
+        return proof(form, [*outcomes, gap("trace-list-unread", "分供清单的材料或外协项", "未从分供清单的原件记录行取得材料或外协项名称，不能据此判不存在。")])
     nodes = [entry for item in flows for entry in form.flow_entries(ctx, item)]
     if not nodes:
-        return undecided(form, "trace-flow-unread", "流程图节点", "流程图未读到可定位的节点；不能据此判不存在。")
-    pending, missing_items, matched = [], [], []
+        return proof(form, [*outcomes, gap("trace-flow-unread", "流程图节点", "流程图未读到可定位的节点；不能据此判不存在。")])
+    missing_items, matched = [], []
     witnesses: list[EvidenceSource] = []
-    outcomes: list[Violated | Undetermined] = []
     for left, right in ((records, nodes), (nodes, records)):
         kinds = {r.kind for r in right}
         for entry, same in match_by_keys((r for r in left if r.required is not False), right, keys=lambda r: ((r.kind, key) for key in sorted(r.keys()))):
@@ -663,12 +667,11 @@ def process_trace(form: MaterialList, selection: ProcessTrace) -> ClauseProof:
                     )
                 )
             else:
-                pending.append(f"{entry.where}“{entry.text}”未取得同一{entry.kind}的对应依据")
                 area = sites(entry.source)
-                outcomes.append(gap(occurrence(f"pair:{entry.kind}:{entry.text}", area), "核对同一材料或外协项", pending[-1], area))
+                outcomes.append(gap(occurrence(f"pair:{entry.kind}:{entry.text}", area), "核对同一材料或外协项", f"{entry.where}“{entry.text}”未取得同一{entry.kind}的对应依据", area))
     if missing_items:
         return proof(form, outcomes)
-    if pending or not matched:
+    if outcomes or not matched:
         if not outcomes:
             outcomes.append(gap("trace-unconfirmed", "材料或外协项的双向对应", "没有取得任何逐项双向对应的依据"))
         return proof(form, outcomes, ("尚未能确认逐项双向对应，不能用泛称、相邻行或其他牌号补证",))

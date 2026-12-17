@@ -14,6 +14,7 @@ import documents.ai
 import fitz
 from audit.kinds import PpapDocumentType
 from audit.models import ModelObservation
+from documents.files.printed import printed_text
 from documents.files.text_rows import page_scanned
 from product.customers import COUNTERPART_CONTENTS, COUNTERPARTS
 from product.logs import emit
@@ -223,7 +224,7 @@ def _pdf_excerpt(content: bytes) -> tuple[str, list[bytes]]:
     remaining = _METADATA_EXCERPT + 1
     with fitz.open(stream=content, filetype="pdf") as document:
         for page in document:
-            text = page.get_text()
+            text = printed_text(page)
             if remaining:
                 # PDFExtractor puts one newline between every pair of pages, including blank pages.
                 if lines:

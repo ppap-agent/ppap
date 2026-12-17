@@ -14,6 +14,7 @@ from documents.table.address import ref
 from documents.table.reader import EvidenceBudget, EvidenceLimitError, TableReader
 from openpyxl.utils.cell import coordinate_to_tuple
 
+from audit.checker_lib.uaes.resources.measurement_comparison import FORM_NUMBER
 from audit.contracts import EvidenceSource
 from audit.evidence import cell_locator, read_cell
 from audit.models import ExcelCell, ExcelRange, PdfPage
@@ -49,6 +50,7 @@ class ComparisonRow:
     features: tuple[EvidenceSource, ...]
     tolerances: dict[str, Read | Unread]
     readings: tuple[Read | Unread, ...]
+    feature_key: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,7 @@ class ComparisonTable:
     columns: tuple[SampleColumn, ...]
     rows: tuple[ComparisonRow, ...]
     partial: bool
+    section: int = 0
 
 
 def reading_sources(fields: tuple[Read | Unread, ...]) -> tuple[EvidenceSource, ...]:
@@ -95,6 +98,11 @@ def _label(value: object) -> str:
     return _ALIASES.get(text, _ALIASES.get(compact(str(value).partition("\n")[0]), ""))
 
 
+def _comparison_form(value: object) -> bool:
+    # A reference in an instruction sentence does not establish a separate comparison form.
+    return any(re.match(rf"^(?:(?:测量比较报告|测量对比报告|measurementcomparisonreport|表号|表单编号)[:(\-]*)?f[-_]?pu[-_]?{FORM_NUMBER}(?!\d)", compact(line)) for line in str(value).splitlines())
+
+
 def _tables(doc: Original, table: dict[str, Any], transcribed: bool, partial: bool, form_labels: tuple[EvidenceSource, ...]):
     suffix, name = doc.path.suffix.lower(), table["id"]
     reader = TableReader(table, EvidenceBudget())
@@ -121,8 +129,12 @@ def _tables(doc: Original, table: dict[str, Any], transcribed: bool, partial: bo
             continue
         occupied[coordinate_to_tuple(address)[0]].append(str(fact.get("value")))
     headers = []
+    explicit = any(_comparison_form(label.excerpt) for label in form_labels)
     for row, values in sorted(occupied.items()):
-        if not any(_label(value) in (*_SIDES, "difference") for value in values):
+        names = {_label(value) for value in values}
+        # A known comparison form must remain in scope when the side headings are unreadable.
+        candidate = explicit and names.intersection({"serial", "feature"}) and names.intersection({"width", "upper", "lower"})
+        if not candidate and not names.intersection((*_SIDES, "difference")):
             continue
         labels = {}
         for column in range(1, table["cols"] + 1):
@@ -130,10 +142,12 @@ def _tables(doc: Original, table: dict[str, Any], transcribed: bool, partial: bo
             if isinstance(field, Read) and (label := _label(field.raw)):
                 labels[column] = (label, field.source)
         kinds = {label for label, _ in labels.values()}
-        if "difference" in kinds or (kinds.intersection(_SIDES) and kinds.difference(_SIDES)):
+        if candidate or "difference" in kinds or (kinds.intersection(_SIDES) and kinds.difference(_SIDES)):
             headers.append((row, labels))
 
+    section = 0
     for index, (row, labels) in enumerate(headers):
+        current_section = section
         stop = headers[index + 1][0] if index + 1 < len(headers) else table["rows"] + 1
         columns = []
         if row + 1 < stop:
@@ -153,7 +167,8 @@ def _tables(doc: Original, table: dict[str, Any], transcribed: bool, partial: bo
         for number, values in sorted(occupied.items()):
             if not row + 1 < number < stop:
                 continue
-            if any(compact(value).startswith(("结论", "conclusion", "uaes技术中心", "uaes测量部门", "可以接受", "☑可以接受")) for value in values):
+            if any(compact(value).startswith(("结论", "conclusion", "uaes技术中心", "uaes测量部门", "可以接受", "☑可以接受", "测量比较报告")) or _comparison_form(value) for value in values):
+                section = number
                 break
             fields = [(role, cell(number, col)) for col, (role, _) in labels.items() if role not in (*_SIDES, "difference")]
             serial = next((compact(f.raw) for role, f in fields if role == "serial" and isinstance(f, Read)), "")
@@ -168,10 +183,11 @@ def _tables(doc: Original, table: dict[str, Any], transcribed: bool, partial: bo
                 continue
             features = tuple(f.source for role, f in fields if role in {"serial", "feature"} and isinstance(f, Read) and not blank(f.raw))
             limits = {role: f for role, f in fields if role in {"upper", "lower", "width"}}
-            rows.append(ComparisonRow(number, serial.removesuffix(".0"), features, limits, readings))
+            key = tuple(compact(f.raw) if isinstance(f, Read) else "" for role, f in fields if role == "feature")
+            rows.append(ComparisonRow(number, re.sub(r"^(\d+)\.0$", r"\1", serial), features, limits, readings, key))
         roles = frozenset(role for role, _ in labels.values())
         differences = tuple(source for role, source in labels.values() if role == "difference")
-        yield ComparisonTable(place, sources, roles, form_labels, differences, tuple(columns), tuple(rows), partial)
+        yield ComparisonTable(place, sources, roles, form_labels, differences, tuple(columns), tuple(rows), partial, current_section)
 
 
 def comparison_tables(doc: Original) -> tuple[ComparisonTable | Unread, ...]:
@@ -188,14 +204,23 @@ def comparison_tables(doc: Original) -> tuple[ComparisonTable | Unread, ...]:
             key = location.get("sheet") or location.get("page") or "word"
             if location.get("page") not in manifest.pages:
                 form_labels[key].append(evidence_source(doc.file_version_id, location, value))
+    covered: set[str | int] = set()
     for table in data["tables"]:
         page = table.get("page")
+        key = page or ("word" if doc.path.suffix.lower() == ".docx" else table["id"])
         try:
-            key = page or ("word" if doc.path.suffix.lower() == ".docx" else table["id"])
-            results.extend(_tables(doc, table, page in manifest.pages, page in manifest.partial_pages, tuple(form_labels[key])))
+            for block in _tables(doc, table, page in manifest.pages, page in manifest.partial_pages, tuple(form_labels[key])):
+                results.append(block)
+                covered.add(key)
         except EvidenceLimitError:
             results.append(Unread("表格超出读取范围，无法确认逐件对标区"))
+            covered.add(key)
+    for key, labels in form_labels.items():
+        if key not in covered and any(_comparison_form(label.excerpt) for label in labels):
+            place = f"第{key}页" if isinstance(key, int) else key
+            results.append(ComparisonTable(place, tuple(labels), frozenset(), tuple(labels), (), (), (), True))
+            covered.add(key)
     for page in data.get("pages", []):
-        if "双方测量差异" in compact(page["text"]) and not any(isinstance(t, ComparisonTable) and t.name == f"第{page['page']}页" for t in results):
+        if page["page"] not in covered and ("双方测量差异" in compact(page["text"]) or _comparison_form(page["text"])):
             results.append(Unread(f"第{page['page']}页逐件测量对比区未能还原，请核对原件"))
     return tuple(results)

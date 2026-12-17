@@ -27,6 +27,24 @@ class UnconfiguredRuntime:
         raise DeepUnavailable()
 
 
+def test_controller_cannot_remove_a_live_endpoint_or_an_ordinary_file():
+    controller = Controller(UnconfiguredRuntime(), lambda *_: b"", executor_revision="a" * 64)
+    with tempfile.TemporaryDirectory(prefix="control-", dir="/tmp") as directory:
+        path = Path(directory) / "controller.sock"
+        with socket.socket(socket.AF_UNIX) as owner:
+            owner.bind(str(path))
+            owner.listen()
+            with pytest.raises(OSError):
+                UnixControllerServer(str(path), controller).start()
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(str(path))
+        path.unlink()
+        path.write_text("occupied")
+        with pytest.raises(OSError):
+            UnixControllerServer(str(path), controller).start()
+        assert path.read_text() == "occupied"
+
+
 def controller_request() -> tuple[ExecuteRequest, dict[str, bytes]]:
     blobs = {"target-version": b"frozen target", "reference-version": b"frozen reference"}
     spec = ExecuteRequest(

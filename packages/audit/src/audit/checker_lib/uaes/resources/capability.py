@@ -149,10 +149,7 @@ DRAWING = (
             row_anchor_match="any",
             header_compact_match=True,
             column_band=0,
-            row_stop_on_first_blank=False,
-            row_max_blank_streak=2000,
-            header_search_max_row=2000,
-            header_search_max_col=256,
+            **_WHOLE,
         ),
     ),
     _DRAWING_COLUMNS,
@@ -177,10 +174,7 @@ EXACT_COLUMNS = (
             header_hit=hits,
             header_compact_match=True,
             column_band=0,
-            header_search_max_row=2000,
-            header_search_max_col=256,
-            row_stop_on_first_blank=False,
-            row_max_blank_streak=2000,
+            **_WHOLE,
         )
         for section, sheet, _fields, anchors, hits in _TABLE_SHAPES
     ),

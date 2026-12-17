@@ -45,6 +45,7 @@ from audit.clauses import ClauseReadError, PreparedProof
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, ReadAbort
 from audit.evidence import resolve
+from audit.kernel.table_receipts import table_gap
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange
 from audit.proofs import (
@@ -55,6 +56,7 @@ from audit.proofs import (
     NotApplicable,
     PartIdentity,
     PointOutcome,
+    ReadFailure,
     ReadScope,
     ScopeDefect,
     Submission,
@@ -68,8 +70,8 @@ from audit.proofs import (
     Violated,
     WarrantResults,
 )
-from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, registered_counterparts
-from audit.tools.compare import compact
+from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, registered_counterparts, version_of
+from audit.tools.compare import compact, part_number_in_excerpt
 from audit.tools.form_fields import FieldRead, FormFields, filled, presence, selected
 from audit.tools.read import evidence_source
 
@@ -231,7 +233,7 @@ def original_receipts(source: WarrantFacts, receipts: tuple[EvidenceSource, ...]
                 # Large inspected ranges still locate the search, with no claimed text excerpt.
                 text = ""
             # A formatted integral number may be a strict prefix of the raw decimal cell.
-            if isinstance(receipt.locator, ExcelCell) or "".join(receipt.excerpt.split()) not in "".join(text.split()):
+            if isinstance(receipt.locator, ExcelCell) or receipt in source.sources_for("customer_part_number") or "".join(receipt.excerpt.split()) not in "".join(text.split()):
                 receipt = receipt.model_copy(update={"excerpt": text[:500]})
         literal.append(receipt)
     return tuple(dict.fromkeys(literal))
@@ -692,9 +694,13 @@ def _results(source: WarrantFacts, policy: WarrantResults) -> ClauseProof:
             subject = (facts.get("customer_part_number") or {}).get("value")
             if isinstance(subject, str) and subject.strip():
                 read = read_releases(source.witness, approvals, item_role="PSW提交结果中的不合格项目名称")
+                failures = [table_gap(f"approval-read:{version}", "顾客工程批准或偏差许可", records.reason, failure=records) for version, records in read.items() if isinstance(records, ReadFailure)]
+                if failures:
+                    return proof(source, [*outcomes, *failures])
                 relevant = [
                     event
                     for events in read.values()
+                    if not isinstance(events, ReadFailure)
                     for event in events
                     if event.part.value == subject and event.issuer.value in {"UAES", "联合汽车电子有限公司", "United Automotive Electronic Systems Co., Ltd."}
                 ]
@@ -738,10 +744,14 @@ def _control_plan(source: WarrantFacts, policy: PartIdentity) -> ClauseProof:
     fields = FormFields(source.transcription(), source.note)
     number = fields.require(*policy.number, filled, blank=HOLLOW, empty=PLACEHOLDERS)
     name = fields.require(*policy.name, filled, blank=HOLLOW, empty=PLACEHOLDERS)
+    basis = original_receipts(source, source.sources_for(policy.number[0]))
     failures = [f"零件提交保证书{_stated(fields, item)}" for item in fields.failed]
     own_count = len(failures)
     matched: list[str] = []
     outcomes: list[PointOutcome] = [field_point(source, *issue, rule_quote=_CONTROL_PLAN_NUMBER if issue[0] == "customer_part_number" else _CONTROL_PLAN_NAME) for issue in fields.issues]
+    if number is not None and not any(item.file_version_id == source.original.file_version_id and part_number_in_excerpt(number, item.excerpt) for item in basis):
+        outcomes.append(unread(source, policy.number[0], policy.number[1], "未能从保证书的客户零件号栏核实完整件号"))
+        number = None
     unsure: list[str] = []
     errors = ["同批次另有未能读取的原件，不能核全控制计划"] if unavailable_plan else []
 
@@ -769,11 +779,8 @@ def _control_plan(source: WarrantFacts, policy: PartIdentity) -> ClauseProof:
     def written_in(value: str, receipt: EvidenceSource) -> bool:
         return "".join(value.split()) in "".join(receipt.excerpt.split())
 
-    skipped = False
     for plan in plans:
-        if failures:
-            # A proved mismatch ends the clause; the remaining plans are not opened.
-            skipped = True
+        if number is None and name is None:
             break
         document = f"控制计划《{original_name(plan)}》"
         path = Path(plan.file_url)
@@ -785,33 +792,31 @@ def _control_plan(source: WarrantFacts, policy: PartIdentity) -> ClauseProof:
                 header,
                 cite,
             ):
-                identified = unique(header["number"], _identity, "零件号", document, cite)
+                identified = unique(header["number"], _identity, "零件号", document, cite) if number is not None else None
                 wrong_part = False
                 if identified is not None and number is not None:
                     theirs, where, actual = identified
-                    if _identity(number) != _identity(theirs):
+                    if actual is None or actual.file_version_id != version_of(plan) or actual.file_version_id == source.original.file_version_id or not part_number_in_excerpt(theirs, actual.excerpt):
+                        unsure.append(f"未能从{where}核实完整零件号")
+                    elif _identity(number) != _identity(theirs):
                         wrong_part = True
-                        message = f"客户零件号“{number}”与{where}零件号“{theirs}”不一致"
-                        basis = original_receipts(source, source.sources_for("customer_part_number"))
-                        if actual is not None and actual.file_version_id != source.original.file_version_id and written_in(theirs, actual):
-                            outcomes.append(
-                                Violated(
-                                    defect=SupplyDefect(
-                                        point_id=occurrence("document:控制计划", (actual,)),
-                                        mode="wrong_part",
-                                        document="控制计划",
-                                        part_number=number,
-                                        found_part_number=theirs,
-                                        sources=(*basis, actual) if len(basis) == 1 else (actual,),
-                                    )
+                        failures.append(f"客户零件号“{number}”与{where}零件号“{theirs}”不一致")
+                        outcomes.append(
+                            Violated(
+                                defect=SupplyDefect(
+                                    point_id=occurrence("document:控制计划", (actual,)),
+                                    mode="wrong_part",
+                                    document="控制计划",
+                                    part_number=number,
+                                    found_part_number=theirs,
+                                    sources=(*basis, actual),
                                 )
                             )
-                        else:
-                            receipts = (*basis, actual) if actual is not None else receipts_for(source, "customer_part_number")
-                            outcomes.append(scope_defect("part-number", "同批控制计划与保证书客户零件号一致", message, _CONTROL_PLAN_NUMBER, receipts))
-                        failures.append(message)
+                        )
+                if name is None:
+                    continue
                 named = unique(header["name"], compact, "零件名称", document, cite)
-                if named is None or name is None:
+                if named is None:
                     continue
                 title, at, actual = named
                 ours, other = _name_forms(name), _name_forms(title)
@@ -849,7 +854,7 @@ def _control_plan(source: WarrantFacts, policy: PartIdentity) -> ClauseProof:
                         )
                     else:
                         receipts = (*first, actual) if actual is not None else receipts_for(source, "part_name")
-                        outcomes.append(scope_defect("part-name", "同批控制计划与保证书零件名称一致", message, _CONTROL_PLAN_NAME, receipts))
+                        outcomes.append(scope_defect(f"part-name:{version_of(plan)}", "同批控制计划与保证书零件名称一致", message, _CONTROL_PLAN_NAME, receipts))
                     failures.append(message)
         except ReadAbort as exc:
             if exc.decision == Decision.UNABLE:
@@ -862,12 +867,11 @@ def _control_plan(source: WarrantFacts, policy: PartIdentity) -> ClauseProof:
             errors.append(f"{document}原件读取失败")
 
     if errors:
-        detail = "；已证实：" + "；".join(failures) if failures else ""
-        raise ClauseReadError("；".join(errors) + detail + "。", source.reads.evidence, priority="P1")
+        if not failures:
+            raise ClauseReadError("；".join(errors) + "。", source.reads.evidence, priority="P1")
+        outcomes.append(table_gap("plan-read", "同批控制计划表头", "；".join(errors), failure=ReadFailure.FAILED))
     if unsure:
         outcomes.append(unread(source, "plan-header", "同批控制计划表头", ("另未核实：" if failures else "") + "；".join(unsure) + "，需人工判断"))
-    if skipped:
-        outcomes.append(unread(source, "plans-unchecked", "其余控制计划", "已有不符合项，其余计划尚未核对"))
     # Only mismatches compared against a plan carry the cross-file prefix.
     own, compared = failures[:own_count], failures[own_count:]
     notes = (*own, *(("零件提交保证书与同批次控制计划表头不一致：" + "；".join(compared),) if compared else ()))

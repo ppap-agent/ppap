@@ -9,16 +9,18 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
+from itertools import product
+from math import prod
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, Self
 
-from pydantic import Field, JsonValue, StrictBool, StrictStr, ValidationInfo, field_validator, model_serializer, model_validator
+from pydantic import Field, JsonValue, StrictBool, StrictStr, TypeAdapter, ValidationError, ValidationInfo, field_validator, model_serializer, model_validator
 
 from audit.clause_execution import record_checkpoint
 from audit.engine.checkers.date_utils import deadline_values, normalize_excel_date
 from audit.kinds import PpapDocumentType
-from audit.models import Artifact, EvidenceSource, ExcelCell, ExcelRange, Locator, _Text
-from audit.tools.compare import FieldLabel, compact, contains_match, fold_ascii_width, part_number_in_excerpt, split_tokens
+from audit.models import Artifact, EvidenceSource, ExcelCell, ExcelRange, Locator, PdfPage, _Text
+from audit.tools.compare import FieldLabel, compact, contains_match, fold_ascii_width, part_number_field, part_number_in_excerpt, split_tokens
 from audit.tools.measurement_formula import BoundFormula, BoundOperands, MeasurementFormula
 from audit.tools.pfmea_scores import PfmeaScoreFormula
 from audit.tools.quantity_ir import same_spec_text
@@ -36,6 +38,45 @@ if TYPE_CHECKING:
 MergeScope = Literal["clause", "file", "batch"]
 
 
+class ReadFailure(Enum):
+    """A technical gap in one planned read. The model cannot supply these states."""
+
+    NOT_STARTED = "not_started"
+    QUEUE_TIMEOUT = "queue_timeout"
+    NOT_SENT = "not_sent"
+    RECEIPT_UNKNOWN = "receipt_unknown"
+    TIMEOUT = "timeout"
+    FAILED = "failed"
+    INVALID_OUTPUT = "invalid_output"
+    TOKEN_LIMIT = "token_limit"
+    OVERSIZE = "oversize"
+
+    @classmethod
+    def from_code(cls, code: str) -> ReadFailure:
+        if code in {"request_timeout", "TimeoutError"}:
+            return cls.TIMEOUT
+        if code == "incomplete_cells":
+            return cls.INVALID_OUTPUT
+        try:
+            return cls(code)
+        except ValueError:
+            return cls.FAILED
+
+    @property
+    def reason(self) -> str:
+        return {
+            self.NOT_STARTED: "本条剩余时间不足，未发起读取",
+            self.QUEUE_TIMEOUT: "读取排队超时，未向模型发送请求",
+            self.NOT_SENT: "模型服务连接失败，该次读取请求未发出",
+            self.RECEIPT_UNKNOWN: "已发起读取，模型回执尚未确认",
+            self.TIMEOUT: "原文读取请求超时，结果尚未确认",
+            self.FAILED: "原文读取请求失败",
+            self.INVALID_OUTPUT: "原文读取结果未满足约定，未核实证据",
+            self.TOKEN_LIMIT: "模型输出达到上限，未取得完整读数",
+            self.OVERSIZE: "原文超出单次完整读取范围，未发起读取",
+        }[self]
+
+
 class UnreadRegion(Artifact):
     count: int = Field(ge=1, strict=True)
     labels: tuple[_Text, ...]
@@ -48,6 +89,7 @@ class UnreadGap(Artifact):
     scope_label: _Text
     reason: _Text
     sources: tuple[EvidenceSource, ...] = ()
+    failure: ReadFailure | None = Field(default=None, exclude_if=lambda value: value is None)
     structural: bool = Field(default=False, exclude_if=lambda value: not value)
     region: UnreadRegion | None = Field(default=None, exclude_if=lambda value: value is None)
 
@@ -314,6 +356,19 @@ class SupplyDefect(Artifact):
 
     def identifies_part(self, original: str) -> bool:
         return part_number_in_excerpt(self.found_part_number, original)
+
+    def binds_part_pair(self, target_version: str, originals: Mapping[EvidenceSource, str]) -> bool:
+        """The frozen search scope and the two actual part fields serve different purposes."""
+        matched = set()
+        for source in self.sources:
+            version = source.file_version_id
+            part = self.part_number if version == target_version else self.found_part_number
+            if version not in self.checked_versions or not part_number_in_excerpt(part, source.excerpt):
+                continue
+            field = part_number_field(source.locator, originals.get(source, source.excerpt))
+            if part_number_in_excerpt(part, field):
+                matched.add(version)
+        return target_version in matched and len(matched) >= 2
 
     @model_validator(mode="after")
     def valid_supply(self) -> Self:
@@ -779,41 +834,6 @@ class OpticalField(Artifact):
     source: EvidenceSource
 
 
-class ReadFailure(Enum):
-    """A technical gap in one planned read. The model cannot supply these states."""
-
-    NOT_STARTED = "not_started"
-    QUEUE_TIMEOUT = "queue_timeout"
-    RECEIPT_UNKNOWN = "receipt_unknown"
-    TIMEOUT = "timeout"
-    FAILED = "failed"
-    INVALID_OUTPUT = "invalid_output"
-    OVERSIZE = "oversize"
-
-    @classmethod
-    def from_code(cls, code: str) -> ReadFailure:
-        if code in {"request_timeout", "TimeoutError"}:
-            return cls.TIMEOUT
-        if code in {"incomplete_cells", "token_limit"}:
-            return cls.INVALID_OUTPUT
-        try:
-            return cls(code)
-        except ValueError:
-            return cls.FAILED
-
-    @property
-    def reason(self) -> str:
-        return {
-            self.NOT_STARTED: "本条剩余时间不足，未发起读取",
-            self.QUEUE_TIMEOUT: "读取排队超时，未向模型发送请求",
-            self.RECEIPT_UNKNOWN: "已发起读取，模型回执尚未确认",
-            self.TIMEOUT: "原文读取请求超时，结果尚未确认",
-            self.FAILED: "原文读取请求失败",
-            self.INVALID_OUTPUT: "原文读取结果未满足约定，未核实证据",
-            self.OVERSIZE: "原文超出单次完整读取范围，未发起读取",
-        }[self]
-
-
 class TextReading(Artifact):
     """The selector fixes the operation and ordered input spans. Only the typed observations come from the model."""
 
@@ -833,6 +853,25 @@ class TextReading(Artifact):
         return self
 
 
+class GridMiss(Artifact):
+    """Original span indices that never returned an observation at this scale."""
+
+    dpi: int
+    cells: tuple[int, ...] = Field(min_length=1)
+    failure: ReadFailure
+
+
+_GRID_MISSES = TypeAdapter(tuple[GridMiss, ...])
+
+
+class ScanRecovery(EvidenceSource):
+    """Which missed spans on this original page were independently confirmed. Omit for a fully reconciled page."""
+
+    kind: Literal["visual"] = "visual"
+    locator: PdfPage
+    recovered_cells: tuple[int, ...] | None = Field(default=None, min_length=1, exclude_if=lambda cells: cells is None)
+
+
 class ImageReading(Artifact):
     """The original selector owns the image positions and the output schema."""
 
@@ -840,6 +879,13 @@ class ImageReading(Artifact):
     frames: tuple[EvidenceSource, ...] = Field(min_length=1)
     facts: dict[str, JsonValue]
     failure: ReadFailure | None = Field(default=None, exclude_if=lambda value: value is None)
+    recovered_by_split: bool = Field(default=False, exclude_if=lambda value: not value)
+
+    @model_validator(mode="after")
+    def split_is_a_truncated_panel(self) -> Self:
+        if self.recovered_by_split and (self.failure is not ReadFailure.TOKEN_LIMIT or self.facts or self.operation not in ("GridContext", "GridHeadings", "GridSurvey")):
+            raise ValueError("invalid_split_recovery")
+        return self
 
 
 class TableHeader(Artifact):
@@ -849,9 +895,32 @@ class TableHeader(Artifact):
     key: ExcelCell
 
 
+def read_failures(readings: Iterable[TableHeader | TextReading | ImageReading], reconciled_scans: Iterable[ScanRecovery]) -> Iterable[ReadFailure]:
+    """Only independent confirmation at the missed addresses clears a failed read."""
+    recovered = {page.location_key: page.recovered_cells for page in reconciled_scans}
+    for reading in readings:
+        if isinstance(reading, TableHeader) or isinstance(reading, ImageReading) and reading.recovered_by_split:
+            continue
+        if isinstance(reading, ImageReading) and reading.operation == "scanned_table" and (missed := reading.facts.get("missed")):
+            # The page failure is just the first failed request. Other tiles
+            # can have different causes, including an unknown receipt.
+            try:
+                gaps = _GRID_MISSES.validate_python(missed)
+            except ValidationError:
+                yield ReadFailure.INVALID_OUTPUT
+                continue
+            cells = recovered.get(reading.frames[0].location_key, ())
+            if cells is not None:
+                confirmed = set(cells)
+                yield from (gap.failure for gap in gaps if not confirmed.issuperset(gap.cells))
+        elif reading.failure is not None:
+            yield reading.failure
+
+
 class ClauseProof(Artifact):
     table_headers: tuple[TableHeader, ...] = Field(default=(), exclude_if=lambda items: not items)
     image_readings: tuple[ImageReading, ...] = Field(default=(), exclude_if=lambda items: not items)
+    reconciled_scans: tuple[ScanRecovery, ...] = Field(default=(), exclude_if=lambda items: not items)
     text_readings: tuple[TextReading, ...] = Field(default=(), exclude_if=lambda items: not items)
     optical_fields: tuple[OpticalField, ...] = Field(default=(), exclude_if=lambda fields: not fields)
     relation_checks: tuple[RelationCheckpoint, ...] = ()
@@ -939,9 +1008,9 @@ class ClauseProof(Artifact):
 
     @property
     def execution_gap(self) -> str | None:
-        """A missing technical receipt is independent of proven violations."""
-        readings: tuple[TextReading | ImageReading, ...] = (*self.text_readings, *self.image_readings)
-        reasons = dict.fromkeys(reading.failure.reason for reading in readings if reading.failure is not None)
+        """The original failure remains recorded even if all missed cells were separately verified."""
+        failures = read_failures((*self.text_readings, *self.image_readings), self.reconciled_scans)
+        reasons = dict.fromkeys(failure.reason for failure in failures)
         return "；".join(reasons) or None
 
     @property
@@ -1036,6 +1105,12 @@ class ClauseProof(Artifact):
         return result.model_copy(
             update={
                 "outcomes": tuple(sorted(result.outcomes, key=lambda item: order.get(item, len(self.outcomes)))),
+                # The execution attaches its observations once, above the composed branches.
+                "table_headers": self.table_headers,
+                "image_readings": self.image_readings,
+                "reconciled_scans": self.reconciled_scans,
+                "text_readings": self.text_readings,
+                "optical_fields": self.optical_fields,
                 "target_checks": tuple(dict.fromkeys((*result.target_checks, *(c for c in self.target_checks if c not in before.target_checks)))),
                 "relation_checks": tuple(dict.fromkeys((*result.relation_checks, *(c for c in self.relation_checks if c not in before.relation_checks)))),
                 "notes": tuple(dict.fromkeys((*result.notes, *(n for n in self.notes if n not in before.notes)))),
@@ -1078,11 +1153,11 @@ class ClauseProof(Artifact):
         return tuple(dict.fromkeys((*sources, *self._comparison_sources(), *searched, *scope_gaps)))
 
     def displayed_error_sources(self) -> set[EvidenceSource]:
-        """An exact Excel error can document a search or a defect, never a measured value."""
+        """An exact Excel error can document a search, unread field or defect, never a measured value."""
         error_sources = {s for s in _scope_sources(self.scope) if isinstance(s.locator, ExcelCell) and s.excerpt}
         other = set(self._comparison_sources())
         for outcome in self.outcomes:
-            if isinstance(outcome, Violated) and isinstance(outcome.defect, ScopeDefect):
+            if (isinstance(outcome, Violated) and isinstance(outcome.defect, ScopeDefect)) or (isinstance(outcome, Undetermined) and isinstance(outcome.gap, UnreadGap)):
                 error_sources.update(s for s in outcome_sources(outcome) if isinstance(s.locator, ExcelCell) and s.excerpt)
                 continue
             if isinstance(outcome, Violated) and isinstance(point := outcome.defect, TargetDefect):
@@ -1474,7 +1549,8 @@ class PhaseEvidence:
     criterion: SearchCriterion
 
 
-ObservedSearch = PhaseEvidence | FollowingStep | StageSelection | PfmeaCoverage | ListCoverage | ManualComparison | ReportSeal | SingleMark | PhasePictures | FixtureList | AttachmentConclusion
+TableSearch = FollowingStep | StageSelection | PfmeaCoverage | ListCoverage | ManualComparison
+ObservedSearch = TableSearch | PhaseEvidence | ReportSeal | SingleMark | PhasePictures | FixtureList | AttachmentConclusion
 
 
 @dataclass(frozen=True)
@@ -1487,14 +1563,21 @@ class ReportLimits:
 
 @dataclass(frozen=True)
 class ProcessLimits(ReportLimits):
+    count_term: str
+
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.fields.keys() != {"读数次数", "Cpk"}:
             raise ValueError("process_limits_require_sample_count_and_cpk")
+        terms = ("不少于", "至少") if self.fields["读数次数"].lower_inclusive else ("大于",)
+        if self.count_term not in terms:
+            raise ValueError("inconsistent_sample_count_boundary")
 
 
 @dataclass(frozen=True)
 class PerformanceLimit(ReportLimits):
+    reminder_count: int
+
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.fields.keys() != {"Ppk"}:
@@ -1503,13 +1586,23 @@ class PerformanceLimit(ReportLimits):
 
 @dataclass(frozen=True)
 class ResultsOrPlan:
-    cpk: Decimal
-    ppk: Decimal
-    alternatives: tuple[str, ...]
+    cpk: BoundsCriterion
+    ppk: BoundsCriterion
+    alternatives: ClassVar[tuple[str, ...]] = ("plan", "note")
+
+    def __post_init__(self) -> None:
+        for field, bound in self.targets:
+            inclusive = bound.lower_inclusive if field == "Cpk" else True
+            if bound.lower is None or bound != BoundsCriterion(unit="无量纲", lower=bound.lower, lower_inclusive=inclusive, require_number=True):
+                raise ValueError("invalid_default_capability_limit")
 
     @property
-    def targets(self) -> tuple[tuple[str, Decimal], ...]:
+    def targets(self) -> tuple[tuple[str, BoundsCriterion], ...]:
         return (("Cpk", self.cpk), ("Ppk", self.ppk))
+
+    @property
+    def default_limits(self) -> str:
+        return "、".join(f"{key} {'≥' if bound.lower_inclusive else '>'} {bound.lower}" for key, bound in self.targets)
 
 
 @dataclass(frozen=True)
@@ -1637,6 +1730,10 @@ class SampleColumns:
     approvals: tuple[str, ...]
     names: tuple[str, ...]
 
+    @property
+    def count_quote(self) -> str:
+        return f"{self.report}中“实测值”的列数必须为 {self.multiple} 或 {self.multiple} 的倍数"
+
 
 @dataclass(frozen=True)
 class ReportResults:
@@ -1665,28 +1762,45 @@ class IndexedDrawing:
 class SignedForm:
     title: str
     roles: tuple[str, ...]
-    signoff_quote: str
-    imprint_quote: str
     seal_role: str
-    sample_quote: str
-    comparison_quote: str
-    formula_quote: str
+    form_number: str
+    revision: int
     minimum: int
     maximum_percent: int
 
     def __post_init__(self) -> None:
-        if not self.roles or len(set(self.roles)) != len(self.roles) or self.seal_role not in self.roles:
+        if len(self.roles) != 4 or len(set(map(compact, self.roles))) != 4 or self.seal_role not in self.roles:
             raise ValueError("invalid_signature_roles")
+        if self.minimum < 1 or self.maximum_percent < 0:
+            raise ValueError("invalid_measurement_requirement")
+
+    @property
+    def signoff_quote(self) -> str:
+        labels = "".join(f"“{role}”" for role in self.roles)
+        return f"文件必须包含{self.title}；该报告底部必须有{labels}四个字段，且四个对应区域均有签字。缺报告、缺字段或任一签字缺失均不通过。"
+
+    @property
+    def imprint_quote(self) -> str:
+        return f"{self.seal_role}侧签署区除签字外还须加盖{self.seal_role}有效印章。"
+
+    @property
+    def form(self) -> str:
+        return f"F-PU-{self.form_number} V{self.revision:02d}"
+
+    @property
+    def sample_quote(self) -> str:
+        return (
+            f"使用联电 {self.form} 测量对比表式时，双方须对同一批约定的零件、同一尺寸逐件记录实测值。"
+            f"双方各至少测量 {self.minimum} 件，每件的每个约定尺寸均须填写双方实测值，已确认的少测或漏填列为缺测。"
+        )
 
     def matches_rule(self, rule: str) -> bool:
-        named = tuple(compact(label) for label in re.findall(r"“([^”]+)”", self.signoff_quote))
-        return (
-            all(quote and quote in rule for quote in (self.signoff_quote, self.imprint_quote, self.sample_quote, self.comparison_quote, self.formula_quote))
-            and tuple(map(compact, self.roles)) == named
-            and self.title in self.signoff_quote
-            and self.seal_role in self.imprint_quote
-            and f"至少测量 {self.minimum} 件" in self.sample_quote
-            and f"大于 {self.maximum_percent}%" in self.comparison_quote
+        return rule.strip() == (
+            f"{self.signoff_quote}\n\n{self.imprint_quote}\n\n{self.sample_quote}\n\n"
+            f"列出每一对非零差异的双方实测值、绝对差、偏差率及位置，勾选接受时仍须列出。偏差率大于 {self.maximum_percent}% 时，标明超限并提示双方共同查因。恰为 {self.maximum_percent}% 不算超限。"
+            "测量差异超限本身不判尺寸超公差，也不单凭此项判不通过。\n\n"
+            "判定细则\n\n- 偏差率为同件同尺寸双方实测值之差的绝对值除以公差带宽度，以百分数表示。按未舍入的数值与限值比较。"
+            "\n- 缺测时不采用公式显示的零值。无法配对或公差带宽度不能确定、非正时，列明原因及仍可核实的读数和差值，偏差率待核实。"
         )
 
 
@@ -1726,8 +1840,67 @@ class ProcessTrace:
 
 @dataclass(frozen=True)
 class RiskScores:
-    roles: Mapping[str, str]
-    bounds: BoundsCriterion
+    # The AP lookup and product domain share one fixed integer scale.
+    scale: ClassVar[range] = range(1, 11)
+    bounds: ClassVar[BoundsCriterion] = BoundsCriterion(unit="分", lower=Decimal(scale[0]), upper=Decimal(scale[-1]), integer_only=True, require_number=True)
+    safety_min: int
+    cosmetic: tuple[int, int]
+    absent_control_max: int
+    physical_control_min: int
+    lock_required_at: int
+    manual_sample_max: int
+    automatic_min: int
+    detection_review_below: int
+    action_severity: int
+    high_rpn_above: int
+    roles: ClassVar[Mapping[str, str]] = MappingProxyType({"严重度": "S", "频度": "O", "探测度": "D"})
+    same_conditions: ClassVar[tuple[str, ...]] = ("失效模式", "预防控制", "探测控制")
+
+    @property
+    def quotes(self) -> dict[str, str]:
+        low, high = self.cosmetic
+        return {
+            "1": f"均为 {self.bounds.lower}～{self.bounds.upper} 的整数且不得为空",
+            "2": f"安全或法规后果为 {self.safety_min}～{self.bounds.upper}，仅轻微外观后果为 {low}～{high}",
+            "3": f"无预防控制或仅人工指导书却 O≤{self.absent_control_max}、或有物理防错却 O≥{self.physical_control_min} 的，判不通过",
+            "锁止": f"无物理防错（Poka-Yoke）或全自动锁死措施而把 S ≥ {self.lock_required_at} 项的 O 压到 {self.bounds.lower} 的",
+            "4": f"人工抽检却 D≤{self.manual_sample_max}、自动防错却 D≥{self.automatic_min}、无探测措施却 D<{self.bounds.upper} 判不通过",
+            "5": "相同失效模式及相同控制条件下 S/O/D 评分应一致",
+            "6": "每一失效原因行的初始 S、O、D 三列均须有取值，空白或占位词均不通过",
+            "7": "RPN 须等于 S×O×D；以 AP 替代 RPN 的表，AP 须等于该 S/O/D 对应的行动优先级查表值",
+            "高风险": f"初始 S ≥ {self.action_severity}，或行动优先级 AP = H（旧版按 RPN 分级的，即高风险）时，第 6 步的建议措施、责任人与目标完成日期均须有实质内容",
+            "分级": f"RPN＞{self.high_rpn_above} 为高风险，50＜RPN≤{self.high_rpn_above} 为中风险",
+            "提示": f"D 低于 {self.detection_review_below} 的，提醒",
+            "中间带": f"无预防控制、O 落在 {self.absent_control_max + 1}~{self.physical_control_min - 1} 中间带",
+            "遮挡": "未填字的空心方框 □ 与黑色涂抹遮挡块同样按未填处理",
+            "组合": "七项全部满足才通过",
+            "措施后": f"改进后 S′/O′/D′ 须完整取 {self.bounds.lower}～{self.bounds.upper} 整数，且改进后风险不得高于初始风险",
+        }
+
+    @staticmethod
+    def equation(columns: Mapping[str, int]) -> Literal["RPN", "AP"] | None:
+        """AP substitutes for a missing product column in the arithmetic check."""
+        return "RPN" if "RPN" in columns else "AP" if "AP" in columns else None
+
+    @staticmethod
+    def grading(columns: Mapping[str, int]) -> Literal["RPN", "AP"] | None:
+        """Only a form without AP uses the numeric risk scale to require action."""
+        return "AP" if "AP" in columns else "RPN" if "RPN" in columns else None
+
+    def requires_action(self, *, severity: int | None = None, rpn: int | None = None, ap: str | None = None) -> bool:
+        return (severity is not None and severity >= self.action_severity) or (rpn is not None and rpn > self.high_rpn_above) or ap == "H"
+
+    def partial_product(self, rpn: int, known: Mapping[str, int]) -> Literal["impossible", "action_if_equal"] | None:
+        """What follows in every legal completion? A completion is never an observed score."""
+        domains = [(known[role],) if role in known else self.scale for role in self.roles]
+        possible = False
+        for scores in product(*domains):
+            if prod(scores) != rpn:
+                continue
+            if "严重度" in known or not self.requires_action(severity=scores[0]):
+                return None
+            possible = True
+        return "action_if_equal" if possible else "impossible"
 
 
 @dataclass(frozen=True)
@@ -1870,10 +2043,30 @@ class FeatureMatching:
     names: tuple[str, ...]
     ordinary: frozenset[str]
     levels: Mapping[str, str]
+    direction: Literal["both", "into_list", "from_list"]
+    exempt_unmatched_process: bool
     comparisons: tuple[RelationCriterion, ...] = (
         RelationCriterion(left_role="图纸", right_role="清单", target_side="right", authority_side="left", comparison=ValueComparison.TEXT),
         RelationCriterion(left_role="PGQP1", right_role="清单", target_side="right", authority_side="left", comparison=ValueComparison.TEXT),
     )
+
+    def __post_init__(self) -> None:
+        if self.direction not in ("both", "into_list", "from_list"):
+            raise ValueError("missing_feature_coverage_direction")
+        if self.exempt_unmatched_process and self.direction == "into_list":
+            raise ValueError("process_exemption_requires_list_coverage")
+
+    @property
+    def each_reference_in_list(self) -> str | None:
+        if self.direction == "both":
+            return "覆盖按双向认定：图纸或 PGQP1 中被标为特殊特性的每一项，清单中须有对应行；"
+        return "图纸或 PGQP1 的每项特殊特性均须在清单中有对应行。" if self.direction == "into_list" else None
+
+    @property
+    def each_list_item_in_any_reference(self) -> str | None:
+        if self.direction == "both":
+            return "清单中的每一项特殊特性，也须能在图纸或 PGQP1 中找到对应特殊特性，仅作过程参考、在图纸和 PGQP1 中都不是特殊特性的普通行不参加覆盖比较。"
+        return "清单每项特殊特性须在图纸或 PGQP1 中至少一处有对应。" if self.direction == "from_list" else None
 
 
 @dataclass(frozen=True)
@@ -1942,6 +2135,20 @@ class GaugeCapability(ReportLimits):
         super().__post_init__()
         if self.fields.keys() != {"Cg", "Cgk"}:
             raise ValueError("gauge_capability_requires_both_indices")
+        bound = self.fields["Cg"]
+        if bound.lower is None or bound != self.fields["Cgk"] or bound != BoundsCriterion(unit="无量纲", lower=bound.lower):
+            raise ValueError("gauge_capability_requires_one_inclusive_minimum")
+
+    @property
+    def limit_quote(self) -> str:
+        return f"两个指数均须 ≥ {self.fields['Cg'].lower}"
+
+    @property
+    def conflict_quote(self) -> str:
+        return f"若该阈值与 {self.fields['Cg'].lower} 不同，登记冲突交客户裁决"
+
+    def matches_rule(self, rule: str) -> bool:
+        return self.conflict_quote in rule and re.search(re.escape(self.limit_quote) + r"(?!\d|\.\d)", rule) is not None
 
 
 Inspection = SampleColumns | ReportResults | ReportSignatures | IndexedDrawing

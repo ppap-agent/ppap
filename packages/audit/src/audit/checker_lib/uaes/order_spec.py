@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from documents.files.printed import PrintedPage, printed_blocks
 from documents.model_access import ModelUnavailable
 from documents.original import Original
 
@@ -48,14 +49,7 @@ def stamp_crop(page, box):
 
 
 def upright(page):
-    return [
-        (s["text"].strip(), s["bbox"])
-        for b in page.get_text("dict", flags=0)["blocks"]
-        for line in b.get("lines", [])
-        if line["dir"][0] > 0.99
-        for s in line["spans"]
-        if s["text"].strip() and s.get("alpha", 255)
-    ]
+    return [(s["text"].strip(), s["bbox"]) for b in printed_blocks(page) for line in b.get("lines", []) if line["dir"][0] > 0.99 for s in line["spans"] if s["text"].strip()]
 
 
 def revision_rows(page, spans):
@@ -137,8 +131,10 @@ def _page_signatures(path: Path, witness) -> tuple[tuple[PageMarks, ...], str]:
             legal.append(n)
             internal[n], revisions = revision_rows(page, spans)
             native_roles[n] = [(v, fitz.Rect(b)) for v, b in spans if any(t in label_text(v) for group in SIGNER_LABELS.values() for t in group)]
-            for bbox, _ in revisions:
-                witness({"kind": "pdf_region", "page": n, "bbox": list(bbox), "coordinate_system": "pdf_points_unrotated"}, page.get_text(clip=bbox))
+            if revisions:
+                view = PrintedPage(page)
+                for bbox, _ in revisions:
+                    witness({"kind": "pdf_region", "page": n, "bbox": list(bbox), "coordinate_system": "pdf_points_unrotated"}, view.text(bbox))
 
         def local_read(page, box, kind, state):
             try:

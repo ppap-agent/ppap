@@ -142,6 +142,7 @@ def _attempt_manual_linegrid(
     *,
     spec: PdfSpec,
     cell_regions: PdfCellRegions,
+    page_sections: dict[int, str],
 ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
     try:
         result = docops_convert_pdf_to_excel(
@@ -154,6 +155,7 @@ def _attempt_manual_linegrid(
         # converter. This metadata never changes extracted cells or XLSX data.
         extraction = getattr(result, "extraction", None)
         if extraction is not None:
+            page_sections.update(extraction.page_sections)
             for (sheet, row, column), (page, bounds) in converted_cell_sources(extraction).items():
                 left, top, right, bottom = bounds
                 cell_regions.setdefault(sheet, {})[cell_address(row, column)] = (page, (left, top, right, bottom))
@@ -387,7 +389,8 @@ def convert_pdf_to_excel_auto(
     temp_files.append(temp_xlsx)
     began = time.perf_counter()
     cell_regions: PdfCellRegions = {}
-    error, native = _attempt_manual_linegrid(pdf_path, temp_xlsx, spec=manual_linegrid_spec, cell_regions=cell_regions)
+    page_sections: dict[int, str] = {}
+    error, native = _attempt_manual_linegrid(pdf_path, temp_xlsx, spec=manual_linegrid_spec, cell_regions=cell_regions, page_sections=page_sections)
     if native:
         diagnostics["pdf_v2_diagnostics"] = native
     elapsed = _elapsed_ms(began)
@@ -397,7 +400,9 @@ def convert_pdf_to_excel_auto(
     diagnostics["total_elapsed_ms"] = _elapsed_ms(conversion_started_at)
     if error is None:
         diagnostics["conversion_attempts"] = [_build_attempt(BACKEND_MANUAL_LINEGRID, success=True, elapsed_ms=elapsed)]
-        return ConversionArtifact(success=True, xlsx_path=temp_xlsx, strategy_used=BACKEND_MANUAL_LINEGRID, cell_regions=cell_regions, diagnostics=diagnostics, temp_files=temp_files)
+        return ConversionArtifact(
+            success=True, xlsx_path=temp_xlsx, strategy_used=BACKEND_MANUAL_LINEGRID, cell_regions=cell_regions, page_sections=page_sections, diagnostics=diagnostics, temp_files=temp_files
+        )
     code = str(error.get("error_code", ERROR_MANUAL_LINEGRID_FAILED))
     if error.get("pdf_v2_error_code") in {"no_groups", "no_successful_groups", "strict_mode_failed"}:
         code = "native_table_unconfirmed"

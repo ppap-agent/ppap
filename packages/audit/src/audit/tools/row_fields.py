@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from itertools import groupby
 
-from audit.tools.compare import compact
+from audit.tools.compare import compact, normalized_text_key
 
 
 def split_unit_header(text: str) -> tuple[str, str | None]:
@@ -60,23 +60,49 @@ def header_roles(
 
 
 def agreed_header_roles(
-    readings: Mapping[tuple[int, int], tuple[str, str]],
+    readings: Mapping[tuple[int, int], tuple[str, ...]],
     aliases: Mapping[str, Sequence[str]],
     *,
+    exact: Collection[str] = (),
+    shared: Collection[str] = (),
     normalize: Callable[[str], str] = compact,
     exclude: Mapping[str, Sequence[str]] | None = None,
 ) -> Iterator[tuple[int, int, tuple[str, ...]]]:
-    """Two readings of one physical slot may agree on its role without agreeing on its wording."""
+    """Only declared co-located roles may agree independently within one heading."""
 
-    def inventory(index: int) -> dict[tuple[int, int], tuple[str, ...]]:
-        cells = {position: pair[index] for position, pair in readings.items()}
-        matches = header_roles(cells, aliases, normalize=normalize, exclude=exclude)
-        return {(row, col): roles for row, columns in matches for col, roles in columns.items()}
+    def fragment_of(partial: str, whole: str, roles: tuple[str, ...]) -> bool:
+        # Missing strokes can neither supply a role nor defeat two intact readings
+        # when all visible spans occur in the same order in this very heading.
+        pieces = compact(partial).split("...")
+        if "..." in compact(whole):
+            return False
+        if len(pieces) == 1:
+            # A cut between a declared abbreviation and its expansion is
+            # compatible with that abbreviation, never an additional witness.
+            short, prefix = normalized_text_key(whole), normalized_text_key(partial)
+            return any(role in exact and short in aliases[role] and prefix.startswith(short) and any(word.startswith(prefix) for word in aliases[role]) for role in roles)
+        rest = normalized_text_key(whole)
+        for piece in pieces:
+            if word := normalized_text_key(piece):
+                _, found, rest = rest.partition(word)
+                if not found:
+                    return False
+        return True
 
-    left, right = inventory(0), inventory(1)
-    for (row, column), roles in left.items():
-        if roles == right.get((row, column)):
-            yield row, column, roles
+    for (row, column), values in readings.items():
+        if len(values) < 2:
+            continue
+        cells = {(row, i): text for i, text in enumerate(values)}
+        for _, views in header_roles(cells, aliases, exact=exact, normalize=normalize, exclude=exclude):
+            if len(views) < 2 or any(i not in views and not any(fragment_of(text, values[j], roles) for j, roles in views.items()) for i, text in enumerate(values)):
+                continue
+            counts = Counter(role for roles in views.values() for role in roles)
+            if len(counts) > 1 and not counts.keys() <= set(shared):
+                continue
+            # A co-located role can be clear while the qualifier of another
+            # role contradicts it. Keep the former without voting away the latter.
+            if supported := tuple(role for role in aliases if counts[role] >= 2 and not any(word in normalize(v) for word in (exclude or {}).get(role, ()) for v in values)):
+                yield row, column, supported
 
 
 def header_rows(

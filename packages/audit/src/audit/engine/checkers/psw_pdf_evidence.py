@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import fitz
+from documents.files.printed import PrintedPage
 
 from audit.contracts import AuditInput, EvidenceSource
 from audit.models import PdfPage
@@ -23,6 +24,7 @@ def located_pdf_observations(
 
     located = []
     with fitz.open(audit.file_url) as document:
+        views: dict[int, PrintedPage] = {}
         for raw, excerpt, visual in observations:
             page = raw.get("page")
             if (
@@ -40,8 +42,11 @@ def located_pdf_observations(
             if isinstance(region, list) and valid_pdf_bbox(region, original_page.rect.width, original_page.rect.height):
                 location = PdfPage(page=page, region=(region[0], region[1], region[2], region[3]))
                 # Native layout observations can describe a field without quoting it.
-                if not visual and excerpt and "".join(excerpt.split()) not in "".join(original_page.get_text(clip=fitz.Rect(region)).split()):
-                    excerpt = ""
+                if not visual and excerpt:
+                    if page not in views:
+                        views[page] = PrintedPage(original_page)
+                    if "".join(excerpt.split()) not in "".join(views[page].text(fitz.Rect(region)).split()):
+                        excerpt = ""
                 source = EvidenceSource(file_version_id=audit.audit_id, kind="visual" if visual else "structure", locator=location, excerpt=excerpt[:500], source_sha256=digest)
                 located.append((raw, source))
     return located

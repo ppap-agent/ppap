@@ -6,6 +6,7 @@ import re
 from contextlib import ExitStack
 
 import fitz
+from documents.files.printed import printed_text
 
 from audit.checker_lib.report_headers import FIXTURE_REPORT, FIXTURE_REPORT_FIELDS
 from audit.clauses import PreparedProof, SearchInput, UnreadableOriginal, quote_clause
@@ -66,7 +67,7 @@ def _report_cells(scan: TranscribedPage, page: fitz.Page, version: str) -> dict[
     fields: dict[str, Read[bool] | Unread] = {}
     for i, grid in enumerate(scan.pair.grids):
         sites = scan.cell_sites(page, grid)
-        tables = [obs.tables[i] for obs in scan.pair.readings]
+        tables = [obs.tables[i] for obs in scan.readings]
         cells = {(r, c): tuple((t.rows[r - 1] if r else t.columns)[c] for t in tables) for r, c, _, _ in grid.spans}
         labels = {key: role for key, (a, b) in cells.items() if (role := label(a)) and role == label(b)}
         ends = {(r, c): (bottom, right) for r, c, bottom, right in grid.spans}
@@ -123,7 +124,7 @@ def fixture_pdf_proof(query: SearchInput[FixtureList | AttachmentConclusion], sc
         with fitz.open(doc.path) as original:
             pages = len(original)
             text_only = pages and all(not page.get_image_info() and not page.get_drawings() and not list(page.annots() or ()) and not list(page.widgets() or ()) for page in original)
-            text = "".join("".join(page.get_text().split()) for page in original) if text_only else ""
+            text = "".join("".join(printed_text(page).split()) for page in original) if text_only else ""
     except Exception as exc:
         raise UnreadableOriginal("检具报告原件读取失败。", None) from exc
     quote = quote_clause(rule_text)

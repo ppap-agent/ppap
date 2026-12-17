@@ -79,6 +79,7 @@ def test_no_scope_key_means_no_call(wire):
     ("answer", "code", "status", "phase"),
     [
         (httpx.Response(500, json={"error": {"message": "private provider body scoped-key"}}), "provider_status", 500, None),
+        (httpx.Response(502, headers={"X-PPAP-Receipt": "token_limit"}), "provider_status", 502, None),
         (httpx.Response(429, json={"error": {"message": "private provider body scoped-key"}}), "provider_status", 429, None),
         (httpx.Response(307, headers={"Location": "https://elsewhere.example.test/v1/responses"}), "request_failed", None, None),
         (httpx.WriteError("private transport detail"), "request_failed", None, "write"),
@@ -96,6 +97,25 @@ def test_sdk_errors_are_not_retried_or_redirected_and_hide_provider_text(wire, a
     assert failure.value.code == code and str(failure.value) == code and failure.value.status == status
     assert failure.value.phase == phase
     assert len(sent) == 1 and calls == [None]
+
+
+@pytest.mark.parametrize(
+    ("source", "status", "receipt", "code"),
+    [
+        ("grant", 502, "not_sent", "not_sent"),
+        ("platform", 502, "not_sent", "provider_status"),
+        ("grant", 503, "not_sent", "provider_status"),
+        ("grant", 409, "unknown", "receipt_unknown"),
+        ("platform", 409, "unknown", "provider_status"),
+    ],
+)
+def test_only_the_gateway_can_confirm_the_send_state(wire, source, status, receipt, code):
+    sent, answers = wire
+    answers.append(httpx.Response(status, headers={"X-PPAP-Receipt": receipt}))
+    with model_access_scope(access(source=source)), pytest.raises(AIError) as failure:
+        run_json("ocr_evidence", purpose="vision", prompt="Read.", images=[b"scan"])
+    assert failure.value.code == code
+    assert len(sent) == 1
 
 
 @pytest.mark.parametrize(("scenario", "attempts", "code"), [("recover", 2, "ok"), ("exhausted", 2, "request_failed"), ("response_lost", 1, "request_failed")])
@@ -131,6 +151,59 @@ def test_one_bounded_correction_of_an_unparsable_answer(wire):
     with model_access_scope(access()), pytest.raises(AIError, match="invalid_output"):
         run_json("probe", prompt="x")
     assert len(sent) == 2
+
+
+@pytest.mark.parametrize(
+    ("stream", "status", "reason", "code"),
+    [
+        (False, None, None, "ok"),
+        (True, "completed", None, "ok"),
+        (True, None, None, "receipt_unknown"),
+        (True, "empty", None, "receipt_unknown"),
+        (True, "incomplete", "max_output_tokens", "token_limit"),
+        (False, "incomplete", "max_output_tokens", "token_limit"),
+        (True, "incomplete", None, "provider_status"),
+        (False, "incomplete", "content_filter", "provider_status"),
+    ],
+)
+def test_direct_json_needs_a_complete_provider_receipt(wire, stream, status, reason, code):
+    sent, answers = wire
+    kept = Mock()
+    text = '{"value":"partial"}'
+    body = reply(text)
+    if status:
+        body["status"] = status
+    else:
+        del body["status"]
+    if reason:
+        body["incomplete_details"] = {"reason": reason}
+    if stream:
+        selected = ModelAccess(SecretStr("key"), model="controlled-model", base_url="https://models.example.test/backend-api/codex")
+        events = [
+            {"type": "response.created", "response": dict(body, status="in_progress", usage=None, output=[])},
+            {"type": "response.output_text.delta", "delta": text, "item_id": "msg-controlled", "output_index": 0, "content_index": 0},
+        ]
+        if status == "empty":
+            events.clear()
+        elif status:
+            events.append({"type": f"response.{status}", "response": body})
+        data = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+        answers.append(httpx.Response(200, headers={"content-type": "text/event-stream"}, content=data))
+    else:
+        selected = access()
+        answers.append(httpx.Response(200, json=body))
+    with model_access_scope(selected), model_call_recorder(kept):
+        if code == "ok":
+            assert run_json("probe", prompt="read").output == {"value": "partial"}
+        else:
+            with pytest.raises(AIError) as failure:
+                run_json("probe", prompt="read")
+            assert failure.value.code == code
+    assert len(sent) == 1 and json.loads(sent[0].content).get("stream", False) is stream
+    record = kept.write.call_args.args[0]
+    assert record["code"] == code
+    assert (record["answer"] is None) == (code != "ok")
+    assert record["usage"] == (None if code == "receipt_unknown" else {"input_tokens": 11, "output_tokens": 7, "source": "provider"})
 
 
 def test_invalid_scan_text_cannot_join_digits_or_abort_the_result_transaction(wire):

@@ -13,9 +13,10 @@ from audit.checker_lib.uaes.resources.engineering_approval import CATEGORIES, CO
 from audit.clauses import ClauseReadError, PreparedProof
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet
-from audit.kernel.table_receipts import finish_table, unread_point
-from audit.proofs import ApprovalRoute, ClauseProof, ConflictDefect, Met, NotApplicable, PointOutcome, ReadScope, SupplyDefect, Violated, observed_defect
+from audit.kernel.table_receipts import finish_table, table_gap, unread_point
+from audit.proofs import ApprovalRoute, ClauseProof, ConflictDefect, Met, NotApplicable, PointOutcome, ReadFailure, ReadScope, SupplyDefect, Violated, observed_defect
 from audit.tools.batch import version_of
+from audit.tools.text import TextReadError
 
 _ROUTE = "备注写明本次认可结论，能归入“完全认可”或“偏差认可／条件认可”之一，且前后表述不冲突"
 _ROUTE_QUOTE = "备注栏文字须能归入“完全认可”或“偏差认可／条件认可”之一"
@@ -92,7 +93,10 @@ def _approval_outcomes(report: ApprovalReport, route: ApprovalRoute) -> tuple[li
         return [unread_point("veto-read", "封面否决栏", "未能从原件核实四项否决栏，需人工复核", tuple(report.tables.reads.sources))], ()
 
     remarks, remark_source = report.remark(sheet)
-    stated, denied, unclear = current_assertions(remarks)
+    try:
+        stated, denied, unclear = current_assertions(remarks)
+    except TextReadError as exc:
+        return [table_gap("approval-route", "本次认可结论", exc.problem.reason, (remark_source,), failure=exc.problem)], ()
     approvals = stated & {"full_approval", "conditional_approval"}
     if approvals & denied or approvals and stated & {"refusal", "no_decision"}:
         return [observed_defect("approval-route", _ROUTE, "备注中本次认可的表述相互冲突，认可结论无法辨识，请人工复核", "“两处表述相互冲突”按无法归入处理。", (remark_source,))], ()
@@ -151,6 +155,10 @@ def _deviation_outcomes(report: ApprovalReport, sheet: Sheet, remarks: str, rema
     if unsure:
         reason = "封面备注中" + "、".join(f"“{promise.text}”" for promise in unsure) + "是否本次认可的整改承诺期限未能读清，整改期限需人工复核"
         points.append(unread_point("cover-deadline-reading", "封面本次整改承诺期限", reason, (remark_source,)))
+    for promise, reading in readings:
+        if isinstance(reading, ReadFailure):
+            unsure.append(promise)
+            points.append(table_gap(f"cover-deadline-reading:{promise.start}", "封面本次整改承诺期限", reading.reason, (remark_source,), failure=reading))
     if current:
         latest = max(current)
         deadline = None if undated or unsure else latest

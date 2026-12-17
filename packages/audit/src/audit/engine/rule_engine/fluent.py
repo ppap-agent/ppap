@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Literal
 
+from openpyxl.cell import Cell as WorksheetCell
+
 from . import resolver
 from .context import (
     ReadAbort,
@@ -394,6 +396,7 @@ class Section:
         columns: Mapping[str, ResolvedColumn],
         *,
         allow_unresolved_anchors: bool = False,
+        row_anchors: tuple[str, ...] | None = None,
     ) -> Iterator[Row]:
         """Visit resolved rows, optionally yielding unread anchors for explicit observation."""
         if not columns:
@@ -411,21 +414,22 @@ class Section:
             return False
 
         section_spec = self.ctx.resource.sections[self.resolved.section_name]
-        anchor_col = next((columns[name] for name in section_spec.row_anchors if name in columns), None)
+        anchors = row_anchors or section_spec.row_anchors
+        anchor_col = next((columns[name] for name in anchors if name in columns), None)
         if anchor_col is None:
-            for name in section_spec.row_anchors:
+            for name in anchors:
                 anchor_col = self.ctx.optional_column(self.resolved, name)
                 if anchor_col is not None:
                     break
         if anchor_col is None:
             raise ReadAbort(
                 Decision.NG,
-                f"“{self.resolved.section_name}”没有" + "、".join(f"“{name}”" for name in section_spec.row_anchors) + "列",
+                f"“{self.resolved.section_name}”没有" + "、".join(f"“{name}”" for name in anchors) + "列",
             )
 
         anchor_cols = [anchor_col]
         if section_spec.row_anchor_match == "any":
-            for name in section_spec.row_anchors:
+            for name in anchors:
                 if name == anchor_col.column_name:
                     continue
                 extra = columns[name] if name in columns else self.ctx.optional_column(self.resolved, name)
@@ -570,6 +574,14 @@ class Sheet:
             self.ws,
             source_path=self.ctx.source_path,
         )
+
+    def written_rows(self) -> Iterator[tuple[int, tuple[WorksheetCell, ...]]]:
+        """Actual worksheet entries in address order, without repeating merged values or materialising blank spans."""
+        index = self.ctx.ops.effective_row_columns(self.ws)
+        for row in sorted(index):
+            cells = tuple(cell for column in index[row] if (cell := self.ws.cell(row, column)).value is not None)
+            if cells:
+                yield row, cells
 
     def scan_non_empty(
         self,

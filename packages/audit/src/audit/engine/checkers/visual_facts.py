@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import fitz
+from documents.files.printed import PrintedPage, printed_blocks
+from documents.images import visible_rgb
 
 from audit.engine.checkers.pdf_field_region import DISPOSITION_FIELDS as _DISPOSITION_FIELDS
 from audit.engine.checkers.pdf_field_region import pdf_field_region
@@ -24,8 +26,8 @@ _NATIVE_DISPOSITION_TOKEN = re.compile(
 def _native_disposition_texts(page):
     """Use original character geometry; never attach an isolated nearby mark."""
     entries = []
-    raw = page.get_text("rawdict", flags=fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES)
-    all_chars = [char for block in raw["blocks"] for line in block.get("lines", []) for span in line.get("spans", []) for char in span.get("chars", [])]
+    blocks = list(printed_blocks(page, raw=True))
+    all_chars = [char for block in blocks for line in block["lines"] for span in line["spans"] for char in span["chars"]]
     overlays = []
     for drawing in page.get_drawings():
         rect = fitz.Rect(drawing["rect"])
@@ -35,7 +37,7 @@ def _native_disposition_texts(page):
     overlays.extend(annotation.rect for annotation in (page.annots() or ()))
     widgets = [widget.rect for widget in (page.widgets() or ())]
     overlays.extend(widgets)
-    for block in raw["blocks"]:
+    for block in blocks:
         for line in block.get("lines", []):
             direction = line.get("dir", (1, 0))
             if abs(direction[0] - 1) > 0.01 or abs(direction[1]) > 0.01:
@@ -95,7 +97,7 @@ def _is_neutral(rgb):
     return rgb is None or max(rgb) - min(rgb) < 0.02
 
 
-def _region_may_hold_stamp(page, region):
+def _region_may_hold_stamp(page: fitz.Page, region: fitz.Rect) -> bool:
     """A stamp is an image, annotation, curve or coloured mark; black or white rectangles and text are form structure."""
     marks = [fitz.Rect(item["bbox"]) for item in page.get_image_info()]
     marks.extend(item.rect for item in (*(page.annots() or ()), *(page.widgets() or ())))
@@ -104,8 +106,9 @@ def _region_may_hold_stamp(page, region):
     for drawing in page.get_drawings():
         if fitz.Rect(drawing["rect"]).intersects(region) and (any(item[0] != "re" for item in drawing["items"]) or not _is_neutral(drawing.get("fill")) or not _is_neutral(drawing.get("color"))):
             return True
-    spans = (span for block in page.get_text("dict", clip=region)["blocks"] for line in block.get("lines", ()) for span in line["spans"])
-    return any(not _is_neutral(fitz.sRGB_to_pdf(span["color"])) for span in spans)
+    obscured: list[fitz.Rect] = []
+    spans = (span for block in printed_blocks(page, clip=region, obscured=obscured) for line in block["lines"] for span in line["spans"])
+    return any(not _is_neutral(fitz.sRGB_to_pdf(span["color"])) for span in spans) or any(region.intersects(box) for box in obscured)
 
 
 def _pdf_images(audit, pages: Sequence[int], digest: str, fields=None, *, detail_region: fitz.Rect | None = None):
@@ -122,8 +125,9 @@ def _pdf_images(audit, pages: Sequence[int], digest: str, fields=None, *, detail
             # private in-memory document is changed; source bytes stay frozen.
             page.set_rotation(0)
             requested = set(fields or ())
-            primary = pdf_field_region(page, fields)
-            context[f"pdf:{number}"] = page.get_text() if primary == page.rect else page.get_textbox(primary)
+            view = PrintedPage(page)
+            primary = pdf_field_region(page, fields, view=view)
+            context[f"pdf:{number}"] = view.text(None if primary == page.rect else primary)
             regions = [(primary, True)]
             psw_fields = {"psw_stamp_present", "psw_stamp_ending_text", "authorized_signature_present"}
             labels = {}
@@ -141,7 +145,7 @@ def _pdf_images(audit, pages: Sequence[int], digest: str, fields=None, *, detail
                 labels["部门章授权声明"] = 200
             located_regions = []
             for label, height in labels.items():
-                for found in page.search_for(label):
+                for found in view.search(label):
                     margin_above = 25 if label == "经授权的供方代表签字" else 8
                     clip = fitz.Rect(max(0, found.x0 - 12), max(0, found.y0 - margin_above), page.rect.x1, min(page.rect.y1, found.y1 + height))
                     if not clip.is_empty:
@@ -177,10 +181,10 @@ def _pdf_images(audit, pages: Sequence[int], digest: str, fields=None, *, detail
             if primary != page.rect and requested.issubset(_DISPOSITION_FIELDS):
                 # Keep each option and its preceding checkbox together. A long
                 # row makes the small marks unreadable after image scaling.
-                conditional = page.search_for("条件批准")
+                conditional = view.search("条件批准")
                 option_regions = []
                 for label in ("批准", "条件批准", "拒绝"):
-                    matches = [box for box in page.search_for(label) if box.intersects(primary)]
+                    matches = [box for box in view.search(label) if box.intersects(primary)]
                     if label == "批准":
                         matches = [box for box in matches if not any(box.intersects(other) for other in conditional)]
                     for box in matches:
@@ -303,7 +307,7 @@ def _raster_visual_facts(audit, fields, witness, cache):
                 if width * height > 12_000_000:
                     raise VisualFactsUnavailable("原始图像像素超出本次有界读取范围。")
                 image.load()
-                resized = image.convert("RGB")
+                resized = visible_rgb(image)
                 resized.thumbnail((4096, 4096))
                 if resized.width * resized.height > 12_000_000:
                     factor = math.sqrt(12_000_000 / (resized.width * resized.height))

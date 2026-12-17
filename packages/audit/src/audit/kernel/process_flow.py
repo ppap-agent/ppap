@@ -12,6 +12,7 @@ from itertools import groupby
 from pathlib import Path
 from typing import Literal
 
+from documents.files.printed import printed_text
 from documents.files.text_rows import pdf_page_text, unread_text_reason
 from documents.original import Original
 from documents.table.address import ref
@@ -23,7 +24,6 @@ from audit.checker_lib.uaes.flowchart import FlowChart, controlled_reference, gr
 from audit.checker_lib.uaes.materials import own_drawings, untyped_drawings
 from audit.checker_lib.uaes.process_flow import (
     _UNREAD,
-    READ_EXTENT,
     Chart,
     DefinitionRegion,
     FlowRow,
@@ -32,7 +32,6 @@ from audit.checker_lib.uaes.process_flow import (
     _text,
 )
 from audit.checker_lib.uaes.process_flow_rules import _SYMBOLS, NODES
-from audit.checker_lib.uaes.resources import WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
 from audit.checker_lib.uaes.resources import flowchart as flow_resources
 from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.visual import controlled_label, controlled_stamp, transcribe_field
@@ -390,7 +389,7 @@ def require_marks_and_legend(read: Chart, selection: FeatureLegend) -> ClausePro
             and not any(selection.legend.search(text) or selection.mark.search(text) or re.search(flow_resources.KEY_MARK, text) for _, row, _, text in legend_scope if row != chart.header)
         ):
             rows, cols = sheet_extent(chart.sheet)
-            if (rows, cols) == (chart.sheet.ws.max_row, chart.sheet.ws.max_column) and (site := checked_text_range(read.facts, chart.sheet, 1, 1, rows, cols)):
+            if site := checked_text_range(read.facts, chart.sheet, 1, 1, rows, cols):
                 failures.append(_violation(read, "legend", _MARK_LEGEND_RULE, *MARK_POINTS["legend"], site))
                 legend_checked = True
     outcomes: list[PointOutcome] = [*failures, *gaps]
@@ -726,13 +725,11 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
             missing_legend = _gap("legend-coverage", "符号图例", "，".join(causes) + "，需人工复核。")
             return [*failures, missing_legend, *(_gap("symbol-scope", "分类符号", reason) for reason in gaps)]
         # Scope the finding to the cells and the legend forms that the reader checked.
-        rows, columns = chart.extent()
-        extent = "" if (rows, columns) == (chart.sheet.ws.max_row, chart.sheet.ws.max_column) else f"前{WHOLE_SHEET_ROWS}行、前{WHOLE_SHEET_COLS}列内"
         # A PDF has no sheet or cells: its converted table holds no text printed outside the table grid, which was not read.
         if chart.pdf:
-            read_cells = f"原件转换出的表格{extent}工序行以外未读到符号图例（表格外印刷的文字未读）"
+            read_cells = "原件转换出的表格工序行以外未读到符号图例（表格外印刷的文字未读）"
         else:
-            read_cells = f"流程图工作表“{chart.sheet.title}”{extent}工序行以外的单元格中未读到符号图例"
+            read_cells = f"流程图工作表“{chart.sheet.title}”工序行以外的单元格中未读到符号图例"
         failures.append(_violation(read, "symbol-legend", _SYMBOL_LEGEND_RULE, LEGEND_COVERS, read_cells))
         gaps.append("图例读取仅支持两个文字形式，其他形式和未读范围需人工复核。")
         labelled = []
@@ -986,8 +983,7 @@ def _inspect_drawings(read: Chart, *, locate_arrow: bool) -> DrawingRead:
                     if hit := inspect(pdf, sheet.title):
                         return hit
             partial |= bool(read.__dict__.get("_drawings_partial"))
-            whole = all(sheet_extent(Sheet(ctx, ws)) == (ws.max_row, ws.max_column) for ws in ctx.workbook.worksheets)
-            scope = ("已读完各工作表单元格" if partial else "已读完流程图单元格") if whole else "已读" + READ_EXTENT
+            scope = "已读完各工作表单元格" if partial else "已读完流程图单元格"
             if not partial:
                 scope += "与绘图层标注" if examined else "与绘图层（流程图页没有图形）"
         else:
@@ -1058,7 +1054,7 @@ def _node_statements(read: Chart, witnessed: dict[str, SearchHit], unclear: set[
                     if not len(pdf) or pdf.needs_pass:
                         pending = True
                         continue
-                    heading = next((line for line in pdf[0].get_text().splitlines() if line.strip()), "")
+                    heading = next((line for line in printed_text(pdf[0]).splitlines() if line.strip()), "")
                 if compact(heading) != "提交说明":
                     unclassified.append(Original(version, Path(item.file_url)))
                     continue
@@ -1085,7 +1081,7 @@ def _node_statements(read: Chart, witnessed: dict[str, SearchHit], unclear: set[
                     record(str(cell.value()), source, f"{name}，{sheet.title}第{cell.row_index}行")
                     if len(witnessed) == len(NODES):
                         return False, [], []
-                region = checked_text_range(read, sheet, 1, 1, rows, cols) if (rows, cols) == (ws.max_row, ws.max_column) else None
+                region = checked_text_range(read, sheet, 1, 1, rows, cols)
                 if region is None:
                     pending = True
                 else:
@@ -1111,7 +1107,7 @@ def _check_attachments(attachments: list[Original]) -> tuple[EvidenceSource, ...
             if not len(pdf):
                 return ()
             for page in pdf:
-                text = page.get_text()
+                text = printed_text(page)
                 if not text.strip() or any(_naming("异常处理", phrase, False) for phrase in _phrases(text)):
                     return ()
                 result = survey.read_page(
@@ -1216,7 +1212,7 @@ def _flow_regions(read: Chart, expected: list[tuple[Sheet, int, int, str]]) -> t
     else:
         for ws in read.scope.workbook.worksheets:
             height, width = sheet_extent(Sheet(read.scope, ws))
-            if (height, width) != (ws.max_row, ws.max_column) or ws.sheet_state != "visible":
+            if ws.sheet_state != "visible":
                 return ()
             area = native_range_site(read.doc, ws.title, 1, 1, height, width)
             if drawing_rows(read.doc, ws.title, height, width) is None:
@@ -1372,9 +1368,6 @@ def cover_groups(criterion: SearchCriterion, read: Chart) -> SearchFacts:
         for ws in ctx.workbook.worksheets if ctx.workbook else ():
             sheet = Sheet(ctx, ws)
             rows, cols = sheet_extent(sheet)
-            if (rows, cols) != (ws.max_row, ws.max_column):
-                gaps.append(gap("node-extent", "控制节点未读行列", f"仅核对{READ_EXTENT}，表格其余范围未读。"))
-                break
             site = checked_text_range(read, sheet, 1, 1, rows, cols)
             if site is None:
                 gaps.append(gap("node-region", "控制节点查找范围", "原件表格中仍有无法核实的单元格。"))

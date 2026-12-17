@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, cast
@@ -13,23 +13,24 @@ from typing import Any, cast
 from documents.contracts import FileRef
 from documents.conversion import convert_pdf_to_excel_auto
 from documents.excel import load_excel_workbook
-from documents.files.text_rows import has_word_headers_or_media
+from documents.files.printed import printed_text_blocks
+from documents.files.text_rows import has_word_headers_or_media, page_scanned
 from documents.original import Original, scalar
 from documents.pdf import PdfSpec
 from documents.table.address import col_number, ref
 from openpyxl import Workbook
 from openpyxl.utils.cell import coordinate_to_tuple
 
-from audit.checker_lib.source_facts import UnknownFact
 from audit.clauses import UnreadableOriginal
 from audit.contracts import AuditEvidence, EvidenceDiagnostic, EvidenceSource
 from audit.engine.checkers.pdf_evidence import conversion_limitation, evidence_from_conversion
 from audit.engine.rule_engine import RuleContext, Sheet
 from audit.engine.runtime import get_runtime
 from audit.evidence import cell_locator
-from audit.models import Locator, PdfPage, coerce_locator
+from audit.models import ExcelSheet, Locator, PdfPage, coerce_locator
+from audit.tools.audit_ir import Read, Unread
 from audit.tools.compare import compact
-from audit.tools.scan_transcription import TranscribedPage, page_span, readable_pdf, same_text, unread_scan_pages
+from audit.tools.scan_transcription import Manifest, TranscribedPage, page_span, readable_pdf, same_text, unread_scan_pages
 
 
 class FormInputError(OSError):
@@ -55,7 +56,7 @@ def native_workbook(path: str) -> Iterator[Workbook]:
 
 def _flowchart_only(page: TranscribedPage) -> bool:
     """Two page reads can exclude table rows, never confirm the arrows or the surrounding text."""
-    first, second = page.pair.readings
+    first, second = page.readings
     if first.tables or second.tables or not same_text(first.title, second.title):
         return False
     title = first.title or ""
@@ -63,16 +64,87 @@ def _flowchart_only(page: TranscribedPage) -> bool:
         return False
     return all(
         read.header and not any(re.search(r"工序名称|机器/装置|评价/测量技术|processname|machineformfg|measurementtechnique", compact(field.label) + compact(field.value)) for field in read.header)
-        for read in page.pair.readings
+        for read in page.readings
     )
 
 
+def flowchart_sections(doc: Original, titles: tuple[str, ...], *, workbook: Workbook | None = None) -> Iterator[Read[str | int] | Unread]:
+    """Only a native chart section can supply a table. A transcribed diagram does not establish its edges."""
+    import fitz
+
+    from audit.tools.locate import source_title_location, title_matcher
+
+    version = doc.file_version_id
+    matches = title_matcher(titles)
+    if matches is None:
+        return
+    suffix = doc.path.suffix.lower()
+    if suffix in {".xlsx", ".xlsm", ".xls"}:
+        with nullcontext(workbook) if workbook is not None else native_workbook(str(doc.path)) as book:
+            for sheet in book.worksheets:
+                if sheet.sheet_state != "visible":
+                    continue
+                if matches(sheet.title):
+                    yield Read(sheet.title, evidence_source(version, ExcelSheet(sheet=sheet.title), ""))
+                    continue
+                # Printed titles are also valid on a tab named after its revision.
+                for row in sheet.iter_rows(max_row=min(5, sheet.max_row)):
+                    filled = [cell for cell in row if compact(cell.value)]
+                    if not filled:
+                        continue
+                    if len(filled) == 1 and matches(filled[0].value):
+                        cell = filled[0]
+                        yield Read(sheet.title, evidence_source(version, cell_locator(suffix, sheet.title, cell.row, cell.column), cell.value))
+                    break
+        return
+    if suffix != ".pdf":
+        return
+    _, scans = readable_pdf(doc.path, version=version)
+    failures = {f.page: f.failure for f in scans.failed}
+    with fitz.open(doc.path) as original:
+        for page in original:
+            number = page.number + 1
+            site = PdfPage(page=number)
+            if not page_scanned(page):
+                covered: list[fitz.Rect] = []
+                blocks = [{"text": block[4]} for block in printed_text_blocks(page, obscured=covered)]
+                if title := source_title_location({"pages": [{"page": number, "blocks": blocks}]}, titles):
+                    yield Read(number, evidence_source(version, site, title[1]))
+                elif covered:
+                    yield Unread("页面有遮挡，需核实是否包括过程流程图。", evidence_source(version, site, ""))
+                elif any(matches(block["text"]) for block in blocks):
+                    yield Unread("页内另有流程图标题，需核实其范围及对应的工序。", evidence_source(version, site, ""))
+                continue
+            observed = scans.page(number)
+            frame = evidence_source(version, site, "", visual=True)
+            if observed is None:
+                yield Unread("扫描页内容未核实，不能排除随附的过程流程图。", frame, failures.get(number))
+                continue
+            # Tables can share a page with a diagram. Inspect each title, not the table count.
+            for view in observed.readings:
+                labels = [view.title, *(t.title for t in view.tables)]
+                labels.extend(field.label for field in view.header if field.value == "")
+                for table in view.tables:
+                    for row in (table.columns, *table.rows[:2]):
+                        fields = [value for value in row if compact(value)]
+                        if len(fields) == 1:
+                            labels.extend(fields)
+                if any(matches(value) for value in labels):
+                    reason = "需核实随附流程图的主工序、连线及对应失效分析。" if _flowchart_only(observed) else "需核实流程图标题、范围及对应失效分析。"
+                    yield Unread(reason, frame, failures.get(number))
+                    break
+            else:
+                if not any(view.title or view.tables for view in observed.readings):
+                    yield Unread("扫描附页没有可辨的表名或图名，需核实是否有过程流程图。", frame, failures.get(number))
+
+
 @contextmanager
-def table_view(doc: Original, layout: PdfSpec, rows_only: bool = False) -> Iterator[tuple[Any, AuditEvidence | None, str]]:
+def table_view(doc: Original, layout: PdfSpec, rows_only: bool = False, *, native_only: bool = False) -> Iterator[tuple[Any, AuditEvidence | None, str]]:
     """Open the native workbook or prepared PDF tables. Release only workbooks owned by this call.
 
     A PDF is read from its readable copy: scanned table pages the vision model transcribed are read like native
-    pages, at the same page numbers (`audit.tools.scan_transcription`).
+    pages, at the same page numbers (`audit.tools.scan_transcription`). Use the original when
+    the caller already accounts for the image cells separately.
     """
     if doc.path.suffix.lower() != ".pdf":
         with native_workbook(str(doc.path)) as workbook:
@@ -81,13 +153,13 @@ def table_view(doc: Original, layout: PdfSpec, rows_only: bool = False) -> Itera
     runtime = get_runtime()
     book = None
     try:
-        readable, manifest = readable_pdf(doc.path, version=doc.file_version_id)
+        readable, manifest = (str(doc.path), Manifest()) if native_only else readable_pdf(doc.path, version=doc.file_version_id)
         file = FileRef(location=readable)
         artifact = runtime.convert_pdf_to_excel(file, spec=layout, doc_type=None) if runtime else convert_pdf_to_excel_auto(file, spec=layout, doc_type=None)
         with closing(artifact):
             conversion = _page_only(evidence_from_conversion(artifact, file_version_id=doc.file_version_id), set(manifest.pages), doc.file_version_id)
             _, gap = conversion_limitation(artifact, doc.file_version_id)
-            unread = unread_scan_pages(readable, manifest)
+            unread = [] if native_only else unread_scan_pages(readable, manifest)
             if rows_only and unread:
                 diagrams = {p.page for p in manifest.transcribed if _flowchart_only(p)}
                 unread = [number for number in unread if number not in diagrams]
@@ -290,18 +362,6 @@ def labelled_values(sheet: Sheet, aliases: tuple[str, ...], *, rows: int, column
             if witness is not None:
                 witness(cell, values[-1])
     return values
-
-
-def retain_source(sources: list[EvidenceSource], source: EvidenceSource) -> None:
-    """Keep distinct source locations within the budget, retaining each cited document."""
-    if source not in sources:
-        sources.append(source)
-        if len(sources) > 100:
-            versions = [item.file_version_id for item in sources]
-            redundant = next((index for index, identity in enumerate(versions[:-1]) if versions.count(identity) > 1), None)
-            if redundant is None:
-                raise UnknownFact("关联原件数量超出证据预算，不能丢失一份原件位置后判为通过。")
-            sources.pop(redundant)
 
 
 def worksheets(ctx: RuleContext) -> list[Sheet]:

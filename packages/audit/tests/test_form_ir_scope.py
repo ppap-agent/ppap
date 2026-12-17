@@ -340,7 +340,7 @@ def test_read_original_bubble_entries_in_both_directions(tmp_path, monkeypatch, 
             "subject_bbox": [20, 30, 360, 120],
             "drawing": True,
             "fully_examined": True,
-            "entries": [{"index": index, "requirement": value, "bbox": [50, 230, 900, 500]} for index, value in items],
+            "entries": [{"index": index, "requirement": value, "cavity": None, "geometry": None, "datum": None, "bbox": [50, 230, 900, 500]} for index, value in items],
         }
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", read)
@@ -363,8 +363,13 @@ def test_three_native_approval_signoff_fields_are_read_in_their_own_rows(tmp_pat
     assert {s.excerpt for s in result.evidence.sources} >= {"王甲", "王乙", "王丙"}
 
 
-@pytest.mark.parametrize(("customer", "status"), [("UAES", "PASS"), ("某供应商", "UNABLE")])
+@pytest.mark.parametrize(("customer", "status"), [("UAES", "PASS"), ("某供应商", "UNABLE"), (None, "UNABLE")])
 def test_named_release_covers_warrant_result_only_for_the_customer_and_part(tmp_path, monkeypatch, customer, status):
+    from types import SimpleNamespace
+
+    from audit.proofs import ReadFailure
+    from documents.ai import AIError
+
     doc = warrant_pdf(tmp_path / "form.pdf", "Customer Part Number: P-Q")
     receipt = warrant_pdf(tmp_path / "顾客工程批准.pdf", "Release, P-Q, Dimensional: accepted for this submission.")
     item = AuditInput(audit_id="release", file_url=str(receipt.path))
@@ -384,9 +389,22 @@ def test_named_release_covers_warrant_result_only_for_the_customer_and_part(tmp_
 
         return {"release": [_Decision(issuer=field(customer), part=field("P-Q"), supplier=None, item=field("Dimensional"), specification=None, statement=field("approved"), action="accepted")]}
 
-    monkeypatch.setattr("audit.kernel.submission.read_releases", release)
+    if customer is None:
+
+        def fail(task, **kwargs):
+            assert task == "uaes_ir_release"
+            raise AIError("receipt_unknown")
+
+        monkeypatch.setattr("audit.tools.text.get_runtime", lambda: SimpleNamespace(allow_model_tools=True))
+        monkeypatch.setattr("documents.ai.run_json", fail)
+    else:
+        monkeypatch.setattr("audit.kernel.submission.read_releases", release)
     result = warrant.clause_6(doc, batch)
     assert result.status == status, result.suggestions
+    if customer is None:
+        (gap,) = result.proof.proof_points()
+        assert isinstance(gap, UnreadGap) and gap.failure is ReadFailure.RECEIPT_UNKNOWN
+        assert [receipt.failure for receipt in result.proof.text_readings] == [gap.failure]
 
 
 def test_unread_reason_selection_is_one_open_point(tmp_path, monkeypatch):

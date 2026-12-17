@@ -10,6 +10,7 @@ from audit.customer_leaves import leaf_rules
 from audit.proofs import ClauseProof, ConflictDefect, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap, ValueComparison
 from audit.standard_suites import predefined_directory_suites
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from audit.tools.scan_transcription import UNREADABLE
 from documents.original import Original
 from openpyxl import Workbook
 
@@ -911,6 +912,103 @@ def test_revision_date_proof_cannot_skip_a_later_identical_history_entry(chain):
 def test_plan_requires_every_approval_value_and_exactly_one_local_stage(chain, edits, expected):
     _change(chain, "N03", edits)
     _verify("N03:5", chain, expected)
+
+
+@pytest.mark.parametrize(
+    ("edits", "production", "single"),
+    [
+        ({"B1": UNREADABLE}, "UNABLE", "UNABLE"),
+        ({"B1": "☑样件", "C1": UNREADABLE}, "UNABLE", "UNABLE"),
+        ({"B1": "☑生产", "C1": UNREADABLE}, "PASS", "UNABLE"),
+        ({"B1": "☑样件 ☑生产", "C1": UNREADABLE}, "PASS", "NG"),
+        ({"B1": "☑样件", "C1": "其它批准/日期（如需要）：/", "D1": UNREADABLE}, "NG", "PASS"),
+        ({"B1": UNREADABLE, "B7": "其它批准/日期（如需要）："}, "UNABLE", "NG"),
+    ],
+)
+def test_unread_stage_affects_only_the_unproved_selection(chain, edits, production, single):
+    _change(chain, "N03", edits)
+    _verify("N03:1", chain, production)
+    _verify("N03:5", chain, single)
+
+
+@pytest.mark.parametrize(
+    ("identifier", "title", "value", "unread_first", "expected"),
+    [
+        ("N03:1", "控制计划类型", "■生产", True, "PASS"),
+        ("N03:1", "控制计划类型", "■试生产", True, "UNABLE"),
+        ("N03:1", "控制计划类型", "■试生产", False, "NG"),
+        ("N05:8", "过程流程图", "检验", False, "PASS"),
+        ("N05:8", "P0001 过程流程图", "装箱", False, "NG"),
+        ("N05:8", "另见过程流程图", "检验", False, "UNABLE"),
+        ("N05:8", None, "检验", False, "UNABLE"),
+    ],
+)
+def test_scanned_search_binds_visible_selection_or_printed_table_to_the_page(tmp_path, identifier, title, value, unread_first, expected):
+    from types import SimpleNamespace
+
+    import fitz
+    from audit.engine.runtime import bind_runtime
+    from audit.tools import scan_transcription as scans
+    from documents.conversion import convert_pdf_to_excel_auto
+
+    leaf = identifier.split(":")[0]
+    rows = [[title, value if leaf == "N03" else ""], ["工序号", "工序名称"], ["10", "返工"], ["20", "检验" if leaf == "N03" else value]]
+    source, copy = tmp_path / "original.pdf", tmp_path / "copy.pdf"
+    with fitz.open() as drawing, fitz.open() as scan:
+        page = drawing.new_page(width=360, height=180)
+        if unread_first:
+            picture = page.get_pixmap()
+            picture.clear_with(0)
+            scan.new_page(width=360, height=180).insert_image(page.rect, stream=picture.tobytes("png"))
+        for r, row in enumerate(rows):
+            for c, text in enumerate(row):
+                if text:
+                    page.insert_text((20 + 140 * c, 26 + 30 * r), text, fontname="china-s", fontsize=10)
+        if title is None:
+            page.draw_rect((16, 12, 116, 31), fill=(0, 0, 0))
+        scan.new_page(width=360, height=180).insert_image(page.rect, stream=page.get_pixmap().tobytes("png"))
+        scan.save(source)
+    reading = {"title": None, "header": [], "tables": [{"title": None, "columns": rows[0], "rows": rows[1:]}]}
+    pair = scans.ScanPair(rotation=0, dpis=(150, 200), readings=(reading, reading))
+    with fitz.open(source) as pdf:
+        manifest = scans._draw_scans(pdf, copy, {len(pdf): pair}, {1: "no_text"} if unread_first else {}, {})
+    runtime = SimpleNamespace(readable_pdf=lambda _: (str(copy), manifest), convert_pdf_to_excel=convert_pdf_to_excel_auto)
+    item = AuditInput(audit_id="target", file_url=str(source))
+    group = GroupContextInput(by_audit_id={"target": item}, by_doc_type={_LEAVES[leaf]: [item]})
+    with bind_runtime(runtime):
+        proof = _verify(identifier, ({leaf: Original("target", source)}, group), expected)
+    assert {s.locator.page for s in proof.cited_sources()} == {2 if unread_first and expected == "PASS" else 1}
+
+
+@pytest.mark.parametrize("first", ["☑样件", UNREADABLE])
+def test_production_can_be_confirmed_by_a_checkbox_on_a_later_sheet(chain, monkeypatch, first):
+    from io import BytesIO
+
+    from openpyxl.drawing.image import Image as Drawing
+    from PIL import Image, ImageDraw
+
+    originals, _ = chain
+    original = originals["N03"]
+    book = _plan()
+    book.active["B1"] = first
+    sheet = book.create_sheet("生产阶段")
+    sheet.append(["控制计划类型", None, "生产"])
+    image = Image.new("RGB", (16, 16), "white")
+    ImageDraw.Draw(image).line([(2, 8), (6, 13), (14, 2)], "black", 2)
+    data = BytesIO()
+    image.save(data, format="PNG")
+    sheet.add_image(Drawing(data), "B1")
+    book.save(original.path)
+    book.close()
+    originals["N03"] = Original(original.file_version_id, original.path)
+
+    def observe(_, sheet, region, *args, witness, **kwargs):
+        name = "production_stage_selected"
+        witness({"kind": "xlsx_field", "sheet": sheet.title, "cell_range": region, "fact": name, "coverage": "complete", "observed_value": True}, "生产", visual=True)
+        return {name: True}
+
+    monkeypatch.setattr("audit.engine.checkers.excel_field_evidence.observe_excel_region", observe)
+    _verify("N03:1", chain, "PASS")
 
 
 @pytest.mark.parametrize(("title", "expected"), [("P1234\n特殊特性清单", "PASS"), ("12 345 特殊特性清单", "NG"), ("特殊特性清单 P0001", "NG")])

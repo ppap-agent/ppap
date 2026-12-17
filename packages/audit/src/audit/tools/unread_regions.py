@@ -10,7 +10,7 @@ from documents.table.address import ref
 from openpyxl.utils.cell import coordinate_to_tuple
 
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, Locator, PdfCell, PdfPage
-from audit.proofs import BooleanFactEvaluation, ClauseProof, MergeScope, Undetermined, UnreadGap, UnreadRegion
+from audit.proofs import BooleanFactEvaluation, ClauseProof, MergeScope, ReadFailure, Undetermined, UnreadGap, UnreadRegion
 
 
 @dataclass(frozen=True)
@@ -107,15 +107,15 @@ def redundant_scope_gaps(proof: ClauseProof) -> set[UnreadGap]:
     if proof.scope is None or not proof.scope.unread:
         return set()
     independent = independent_gap_ids(proof)
-    by_scope: dict[MergeScope, list[tuple[str, EvidenceSource]]] = defaultdict(list)
+    by_scope: dict[tuple[MergeScope, ReadFailure | None], list[tuple[str, EvidenceSource]]] = defaultdict(list)
     for gap in _unread_outcomes(proof):
         if _physical_gap(gap, independent):
-            by_scope[gap.merge_scope].extend((gap.reason, source) for source in gap.sources)
+            by_scope[gap.merge_scope, gap.failure].extend((gap.reason, source) for source in gap.sources)
     return {
         gap
         for gap in proof.scope.unread
         if _physical_gap(gap, independent)
-        and (sources := by_scope.get(gap.merge_scope))
+        and (sources := by_scope.get((gap.merge_scope, gap.failure)))
         and all(any((reason == gap.reason or len(gap.sources) > 1) and source_covers(outer, inner) for reason, outer in sources) for inner in gap.sources)
     }
 
@@ -136,13 +136,13 @@ def _join(rectangles: list[tuple[_Rectangle, list[int]]], *, horizontal: bool) -
 
 
 def _combine(gaps: dict[int, UnreadGap], independent: set[str], used_ids: set[str]) -> tuple[dict[int, UnreadGap], set[int]]:
-    pages: dict[tuple[MergeScope, str, str, str, int], list[int]] = defaultdict(list)
-    sheets: dict[tuple[MergeScope, str, str, str, str], list[tuple[_Rectangle, list[int]]]] = defaultdict(list)
+    pages: dict[tuple[MergeScope, ReadFailure | None, str, str, str, int], list[int]] = defaultdict(list)
+    sheets: dict[tuple[MergeScope, ReadFailure | None, str, str, str, str], list[tuple[_Rectangle, list[int]]]] = defaultdict(list)
     for index, gap in gaps.items():
         if not _physical_gap(gap, independent) or len(gap.sources) != 1:
             continue
         source = gap.sources[0]
-        key = (gap.merge_scope, gap.reason, source.file_version_id, source.kind)
+        key = (gap.merge_scope, gap.failure, gap.reason, source.file_version_id, source.kind)
         locator = source.locator
         if isinstance(locator, PdfPage) and locator.region is None:
             pages[(*key, locator.page)].append(index)
@@ -221,14 +221,14 @@ def aggregate_unread_gaps(proof: ClauseProof) -> ClauseProof:
     if proof.scope is None or not proof.scope.unread:
         return result
     replacements, removed = _combine(dict(enumerate(proof.scope.unread)), independent, used_ids)
-    outcome_regions = {(gap.merge_scope, gap.reason, tuple(s.location_key for s in gap.sources)): gap for gap in _unread_outcomes(result) if _physical_gap(gap, independent)}
+    outcome_regions = {(gap.merge_scope, gap.failure, gap.reason, tuple(s.location_key for s in gap.sources)): gap for gap in _unread_outcomes(result) if _physical_gap(gap, independent)}
     unread = []
     for index, original in enumerate(proof.scope.unread):
         if index in removed and index not in replacements:
             continue
         gap = replacements.get(index, original)
         if _physical_gap(gap, independent):
-            gap = outcome_regions.get((gap.merge_scope, gap.reason, tuple(s.location_key for s in gap.sources)), gap)
+            gap = outcome_regions.get((gap.merge_scope, gap.failure, gap.reason, tuple(s.location_key for s in gap.sources)), gap)
         unread.append(gap)
     deduped = tuple(dict.fromkeys(unread))
     if deduped == proof.scope.unread:

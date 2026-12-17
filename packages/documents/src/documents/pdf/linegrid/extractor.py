@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple
 
 from ...contracts.geometry import LineLike
-from ...extractors.pdf import CharacterBox, PDFExtractor, SpanBox, WordBox
+from ...extractors.pdf import PDFExtractor, SpanBox
+from ...files.printed import printed_blocks
 from ...table import LineGridReconstructor, TableGrid
 from ..result import OuterTextLine
 from .labeler import PDFLabeler
@@ -132,21 +133,11 @@ class PDFTableExtractor:
 
             # 步骤2: 提取文本框
             logger.debug("步骤2: 提取文本框...")
-            span_boxes = self.pdf_extractor.extract_span_boxes(
+            span_boxes, word_boxes, character_boxes = self.pdf_extractor.extract_layout_boxes(
                 file_content,
                 selected_pages=selected_pages,
+                split=self.linegrid_reconstructor.is_cross_cell_text_split_enabled(),
             )
-            word_boxes: List[WordBox] = []
-            character_boxes: List[CharacterBox] = []
-            if self.linegrid_reconstructor.is_cross_cell_text_split_enabled():
-                word_boxes = self.pdf_extractor.extract_word_boxes(
-                    file_content,
-                    selected_pages=selected_pages,
-                )
-                character_boxes = self.pdf_extractor.extract_precise_character_boxes(
-                    file_content,
-                    selected_pages=selected_pages,
-                )
 
             # 过滤文本框页面范围（与线条元素保持一致）
             if page_range:
@@ -288,13 +279,12 @@ class PDFTableExtractor:
         for page in pages_to_scan:
             if page < 0 or page >= doc.page_count:
                 continue
-            page_dict = doc[page].get_text("dict")
             title_hit = False
             has_guide_marker = False
             has_rr_related_marker = False
             weighted_luma_sum = 0.0
             weighted_chars = 0.0
-            for block in page_dict.get("blocks", []):
+            for block in printed_blocks(doc[page]):
                 for line in block.get("lines", []):
                     for span in line.get("spans", []):
                         text = str(span.get("text", "")).strip()

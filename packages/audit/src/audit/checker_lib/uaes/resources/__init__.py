@@ -7,6 +7,7 @@ documents its clauses read into one resource.
 from typing import Any
 
 from documents.pdf import GroupingMode, GroupingSpec, OutputSpec, PdfSpec, StitchMode, StitchSpec
+from openpyxl.xml.constants import MAX_COLUMN, MAX_ROW
 
 from audit.engine.rule_engine.contracts import RuleResource, RuleResourceModel, index_rule_resource
 
@@ -24,10 +25,8 @@ DATE_HEAD = r"日期|date"
 # A document version field (版本/Rev.) is not a revision column.
 VERSION_FIELD = r"版本|version"
 
-# Correctness first: search headers and scan rows over the whole used sheet, never a small
-# window. A sheet formatted to its last row reports a near-infinite used range, so cap at 10,000.
-WHOLE_SHEET_ROWS = 10_000
-WHOLE_SHEET_COLS = 10_000
+WHOLE_SHEET_ROWS = MAX_ROW
+WHOLE_SHEET_COLS = MAX_COLUMN
 
 # Layouts every document can fall back to, after its own: one table over all pages,
 # then each page on its own (the basic reading).

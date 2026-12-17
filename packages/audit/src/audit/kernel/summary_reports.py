@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import fitz
+from documents.files.printed import printed_text
 from documents.original import Original
 from documents.table.address import ref
 from openpyxl.utils.cell import coordinate_to_tuple
@@ -516,8 +517,7 @@ def report_values(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFie
         values = workbook_field_facts(report, DPVR_SAMPLE_FIELDS) or pdf_field_values(report, DPVR_SAMPLE_FIELDS)
         entries.extend((f"sample:{i}", f) for i, f in enumerate(values, 1) if not f.source or f.source.location_key not in numbered)
     if not entries:
-        searched = ReadScope(total=1, checked=1, searched_sources=(carrier.file_scope(),))
-        entries.append((role, MissingSlot(searched)))
+        entries.append((role, report.obscured_field(role) or MissingSlot(ReadScope(total=1, checked=1, searched_sources=(carrier.file_scope(),)))))
     return SelectedFields(tuple(entries))
 
 
@@ -537,7 +537,7 @@ def dpvr_phase_pictures(report: Original | CarrierWorkbook) -> SearchFacts:
                 if page_scanned(page):
                     unread.append(source)
                     continue
-                for phase in phase_keys(page.get_text("text")):
+                for phase in phase_keys(printed_text(page)):
                     hits.setdefault(phase, SearchHit((source,), f"{DPVR_PHASE_NAMES[phase]}文字和图片在同一页"))
     else:
         for sheet in sheet_cells(report):

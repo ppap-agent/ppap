@@ -9,10 +9,12 @@ from pathlib import Path
 
 import fitz
 from documents.excel import load_excel_workbook
+from documents.files.printed import printed_text
 from docx import Document
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.contracts import GroupContextInput
+from audit.tools.compare import split_part_level
 
 _TEXT_LABEL = r"客户零件号|零件号|Part\s+Number|Part\s+No\."
 _EXCEL_LABEL = rf"零件号/最新更改水平|Part\s+No/零件号|零件号\s*Part\s+Number|零件编号|产品件号|物料编号|{_TEXT_LABEL}"
@@ -57,10 +59,15 @@ def part_consensus_key(value: str, *, case_sensitive: bool = False) -> str:
     return compact if case_sensitive else compact.casefold()
 
 
-def _field_keys(value: object, *, case_sensitive: bool = False) -> set[str]:
+def _field_keys(value: object, *, case_sensitive: bool = False, with_level: bool = False) -> set[str]:
     text = unicodedata.normalize("NFKC", str(value)).strip() if value is not None else ""
     if not text or _WORD_LABEL.fullmatch(text):
         return set()
+    if with_level and "/" in text:
+        pair = split_part_level(text)
+        if pair is None:
+            return set()
+        text = pair[0]
     keys = set()
     for group in re.split(r"[,;、|\r\n]+", text):
         raw_words = group.split()
@@ -93,26 +100,25 @@ def worksheet_part_keys(sheet: Worksheet, *, case_sensitive: bool = False) -> se
             area = next((area for area in sheet.merged_cells.ranges if cell.coordinate in area), None)
             right_limit = (area.max_col if area else cell.column) + 9
             value = field["value"]
+            with_level = "最新更改水平" in field["label"]
             if not value and detail:
-                part_columns.append(cell.column)
+                part_columns.append((cell.column, with_level))
                 continue
             if not value and index + 1 < len(cells) and (index + 1) not in field_indices and cells[index + 1].column <= right_limit:
                 value = str(cells[index + 1].value)
-            if "最新更改水平" in field["label"]:
-                value = unicodedata.normalize("NFKC", value).split("/", 1)[0]
-            if found := _field_keys(value, case_sensitive=case_sensitive):
+            if found := _field_keys(value, case_sensitive=case_sensitive, with_level=with_level):
                 keys.update(found)
-            elif not field["value"]:
+            elif not field["value"] and not (with_level and value):
                 below = area.max_row + 1 if area else cell.row + 1
                 if below <= last_row:
-                    keys.update(_field_keys(sheet.cell(below, cell.column).value, case_sensitive=case_sensitive))
+                    keys.update(_field_keys(sheet.cell(below, cell.column).value, case_sensitive=case_sensitive, with_level=with_level))
         if detail:
             if not keys:
-                for column in part_columns:
+                for column, with_level in part_columns:
                     for number in range(row[0].row + 1, last_row + 1):
                         value = sheet.cell(number, column).value
                         if value is not None and not _EXCEL_FIELD.fullmatch(unicodedata.normalize("NFKC", str(value)).strip()):
-                            keys.update(_field_keys(value, case_sensitive=case_sensitive))
+                            keys.update(_field_keys(value, case_sensitive=case_sensitive, with_level=with_level))
                         if len(keys) > 1:
                             return keys
             break
@@ -143,7 +149,7 @@ def _pdf_keys(path: str, *, case_sensitive: bool) -> set[str]:
     with fitz.open(path) as pdf:
         if pdf.needs_pass or not 1 <= pdf.page_count <= 40:
             return set()
-        return {part_consensus_key(match[1], case_sensitive=case_sensitive) for page in pdf for line in page.get_text().splitlines() if (match := _PDF_FIELD.fullmatch(line))}
+        return {part_consensus_key(match[1], case_sensitive=case_sensitive) for page in pdf for line in printed_text(page).splitlines() if (match := _PDF_FIELD.fullmatch(line))}
 
 
 @lru_cache(maxsize=1024)

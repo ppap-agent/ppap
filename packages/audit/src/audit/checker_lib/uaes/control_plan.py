@@ -15,9 +15,11 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple
 from xml.etree import ElementTree
 
+from documents.files.printed import printed_text
 from documents.original import Original
 from documents.table.reader import EvidenceBudget, TableReader
 
+from audit.checker_lib.uaes.control_plan_rules import CHARACTERISTIC_FIELDS
 from audit.checker_lib.uaes.diagnostic_sites import cell_site, checked_text_range, examined_range, sites
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts, header_label, labelled_number, other_project, parts_in
@@ -26,10 +28,11 @@ from audit.checker_lib.uaes.resources import combine, drawing_for_materials, flo
 from audit.checker_lib.uaes.resources import control_plan as resources
 from audit.checker_lib.uaes.table_read import TableRead
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
-from audit.checker_lib.uaes.visual import DrawnDimension, dimension_text, read_dimension, shown_number, transcribe_field
+from audit.checker_lib.uaes.visual import dimension_text, read_dimension, shown_number, transcribe_field
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
-from audit.engine.rule_engine import ReadAbort, RuleContext, Section, Sheet, Table
-from audit.engine.rule_engine.context import ResolvedColumn, unable
+from audit.engine.rule_engine import Cell, ReadAbort, Row, RuleContext, Section, Sheet, Table
+from audit.engine.rule_engine.context import ResolvedColumn, ResolvedSection, unable
+from audit.engine.rule_engine.resolver import normalize_label_text
 from audit.models import ModelObservation, PdfCell, PdfPage
 from audit.proofs import RelationCriterion, UnreadGap, ValueComparison
 from audit.tools.audit_ir import Read
@@ -37,8 +40,9 @@ from audit.tools.batch import candidate_files, original_name, related_files, ver
 from audit.tools.compare import compact, part_number_in_excerpt, same_unique
 from audit.tools.part_consensus import has_batch_part_consensus
 from audit.tools.read import evidence_source
-from audit.tools.scan_transcription import TRANSCRIBED, UNREADABLE, TranscribedPage, compare
-from audit.tools.text import read_facts
+from audit.tools.row_fields import header_rows
+from audit.tools.scan_transcription import TRANSCRIBED, UNREADABLE, TranscribedPage
+from audit.tools.text import TextReadError, read_facts
 from audit.tools.visual import VisualReading, read_visual_fields
 
 _PFD, _PFMEA, _PGQP1 = "过程流程图", "潜在过程失效模式及后果分析", "E12"
@@ -52,6 +56,8 @@ PART_IDENTITY = {label: RelationCriterion(left_role="控制计划", right_role=l
 
 
 _PLACEHOLDERS = {"", "/", "-", "--", "—", "n/a", "na", "无", "none", "tbd", "待定"}
+TYPE_TEST = ("型式试验", "typetest")
+FULL_DIMENSION = re.compile(r"全尺寸|fulldimension(?:al)?")
 
 
 _MARKS = "■☑✓√✔□☐"
@@ -132,6 +138,55 @@ def _parts(value: str) -> set[str]:
         if _fold(token) not in _PLACEHOLDERS:
             parts.update(labelled_number(token) or token.split())
     return parts
+
+
+def _form_note(row: Row, cells: dict[int, str]) -> bool:
+    """A signature block or symbol key does not describe a characteristic."""
+    labels = set(cells.values())
+    op = row.columns["工序名称"].header_col
+    signatures = all(labels & group for group in ({"编制", "prepared", "prepared编制"}, {"审核", "checked", "checked审核"}, {"批准", "approved", "approved批准"}))
+    legend = (
+        cells.get(op) in {"备注", "remarks", "图例", "legend"}
+        and any(value.endswith(("特性符号", "符号说明", "图例", "legend")) for col, value in cells.items() if col != op)
+        and not any(row.value(k) for k in ("CP工序号", "CP特性编号", "CP规格公差", "CP控制方法") if k in row.columns)
+    )
+    return (signatures or legend) and not ("CP频率" in row.columns and row.value("CP频率"))
+
+
+@dataclass(frozen=True)
+class PlanHeading:
+    """A header and only the records before the next header on the same sheet."""
+
+    sheet: Sheet
+    top: int
+    start: int
+    stop: int
+    anchors: dict[str, int]
+    cells: dict[int, dict[int, str]]
+
+    def project(self, role: str, col: int) -> Iterator[PlanRow]:
+        """Bind a single field without requiring every unrelated column to be unique."""
+        sheet = self.sheet
+        section = Section(sheet.ctx, ResolvedSection(sheet.ws, "控制计划区", self.top))
+        positions = {**self.anchors, role: col}
+        columns = {name: ResolvedColumn(name, index, self.start) for name, index in positions.items()}
+        heading = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, self.start - 1, col)
+        for row in section.rows_from(columns, row_anchors=tuple(columns), allow_unresolved_anchors=True):
+            r = row.row_index
+            if r >= self.stop:
+                break
+            cells = self.cells.get(r, {})
+            if r < self.start or _form_note(row, cells):
+                continue
+            span = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, r, col)
+            if span and (span.min_row < self.start or (r == self.stop - 1 and span.min_col == 1 and span.max_col == sheet_extent(sheet)[1])):
+                continue
+            observed = row.observation(role)
+            value = "" if observed.value is None else str(observed.value).strip()
+            crosses = span and span.min_col != span.max_col and not (heading and heading.min_col <= span.min_col <= span.max_col <= heading.max_col)
+            if observed.state == "unresolved" or crosses or cells.get(self.anchors["工序名称"]) in {"备注", "remarks", "图例", "legend"}:
+                value = UNREADABLE
+            yield PlanRow(r, f"“{sheet.title}”第{r}行", "", {role: value}, sheet, positions)
 
 
 @dataclass
@@ -352,6 +407,7 @@ _EVERY = ("全检", "100%", "每件", "每个零件", "逐件")
 _COUNTS: dict[str, int | str] = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "十": 10, "十二": 12, "半": "0.5", "once": 1, "twice": 2, "two": 2}
 _NUMBER = r"(?:[0-9]+(?:\.[0-9]+)?|十二|[一二两三四五六十半]|once|twice|two)"
 _CALENDAR = r"(?:年(?!度)|季度?|个月|月|months?|years?|yr)"
+_SAMPLE_SIZE = re.compile(r"(\d+)(件|个(?!月|批|班|小时)|pcs|pc|只|块)")
 _MONTHS = re.compile(
     rf"(?P<count>{_NUMBER})次?(?:/每?|per)(?P<months>{_NUMBER})?(?P<unit>{_CALENDAR})"
     rf"|(?P<prefix>每隔?|every|each|/)(?P<length>{_NUMBER})?(?P<cycle>{_CALENDAR})(?:(?P<times>{_NUMBER})次)?"
@@ -372,8 +428,16 @@ def calendar_period(text: str, *, bare=False) -> Decimal | None:
         if not value:
             continue
         matches = list(_MONTHS.finditer(value))
-        if bare and (len(matches) != 1 or matches[0][0] != value):
-            return None
+        if bare:
+            if len(matches) != 1:
+                return None
+            match = matches[0]
+            if match[0] != value:
+                # A sample count beside an interval does not change the interval.
+                before, after = value[: match.start()], value[match.end() :]
+                quantity = _SAMPLE_SIZE.fullmatch(before.removesuffix("/") or after.removeprefix("/"))
+                if (before and after) or not quantity or not int(quantity[1]):
+                    return None
         if matches and re.search(r"不再|无需|免检|不要求|取消|停用|若|例如|示例|暂定|notrequired", value):
             return Decimal(0)
         for m in matches:
@@ -424,7 +488,7 @@ def _sampling(text):
     """(every piece, sample size, per cavity, hours between samples, other frequency unit) written in `text`."""
     folded = _fold(text)
     every = _asserted_term(text, _EVERY)
-    size = re.search(r"(\d+)(件|个(?!月|批|班|小时)|pcs|pc|只|块)", folded) or re.fullmatch(r"(\d+)", folded)
+    size = _SAMPLE_SIZE.search(folded) or re.fullmatch(r"(\d+)", folded)
     per_cavity = bool(size) and any(word in folded[size.end() : size.end() + 6] for word in ("/腔", "/cav", "每腔"))
     hours = None
     found = re.search(rf"({_NUMBER})次/({_NUMBER})?(?:h|小时)", folded)
@@ -520,9 +584,9 @@ def _read_rows(task, rows, instruction, model):
                 raise unable("不能把读取的事实对应到指定原行的完整文字。")
             i, k, _ = keys[f.source]
             output[i].append(f.model_copy(update={"source": k}))
-    except ReadAbort:
+    except ReadAbort as exc:
         # A failed read is frozen with these rows. Continue checking independent native evidence.
-        return [None] * len(rows)
+        return [exc.problem if isinstance(exc, TextReadError) else None] * len(rows)
     return [output[indices[tuple(row.items())]] for row in rows]
 
 
@@ -726,7 +790,7 @@ def _scanned_plan_headings(page: TranscribedPage, op_col: int, labels: frozenset
     if len(page.pair.grids) != 1:
         return ()
     (grid,) = page.pair.grids
-    ((_, first, rows),) = compare(*page.pair.readings)[0].tables
+    ((_, first, rows),) = page.visible.tables
     cells = (first, *rows)
     names = {_key(label) for label in PLAN_LAYOUT.columns["工序名称"].aliases}
     anchors = [(top, bottom) for top, left, bottom, right in grid.spans if left + 1 == right == op_col and _key(cells[top][left]) in names]
@@ -753,8 +817,7 @@ class PlanFacts(TableRead):
     def __init__(self, doc: Original, batch: GroupContextInput, facts: TableFacts) -> None:
         super().__init__(doc, batch, facts)
         self.part_places: list[Place] = []
-        self._drawn_dimensions: dict[bytes, DrawnDimension] = {}
-        self._pdf_dimensions: dict[tuple[str, int, tuple], tuple[str, str, str, str | None] | None] = {}
+        self._pdf_dimensions: dict[tuple[str, int, tuple], tuple[PdfPage, tuple[str, str, str, str | None] | None]] = {}
         self._pdf_pictures: dict[tuple[str, int], list] = {}
         self.peers: list[PartPair | PlanTableSearch | UnreadGap] = []
 
@@ -826,9 +889,11 @@ class PlanFacts(TableRead):
                     cells.append(source)
             return tuple(dict.fromkeys(cells))
 
+        feature_search = roles in (CHARACTERISTIC_FIELDS, (*CHARACTERISTIC_FIELDS, "工序名称"))
+
         def window(sheet, start, end, col):
             if require_readable:
-                return sites(checked_text_range(self, sheet, start, col, end, col))
+                return sites(checked_text_range(self, sheet, start, col, end, col, purpose="feature_search" if feature_search else "text"))
             return self.window(sheet, start, col, end, col)
 
         areas = []
@@ -895,6 +960,32 @@ class PlanFacts(TableRead):
                 columns[role] = ResolvedColumn(role, col, columns[neighbour].data_start_row)
         return columns
 
+    @staticmethod
+    def plan_headings(sheet: Sheet) -> Iterator[PlanHeading]:
+        """Locate each table from its anchors, including merged or bilingual header rows."""
+        spec = sheet.ctx.resource.sections["控制计划区"]
+        aliases = {name: tuple(map(normalize_label_text, sheet.ctx.resource.columns[name].aliases)) for name in spec.header_anchors}
+        height, width = sheet_extent(sheet)
+        cells: dict[int, dict[int, str]] = {}
+        for r, c in sheet.ctx.ops.iter_filled_cell_positions(sheet.ws, row_min=1, row_max=height, col_min=1, col_max=width):
+            cells.setdefault(r, {})[c] = compact(sheet.ws.cell(r, c).value)
+        for span in sheet.ws.merged_cells.ranges:
+            if value := cells.get(span.min_row, {}).get(span.min_col):
+                for row in range(span.min_row + 1, min(height, span.max_row) + 1):
+                    cells.setdefault(row, {})[span.min_col] = value
+        bands: list[tuple[int, int, dict[str, int]]] = []
+        grid = {(r, c): text for r, labels in cells.items() for c, text in labels.items()}
+        for row, anchors in header_rows(grid, aliases, require=spec.header_anchors, normalize=normalize_label_text):
+            spans = [span for col in anchors.values() if (span := sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, col))]
+            first = min([row, *(s.min_row for s in spans)])
+            last = max([row, *(s.max_row for s in spans)])
+            if bands and first <= bands[-1][1] + 1 and anchors == bands[-1][2]:
+                first = bands.pop()[0]
+            bands.append((first, last, anchors))
+        for index, (top, last, anchors) in enumerate(bands):
+            stop = bands[index + 1][0] if index + 1 < len(bands) else height + 1
+            yield PlanHeading(sheet, top, last + 1, stop, anchors, cells)
+
     def plan(self, ctx: RuleContext) -> list[PlanRow]:
         """Every characteristic row of the control plan; repeated page headers of a PDF are not rows."""
         rows: list[PlanRow] = []
@@ -922,6 +1013,9 @@ class PlanFacts(TableRead):
                     if footer and footer.min_row == footer.max_row and footer.max_col == width:
                         continue
                 cells = self._cells(sheet, row.row_index, width)
+                if _form_note(row, dict(cells)):
+                    repeated.add(row.row_index)
+                    continue
                 # A PDF page repeats the title block and column headings: each such row is one of the first page's.
                 if cells and any(cells <= block for block in header if block):
                     repeated.add(row.row_index)
@@ -949,16 +1043,19 @@ class PlanFacts(TableRead):
                 rows.append(PlanRow(row.row_index, where, operation, values, sheet, {name: column.header_col for name, column in columns.items()}, between, step))
             if printed:
                 self._join_operations(rows[first:], op, seam)
+        self.check_scan_coverage(rows)
+        return rows
+
+    def check_scan_coverage(self, rows: list[PlanRow]) -> None:
         # The selected sheets are a subset of the original. A scanned table with
         # an unresolved header can disappear before the row iterator even starts.
         if self.doc.file_version_id in self.facts._transcribed:
             manifest = self.facts._readable[self.doc.file_version_id][1]
-            tables = {page.page for page in manifest.transcribed if any(reading.tables for reading in page.pair.readings)}
+            tables = {page.page for page in manifest.transcribed if any(reading.tables for reading in page.readings)}
             covered = {self.facts.page_of(row.sheet.ws, row.row, row.columns["工序名称"]) for row in rows}
             if omitted := tables - covered:
                 pages = "、".join(map(str, sorted(omitted)))
                 self.facts.limitation += f"第{pages}页扫描表格未能绑定控制计划行，无法确认核对范围完整。"
-        return rows
 
     def _join_operations(self, rows: list[PlanRow], op: int, seam: dict[int, tuple[str, str]]) -> None:
         """Join an explicit parenthetical continuation only at a page boundary within one numbered operation."""
@@ -1075,7 +1172,7 @@ class PlanFacts(TableRead):
                 and part_number_in_excerpt(value, right.excerpt)
                 and has_batch_part_consensus(self.batch, own_version=self.doc.file_version_id, own_part=mine, peer_version=peer_version, peer_part=value, case_sensitive=True)
             ):
-                self.wrong_documents(label, mine, [(value, right)])
+                self.wrong_documents(label, mine, own, [(value, right)])
                 continue
             self.peers.append(PartPair(point_id, label, Read(mine, left), Read(value, right)))
 
@@ -1141,14 +1238,6 @@ class PlanFacts(TableRead):
                 anchors.extend((part, anchor) for anchor in self.anchor(where))
             return parts, anchors
 
-    @staticmethod
-    def pdf_text(item: Any) -> str:
-        import fitz
-
-        source = Path(str(item.file_url))
-        with fitz.open(str(source)) as document:
-            return "".join(page.get_text() for page in document)
-
     def plan_type(self, ctx: RuleContext) -> tuple[list[str], list[str], str, tuple[EvidenceSource, ...]]:
         """(checked options, options whose mark is unreadable, where): a form checkbox or marks written in a cell."""
         path = str(self.doc.path)
@@ -1207,7 +1296,7 @@ class PlanFacts(TableRead):
     @staticmethod
     def characteristic_rows(section):
         """Enumerate the important-list detail by its item, never by whether its requirement contains digits."""
-        return section.rows("特性项目", "特殊特性", optional=("公差规格", "对应工序", "特性等级"))
+        return pgqp1.characteristic_rows(section, optional=("公差规格", "对应工序", "特性等级"))
 
     @staticmethod
     def characteristic(row):
@@ -1321,7 +1410,7 @@ class PlanFacts(TableRead):
         """A complete search inside a submitted plan establishes a missing table."""
         key = f"missing-table:{version_of(item)}:PGQP1"
         sheets = [Sheet(self.scope, ws) for ws in self.scope.workbook.worksheets]
-        regions = [checked_text_range(self, sheet, 1, 1, *sheet_extent(sheet)) for sheet in sheets if sheet_extent(sheet) == (sheet.ws.max_row, sheet.ws.max_column)]
+        regions = [checked_text_range(self, sheet, 1, 1, *sheet_extent(sheet)) for sheet in sheets]
         searched = tuple(s for s in regions if s is not None)
         self.peers.append(PlanTableSearch(key, quote, len(sheets), searched))
 
@@ -1349,14 +1438,15 @@ class PlanFacts(TableRead):
         import fitz
 
         path = str(item.file_url)
-        clips = {(page, tuple(area)): area for page, area in places if (version_of(item), page, tuple(area)) not in self._pdf_dimensions}
+        version = version_of(item)
+        clips = {(page, tuple(area)): area for page, area in places if (version, page, tuple(area)) not in self._pdf_dimensions}
         if not clips:
             return
         with fitz.open(path) as pdf:
             for (page, bounds), area in clips.items():
-                fact = read_dimension(pdf[page - 1], area, self._drawn_dimensions)
+                fact, location = read_dimension(pdf[page - 1], area, version=version)
                 text = dimension_text(fact)
-                self._pdf_dimensions[(version_of(item), page, bounds)] = None if text is None else (text, _dimension_key(text), (fact.frame or "").strip(), fact.name)
+                self._pdf_dimensions[(version, page, bounds)] = location, None if text is None else (text, _dimension_key(text), (fact.frame or "").strip(), fact.name)
 
     def pictured(self, item, sheet, row, columns, *, locate=False):
         """[(dimension, key, frame, literal name)] of the pictures inside the cells `columns` of one converted PDF row, each read once.
@@ -1387,8 +1477,7 @@ class PlanFacts(TableRead):
                     out.append((page_number, area))
                     continue
                 self.prefetch(item, [(page_number, area)])
-                found = self._pdf_dimensions[(version, page_number, tuple(area))]
-                locator = {"kind": "pdf_region", "page": page_number, "bbox": [area.x0, area.y0, area.x1, area.y1], "engine": "ocr_llm", "fact": "drawn_dimension"}
+                locator, found = self._pdf_dimensions[(version, page_number, tuple(area))]
                 self.facts.reads.record(locator, found[0] if found else "未能辨认", version, visual=True)
                 out.append(found or ("", "", "", None))
         return out
@@ -1516,13 +1605,18 @@ class PlanFacts(TableRead):
             raise unable("同件号有多份F-NE-035，无法确定本轮适用版本。")
         return controls
 
-    def pgqp1_sampling(self, ctx, plan, *, optional=False):
+    def pgqp1_sampling(self, ctx, plan, unbound: list[tuple[EvidenceSource, ...]], *, optional=False):
         """(name, spec, place, sampling text) of each PGQP1 important characteristic: its process control cells."""
         items = []
         with self.reading(plan, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
-            for sheet, section in self.pg_sections(ctx, plan, "重要特性区", optional=optional):
+            for sheet, section in self.pg_sections(ctx, plan, "重要特性区", "U08特性标识区", optional=optional):
                 header = section.resolved.header_row
                 _height, width = sheet_extent(sheet)
+                if section.resolved.section_name == "U08特性标识区":
+                    # The marking and measurement roles alone do not identify a sampling frequency.
+                    roles = section.columns("U08特性项目", "U08特性标识", "U08测量方法")
+                    unbound.append(sites(*(cell_site(self, sheet, header, c.header_col) for c in roles.values())))
+                    continue
                 rows = list(self.characteristic_rows(section))
                 end = min(header + 2, rows[0].row_index - 1) if rows else header + 2
                 headers = [(c, _fold(c.value())) for c in sheet.scan_non_empty(row_min=max(1, header - 1), row_max=end, col_min=1, col_max=width)]
@@ -1556,50 +1650,61 @@ class PlanFacts(TableRead):
                         full = "100%检验；"
                     else:
                         full = f"100%检验栏：{mark}；"  # an unread interpretation is not an affirmative check
-                    other = str(sheet.cell(row.row_index, other_col).value() or "").strip() if other_col is not None else ""
+                    other_text = str(sheet.cell(row.row_index, other_col).value() or "").strip() if other_col is not None else ""
                     place = Place.of(f"第{row.row_index}行", sheet, row.row_index, row.columns["特性项目"].header_col)
                     operands = tuple(Place.of("", sheet, row.row_index, col) for col in (every_col, other_col) if col is not None)
                     key = "公差规格" if "公差规格" in row.columns else "特殊特性"
                     spec_place = Place.of("", sheet, row.row_index, row.columns[key].header_col)
-                    items.append((name, spec, place, spec_place, operands, full + other))
+                    items.append((name, spec, place, spec_place, operands, full + other_text))
         return items
 
     def _audit_rows(self, ctx, plan, *, required=True):
         """Bind project + description under the same product audit heading, not subsequent numbered sections."""
         rows = []
-        found_table = False
+        item_labels = set(map(compact, pgqp1_counterpart.PRODUCT_AUDIT_ITEM))
+        content_labels = set(map(compact, pgqp1_counterpart.PRODUCT_AUDIT_CONTENT))
         with self.reading(plan, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
             for sheet in Table(ctx).find_sheets("PGQP1"):
                 height, width = sheet_extent(sheet)
                 cells = sheet.scan_non_empty(row_min=1, row_max=height, col_min=1, col_max=width)
-
-                def heading(cell):
-                    text = re.sub(r"^\d+[.、]?", "", compact(cell.value()))
-                    return any(text.startswith(compact(t)) for t in pgqp1_counterpart.PRODUCT_AUDIT_TITLE)
-
-                titles = [c for c in cells if heading(c)]
-                for title in titles:
-                    start = title.row_index
-                    end = next((c.row_index for c in titles if c.row_index > start), height + 1)
-                    item_labels = {*map(compact, pgqp1_counterpart.PRODUCT_AUDIT_ITEM), "项目", "items"}
-                    content_labels = {*map(compact, pgqp1_counterpart.PRODUCT_AUDIT_CONTENT), "内容描述", "contentdescription", "contentdescription/内容描述"}
-                    head = next((c for c in cells if start < c.row_index < end and compact(c.value()) in item_labels), None)
-                    desc = next((c for c in cells if head and c.row_index == head.row_index and compact(c.value()) in content_labels), None)
-                    if head is None or desc is None:
+                lines: dict[int, list[Cell]] = {}
+                for cell in cells:
+                    lines.setdefault(cell.row_index, []).append(cell)
+                titles = {}
+                for r, line in lines.items():
+                    if len(line) != 1:
+                        continue
+                    text = compact(line[0].value())
+                    numbered = re.match(r"^\d+[.、](?=\D)", text)
+                    label = re.sub(r"^\d+[.、]?", "", text)
+                    usual = any(label.startswith(compact(t)) for t in pgqp1_counterpart.PRODUCT_AUDIT_TITLE)
+                    # A joint dimension/type-test title locates a table. It cannot classify an individual row.
+                    if usual or (numbered and FULL_DIMENSION.search(label) and any(t in label for t in TYPE_TEST)):
+                        titles[r] = True
+                    elif numbered:
+                        span = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, r, line[0].col_index)
+                        if span and span.max_col > span.min_col:
+                            titles[r] = False
+                for start, audit_heading in titles.items():
+                    if not audit_heading:
+                        continue
+                    end = next((r for r in titles if r > start), height + 1)
+                    headings = next((line for r, line in lines.items() if start < r < end and any(compact(c.value()) in item_labels for c in line)), [])
+                    items = [c for c in headings if compact(c.value()) in item_labels]
+                    descriptions = [c for c in headings if compact(c.value()) in content_labels]
+                    if len(items) != 1 or len(descriptions) != 1:
                         raise unable("PGQP1产品审核要求的项目、内容描述两列表头未能完整定位。")
+                    head, desc = items[0], descriptions[0]
                     columns = {"项目": head.col_index, "内容": desc.col_index}
-                    for c in cells:
-                        if c.row_index == head.row_index and _fold(c.value()) in {"频率", "频次", "周期", "检验频率", "检验周期", "执行周期", "frequency", "frequency/频率"}:
+                    for c in headings:
+                        if _fold(c.value()) in {"频率", "频次", "周期", "检验频率", "检验周期", "执行周期", "frequency", "frequency/频率"}:
                             if "周期" in columns:
                                 raise unable("PGQP1产品审核要求有多列周期，无法确定执行周期。")
                             columns["周期"] = c.col_index
-                    found_table = True
+                    self.cite(sheet, start, lines[start][0].col_index)
+                    for col in columns.values():
+                        self.cite(sheet, head.row_index, col)
                     for r in range(head.row_index + 1, end):
-                        title_cell = sheet.ws.cell(r, title.col_index)
-                        if re.match(r"^\s*\d+[.、]\s*[^\d]", str(title_cell.value or "")):
-                            span = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, r, title.col_index)
-                            if span and all(span.min_col <= c.col_index <= span.max_col for c in (head, desc)):
-                                break  # a new numbered heading spans both columns, not a numbered item
                         fields = {}
                         for key, c in columns.items():
                             merge = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, r, c)
@@ -1613,7 +1718,7 @@ class PlanFacts(TableRead):
                             row_place = Place.of(f"PGQP1「{sheet.title}」第{r}行", sheet, r, head.col_index if "项目" in fields else desc.col_index)
                             field_places = tuple(Place.of("", sheet, r, c) for key, c in columns.items() if key in fields)
                             rows.append((row_place, fields, field_places))
-        if required and (not found_table or not rows):
+        if required and not rows:
             raise unable("未取得PGQP1产品审核要求表的可读项目行，不能据此断言没有定义试验。")
         return rows
 
@@ -1787,12 +1892,10 @@ class PlanFacts(TableRead):
         seen = False
         records = []
         for ws in ctx.workbook.worksheets:
-            if ws.max_row * ws.max_column > 1_000_000:
-                return History("unread")
             sheet = Sheet(ctx, ws)
             title = any(token in _fold(ws.title) for token in _HISTORY)
             seen |= title
-            for index, row in enumerate(ws.iter_rows(), 1):
+            for index, row in sheet.written_rows():
                 labels = [_fold(cell.value) for cell in row]
                 title |= any(any(token in label for token in _HISTORY) for label in labels)
                 seen |= title
@@ -1863,22 +1966,16 @@ class PlanFacts(TableRead):
 
         path = str(item.file_url)
         data = {key: set() for key in _DRAWING_FIELDS}
-        self.pdf_text(item)  # verifies the frozen source bytes before direct page-local extraction
-        with fitz.open(path) as drawing:
-            text = drawing[0].get_text()
-        for line in text.splitlines():
-            for key, aliases in _DRAWING_FIELDS.items():
-                present, value = header_label(line, aliases)
-                if present and value:
-                    data[key].add(value)
-        if data["part"] and data["name"] and data["project"] and (data["review"] or data["issue"] or data["drawn"]):
-            with fitz.open(path) as drawing:
-                page = drawing[0]
-                rect = page.rect * page.derotation_matrix
-                self._drawing_witness(item, rect, data, visual=False)
-            return data
         with fitz.open(path) as drawing:
             page = drawing[0]
+            for line in printed_text(page).splitlines():
+                for key, aliases in _DRAWING_FIELDS.items():
+                    present, value = header_label(line, aliases)
+                    if present and value:
+                        data[key].add(value)
+            if data["part"] and data["name"] and data["project"] and (data["review"] or data["issue"] or data["drawn"]):
+                self._drawing_witness(item, page.rect * page.derotation_matrix, data, visual=False)
+                return data
             area = fitz.Rect(page.rect.x1 * 0.50, page.rect.y1 * 0.47, page.rect.x1, page.rect.y1)
             image = page.get_pixmap(dpi=min(230, int(2400 * 72 / area.width)), clip=area).tobytes("png")
             original_area = area * page.derotation_matrix
@@ -1939,39 +2036,39 @@ class PlanFacts(TableRead):
     def _drawing_identity_sites(self) -> dict[str, list[tuple[str, EvidenceSource]]]:
         return self.__dict__.setdefault("_drawing_identity_evidence", {})
 
-    def wrong_drawings(self, part: str, drawings: list[AuditInput]) -> None:
-        self.wrong_documents("图纸", part, (candidate for item in drawings for candidate in self._drawing_identity_sites().get(version_of(item), ())))
+    def wrong_drawings(self, part: str, part_sources: tuple[EvidenceSource, ...], drawings: list[AuditInput]) -> None:
+        self.wrong_documents("图纸", part, part_sources, (candidate for item in drawings for candidate in self._drawing_identity_sites().get(version_of(item), ())))
 
-    def drawing_inventory(self, ctx, *, columns):
+    def drawing_inventory(self, ctx, *, columns, required=True):
         """One same-part independent drawing with an explicitly complete native inventory; a drawing of this round is of
         the same project unless both write different projects (identity.other_project)."""
         candidates = candidate_files(self.batch, self.target.audit_id, ("图纸", "drawing"), customer="UAES")
         if not candidates.items:
-            self.need("图纸")
+            if required:
+                self.need("图纸")
             return False, "同批次未提交图纸独立文件。", []
         workbook_headers = [(sheet, self.section(sheet, "控制计划区").resolved.header_row - 1) for sheet in self.plan_sheets(ctx)]
-        ids = [
-            {v for sheet, end in workbook_headers for v, _ in self._fields(sheet, aliases, stop=end) if _fold(v) not in _PLACEHOLDERS}
-            for aliases in (dict(resources.INDEPENDENT_HEADER_FIELDS)["零件号"], resources.PROJECT_LABELS)
-        ]
-        projects = ids[1]
-        identities = {item.audit_id: self.drawing_identity(ctx, item) for item in candidates.items} if len(ids[0]) == 1 else {}
-        if identities:
-            # Part numbers compare as written, only layout spaces removed: a drawing of another number is another part's.
-            mine = next(iter(ids[0]))
-            drawings = [item for item in candidates.items if identities[item.audit_id][0] != "parts_list"]
-            lists = "（已排除零件清单" + "、".join(f"“{original_name(item)}”" for item in candidates.items if item not in drawings) + "）" if len(drawings) < len(candidates.items) else ""
-            if not drawings:
-                self.need("图纸", part=mine)
-                return False, f"同批次未提交图纸独立文件{lists}。", []
-            if all(identities[item.audit_id][0] == "drawing" and "".join(mine.split()) not in identities[item.audit_id][1] for item in drawings):
-                others = [(original_name(item), sorted(identities[item.audit_id][1]), identities[item.audit_id][2]) for item in drawings]
-                self.wrong_drawings(mine, drawings)
-                listed = "、".join(f"“{title}”（{field}{'、'.join(parts)}）" for title, parts, field in others)
-                return False, f"同批次没有物料编号“{mine}”的图纸独立文件：同批图纸{listed}与控制计划物料编号不同{lists}，请提交本零件的图纸。", []
-        if len(ids[0]) != 1:
+        part_labels = dict(resources.INDEPENDENT_HEADER_FIELDS)["零件号"]
+        part_fields = [(v, place) for sheet, end in workbook_headers for v, place in self._fields(sheet, part_labels, stop=end) if _fold(v) not in _PLACEHOLDERS]
+        if len({v for v, _ in part_fields}) != 1:
             raise unable("控制计划物料编号未能唯一确定，不能核对图纸特性。")
-        part = next(iter(ids[0]))
+        part = part_fields[0][0]
+        projects = {v for sheet, end in workbook_headers for v, _ in self._fields(sheet, resources.PROJECT_LABELS, stop=end) if _fold(v) not in _PLACEHOLDERS}
+        identities = {item.audit_id: self.drawing_identity(ctx, item) for item in candidates.items}
+        # Only layout spaces are ignored when comparing part numbers.
+        drawings = [item for item in candidates.items if identities[item.audit_id][0] != "parts_list"]
+        lists = "（已排除零件清单" + "、".join(f"“{original_name(item)}”" for item in candidates.items if item not in drawings) + "）" if len(drawings) < len(candidates.items) else ""
+        if not drawings:
+            if required:
+                self.need("图纸", part=part)
+            return False, f"同批次未提交图纸独立文件{lists}。", []
+        if all(identities[item.audit_id][0] == "drawing" and "".join(part.split()) not in identities[item.audit_id][1] for item in drawings):
+            others = [(original_name(item), sorted(identities[item.audit_id][1]), identities[item.audit_id][2]) for item in drawings]
+            if required:
+                own = tuple(source for _, place in part_fields for source in self.anchor(place))
+                self.wrong_drawings(part, own, drawings)
+            listed = "、".join(f"“{title}”（{field}{'、'.join(parts)}）" for title, parts, field in others)
+            return False, f"同批次没有物料编号“{part}”的图纸独立文件：同批图纸{listed}与控制计划物料编号不同{lists}，请提交本零件的图纸。", []
         unresolved, matched = [], []
         for item in candidates.items:
             if identities.get(item.audit_id, ("",))[0] == "parts_list":
@@ -2011,7 +2108,8 @@ class PlanFacts(TableRead):
             return True, matched[0][0], matched[0][1]
         if matched or unresolved:
             raise unable("无法唯一读取同物料图纸的全部特殊特性：" + "；".join(unresolved[:3] or ["同批存在多份图纸明细，版本未能唯一核对"]) + "。")
-        self.need("图纸", part=part)
+        if required:
+            self.need("图纸", part=part)
         return False, f"同批次未提交同项目、物料号“{part}”的图纸独立文件。", []
 
     def _has_sheet_heading(self, sheet, titles):
@@ -2019,10 +2117,7 @@ class PlanFacts(TableRead):
         # Only a stand-alone top heading qualifies; never treat a detail row or note as a completeness declaration.
         if _fold(sheet.title) in titles:
             return True
-        rows, width = sheet_extent(sheet)
-        if (rows, width) != (sheet.ws.max_row, sheet.ws.max_column) or rows * width > 1_000_000:
-            return False
-        for row in sheet.ws.iter_rows():
+        for _, row in sheet.written_rows():
             filled = [cell for cell in row if _fold(cell.value)]
             if filled:
                 if len(filled) != 1 or _fold(filled[0].value) not in titles:
@@ -2032,21 +2127,16 @@ class PlanFacts(TableRead):
         return False
 
     def _structured_features(self, sheet, mandatory):
-        rows, width = sheet_extent(sheet)
-        if (rows, width) != (sheet.ws.max_row, sheet.ws.max_column) or rows * width > 1_000_000:
-            return None
-        columns = {}
-        seen_at = 0
-        for index, row in enumerate(sheet.ws.iter_rows(min_row=1, max_row=rows, max_col=width), 1):
+        rows = sheet.written_rows()
+        for _, row in rows:
             candidates = {key: [cell.column for cell in row if _fold(cell.value) in synonyms] for key, synonyms in _DRAWING_TABLE_COLUMNS.items()}
             if all(len(candidates[key]) == 1 for key in mandatory):
                 columns = {key: positions[0] for key, positions in candidates.items() if len(positions) == 1}
-                seen_at = index
                 break
-        if not seen_at:
+        else:
             return None
         read, declared_empty = [], False
-        for index in range(seen_at + 1, rows + 1):
+        for index, _ in rows:
             cells = {key: sheet.ws.cell(index, col) for key, col in columns.items()}
             text = {key: str(cell.value).strip() if cell.value is not None else "" for key, cell in cells.items()}
             if not any(text.values()):

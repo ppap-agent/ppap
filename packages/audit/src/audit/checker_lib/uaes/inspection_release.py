@@ -12,8 +12,9 @@ from documents.original import Original
 from audit.engine.checkers.text_evidence import native_fragments
 from audit.engine.rule_engine import ReadAbort
 from audit.models import ExcelCell, Locator, ModelObservation, PdfBlock, WordCell, WordParagraph
+from audit.proofs import ReadFailure
 from audit.tools.batch import version_of
-from audit.tools.text import read_facts
+from audit.tools.text import TextReadError, read_facts
 
 
 class _Field(ModelObservation):
@@ -66,7 +67,7 @@ def _record(location: Locator) -> tuple[str | int, str | int] | None:
     return None
 
 
-def _read_release(doc: Original, instructions: str, witness) -> list[_Decision]:
+def _read_release(doc: Original, instructions: str, witness) -> list[_Decision] | ReadFailure:
     fragments = native_fragments(doc)
     if not fragments:
         return []
@@ -74,6 +75,8 @@ def _read_release(doc: Original, instructions: str, witness) -> list[_Decision]:
     sources = {key: fragments[loc] for key, loc in locations.items()}
     try:
         result = read_facts("uaes_ir_release", sources=sources, instructions=instructions, result=_Decisions)
+    except TextReadError as exc:
+        return exc.problem
     except ReadAbort as exc:
         if exc.status != "UNABLE":
             raise
@@ -102,7 +105,7 @@ def _read_release(doc: Original, instructions: str, witness) -> list[_Decision]:
     return result.decisions
 
 
-def read_releases(witness, items, *, item_role="尺寸项号"):
+def read_releases(witness, items, *, item_role="尺寸项号") -> dict[str, list[_Decision] | ReadFailure]:
     """Read each original independently and never commit a partially validated release."""
     instructions = _INSTRUCTIONS if item_role == "尺寸项号" else _INSTRUCTIONS.replace("尺寸超差项", "不合格项目").replace("尺寸项号", item_role).replace("实测偏差", "不合格项目")
     grouped = {}

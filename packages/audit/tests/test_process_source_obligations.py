@@ -211,6 +211,91 @@ def test_pdf_history_distinguishes_a_signed_revision_from_an_unread_citation(tmp
         assert {x.point_id for x in incomplete.proof_points()} == both
 
 
+@pytest.mark.parametrize(
+    ("last", "missing"),
+    [
+        ("clear", {"lesson-citation:input", "revision-record:history"}),
+        ("form_header", {"lesson-citation:input", "revision-record:history"}),
+        ("other_form", {"lesson-citation:input"}),
+        ("revision", {"lesson-citation:input"}),
+        ("outside", {"revision-record:history"}),
+        ("unread", set()),
+        ("wrong_panel", set()),
+    ],
+)
+def test_scanned_history_requires_every_panel_and_the_page_margins(tmp_path, last, missing):
+    from types import SimpleNamespace
+
+    from audit.engine.runtime import bind_runtime
+    from audit.tools import scan_transcription as scan
+    from documents.conversion import convert_pdf_to_excel_auto
+
+    path, copy = tmp_path / "history.pdf", tmp_path / "readable.pdf"
+    pairs = {}
+    with fitz.open() as pdf, fitz.open() as sheets:
+        for number, rotation in enumerate((0, 180), 1):
+            page = pdf.new_page(width=450, height=500)
+            page.set_rotation(rotation)
+            tables = []
+            for top, word in [(0, "ALPHA"), (260, "BRAVO")]:
+                panel = sheets.new_page(width=450, height=240)
+                for x in range(25, 426, 50):
+                    panel.draw_line((x, 20), (x, 220))
+                for y in range(20, 221, 40):
+                    panel.draw_line((25, y), (425, y))
+                panel.insert_text((32, 42), "RPN")
+                panel.insert_text((32, 83), word)
+                if number == 2 and top:
+                    if last in {"revision", "form_header", "other_form"}:
+                        panel.insert_text((32, 235 if last == "revision" else 14), "Revision B")
+                    if last == "outside":
+                        panel.insert_text((16, 200), "Lessons learned", rotate=90)
+                page.insert_image((0, top, 450, top + 240), stream=panel.get_pixmap(dpi=150).tobytes("png"))
+                blank = [""] * 8
+                tables.append(dict(title=None, columns=blank, rows=[["RPN", *blank[1:]], [word, *blank[1:]], blank, blank, blank, [None, *blank[1:]]]))
+            grids = scan._page_grids(page, rotation, scan._render(pdf, number - 1, 150, rotation))
+            reading = dict(title=None, header=[], tables=tables)
+            pairs[number] = scan.ScanPair(rotation=rotation, dpis=(150, 200), readings=(reading, reading), grids=grids)
+        pdf.save(path)
+        manifest = scan._draw_scans(pdf, copy, pairs, {}, {})
+
+    def view(*, response_schema, **_):
+        if "fields" in response_schema["schema"]["properties"]:
+            placement = "history" if last == "revision" else "form_header"
+            return dict(fields=[dict(placement=placement, label="Revision", value="C" if last == "other_form" else "B")])
+        area = dict(case_notes=[], revision_entries=[], unclear=[])
+        panels = [dict(area, panel=i, anchor=word) for i, word in enumerate(("ALPHA", "BRAVO"), 1)]
+        if next(pages) == 2:
+            if last == "wrong_panel":
+                panels[1]["anchor"] = "ALPHA"
+            if last == "unread":
+                panels.pop()
+            if last in {"revision", "form_header", "other_form"}:
+                panels[1]["revision_entries"] = ["Revision B"]
+            if last == "outside":
+                area["case_notes"] = ["Lessons learned"]
+        return dict(panels=panels, outside=area)
+
+    pages = iter((1, 2))
+    clause = require_citation_and_record
+    group = GroupContextInput()
+    runtime = SimpleNamespace(readable_pdf=lambda _: (str(copy), manifest), convert_pdf_to_excel=convert_pdf_to_excel_auto, read_ocr_visual_facts=view)
+    with bind_runtime(runtime):
+        prior = checked(clause, path).proof
+        assert prior.status == "UNABLE"
+        proof = inspect_original(clause.obligations, Original(path.name, path), group, preset_clause_text("UAES", clause.identifier), prior)
+    if proof:
+        verified = verify(clause, proof, path, group)
+        assert verified.ok, verified.errors
+    effective = proof or prior
+    assert effective.status == ("NG" if missing else "UNABLE")
+    defects = [out.defect for out in effective.outcomes if out.kind == "violated"]
+    assert {d.point_id for d in defects} == missing
+    assert {out.gap.point_id for out in effective.outcomes if out.kind == "undetermined"} == {"lesson-citation:input", "revision-record:history"} - missing
+    for defect in defects:
+        assert {s.locator.page for s in defect.sources} == {1, 2}
+
+
 @pytest.mark.parametrize("anchor", ["C3", "C9"])
 def test_deep_citation_absence_requires_the_whole_drawing_and_all_appendices(tmp_path, anchor):
     path = pictured_pfmea(tmp_path, anchor)
@@ -503,6 +588,125 @@ def test_symbol_meaning_is_from_this_list_only(tmp_path, definition, sign, expec
         assert any(s.excerpt and definition in s.excerpt and s.file_version_id == "counterpart-native" for s in result.evidence.sources)
 
 
+@pytest.mark.parametrize(("second", "mark", "expected"), [("过程特殊特性", "CC", "PASS"), ("过程特殊特性", "SC", "NG"), ("产品特殊特性", "CC", "NG")])
+def test_each_feature_band_owns_its_specification_and_symbol(tmp_path, second, mark, expected):
+    pf = write_book(tmp_path / "study.xlsx", ("PFMEA", [PART, ANALYSIS, ["椭圆度", "3±1", "变形", "定位", 5, 4, 6, "SC"], ["装配", "8±2", "开裂", "压力", 5, 4, 6, "CC"]]))
+    header = ["产品特殊特性", "特性值", "特殊特性符号", second, "特性值", "特殊特性符号"]
+    scl = write_book(tmp_path / "list.xlsx", ("特殊特性清单", [PART, header, ["椭圆度", "3±1", "SC", "压力", "8±2", mark]]))
+    result = checked(cover_by_identity_and_keys, pf, batch("T12", scl))
+    assert result.status == expected, result.suggestions
+    if expected == "NG":
+        (issue,) = [p.defect for p in result.proof.outcomes if p.kind == "violated"]
+        cells = {s.locator.cell for s in issue.sources if s.file_version_id == "counterpart-native"}
+        assert {"D3", "E3"} <= cells and not cells & {"A3", "B3", "C3"}
+        if mark == "SC":
+            assert "F3" in cells
+
+
+@pytest.mark.parametrize("separate_marks", [False, True])
+def test_merged_characteristics_count_once_unless_subrows_have_their_own_marks(tmp_path, separate_marks):
+    pf = write_book(tmp_path / "study.xlsx", ("PFMEA", [PART, ANALYSIS, ["椭圆度", "3±1", "变形", "定位", 5, 4, 6, "CC"]]))
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "特殊特性清单"
+    sheet.append(PART)
+    sheet.append(["特殊特性名称", "特性值", "特殊特性符号", "过程特殊特性", "特殊特性符号"])
+    sheet.append(["椭圆度", "3±1", "CC", "见操作指导书"])
+    sheet.append([None, None, "SC" if separate_marks else None])
+    for column in ("A", "B", "D") if separate_marks else ("A", "B", "C", "D"):
+        sheet.merge_cells(f"{column}3:{column}4")
+    scl = tmp_path / "list.xlsx"
+    book.save(scl)
+    book.close()
+    result = checked(cover_by_identity_and_keys, pf, batch("T12", scl))
+    assert result.status == ("NG" if separate_marks else "UNABLE"), result.suggestions
+    (gap,) = [p.gap for p in result.proof.outcomes if p.kind == "undetermined"]
+    assert "第3行" in gap.reason
+    assert "D3" in {s.locator.cell for s in gap.sources if s.file_version_id == "counterpart-native"}
+    if separate_marks:
+        (issue,) = [p.defect for p in result.proof.outcomes if p.kind == "violated"]
+        assert {"A3", "B3", "C4"} <= {s.locator.cell for s in issue.sources if s.file_version_id == "counterpart-native"}
+
+
+@pytest.mark.parametrize("bottom_heading", [False, True])
+def test_dated_revision_block_is_not_a_feature_or_its_symbol_legend(tmp_path, bottom_heading):
+    pf = write_book(tmp_path / "study.xlsx", ("PFMEA", [PART, ANALYSIS, ["椭圆度", "3±1", "变形", "定位", 5, 4, 6, "CC"]]))
+    history = [["修改内容", "日期", "版本号"], ["ZQ 表示重要特性，与 SC 等价", "2026/06/09", "A"]]
+    if bottom_heading:
+        history.reverse()
+    rows = [PART, ["图例：ZQ 表示关键特性，与 CC 等价"], ["特殊特性名称", "特性值", "特性类别"], ["椭圆度", "3±1", "ZQ"], [], *history]
+    result = checked(cover_by_identity_and_keys, pf, batch("T12", write_book(tmp_path / "list.xlsx", ("特殊特性清单", rows))))
+    assert result.status == "PASS", result.suggestions
+
+
+def test_parallel_revision_block_does_not_hide_an_independent_characteristic(tmp_path):
+    pf = write_book(tmp_path / "study.xlsx", ("PFMEA", [PART, ANALYSIS, ["椭圆度", "3±1", "变形", "定位", 5, 4, 6, "CC"]]))
+    rows = [
+        PART,
+        ["特殊特性名称", "特性值", "特性类别"],
+        ["椭圆度", "3±1", "CC", "修改内容", "日期", "版本号"],
+        ["圆柱度", "2±1", "SC", "调整标记", "2026/06/09", "A"],
+    ]
+    result = checked(cover_by_identity_and_keys, pf, batch("T12", write_book(tmp_path / "list.xlsx", ("特殊特性清单", rows))))
+    assert result.status == "NG", result.suggestions
+    (issue,) = [p.defect for p in result.proof.outcomes if p.kind == "violated"]
+    assert "圆柱度" in issue.observation
+
+
+def test_two_symbol_columns_without_separate_roles_cannot_select_a_matching_symbol(tmp_path):
+    pf = write_book(tmp_path / "study.xlsx", ("PFMEA", [PART, ANALYSIS, ["椭圆度", "3±1", "变形", "定位", 5, 4, 6, "CC"]]))
+    rows = [PART, ["特殊特性名称", "特性值", "特殊特性符号", "特殊特性符号"], ["椭圆度", "3±1", "CC", "SC"]]
+    result = checked(cover_by_identity_and_keys, pf, batch("T12", write_book(tmp_path / "list.xlsx", ("特殊特性清单", rows))))
+    assert result.status == "UNABLE", result.suggestions
+
+
+@pytest.mark.parametrize("plan", [False, True])
+@pytest.mark.parametrize(
+    ("analysed", "listed", "expected"),
+    [
+        ("压装\n深度", "压装\n直径", "NG"),
+        ("压装深度", "压装\n深度", "PASS"),
+        ("压装深度", "压装\n深度\nPress depth", "UNABLE"),
+        ("端面1", "端面2", "NG"),
+        ("12#孔径12", "15#孔径13", "NG"),
+        ("Disc", "Di", "NG"),
+        ("12#孔径2", "15#孔径", "PASS"),
+    ],
+)
+def test_feature_pair_requires_the_complete_name(tmp_path, plan, analysed, listed, expected):
+    pf = write_book(tmp_path / "study.xlsx", ("PFMEA", [PART, ANALYSIS, [analysed, "3±1", "变形", "定位", 5, 4, 6, "SC"]]))
+    if plan:
+        pg = write_book(tmp_path / "plan.xlsx", ("PGQP1", [PART, ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备", "公差"], [listed, "SC", "光学仪", "3±1"]]))
+        result = checked(cover_by_keys, pf, batch("E12", pg))
+    else:
+        scl = write_book(tmp_path / "list.xlsx", ("特殊特性清单", [PART, ["特殊特性名称", "特性值", "特殊特性符号"], [listed, "3±1", "SC"]]))
+        result = checked(cover_by_identity_and_keys, pf, batch("T12", scl))
+    assert result.status == expected, result.suggestions
+    if expected == "UNABLE":
+        (gap,) = [o.gap for o in result.proof.outcomes if o.kind == "undetermined"]
+        assert {(s.file_version_id, s.excerpt) for s in gap.sources} >= {(pf.name, analysed), ("counterpart-native", listed)}
+
+
+def test_marked_plan_row_without_a_name_cannot_disappear_behind_a_verified_pair(tmp_path):
+    pf = write_book(tmp_path / "study.xlsx", ("PFMEA", [PART, ANALYSIS, ["椭圆度", "3±1", "变形", "定位", 5, 4, 6, "SC"]]))
+    header = ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备", "公差"]
+    pg = write_book(tmp_path / "plan.xlsx", ("PGQP1", [PART, header, ["椭圆度", "SC", "光学仪", "3±1"], [None, "CC", "光学仪", "8±2"]]))
+    result = checked(cover_by_keys, pf, batch("E12", pg))
+    assert result.status == "UNABLE", result.suggestions
+    assert any(o.kind == "met" for o in result.proof.outcomes)
+    (gap,) = [o.gap for o in result.proof.outcomes if o.kind == "undetermined"]
+    assert {"A4", "B4"} <= {s.locator.cell for s in gap.sources if s.file_version_id == "counterpart-native"}
+
+
+@pytest.mark.parametrize(("written", "expected"), [("3±1", "PASS"), ("8±2", "NG"), ("SC", "UNABLE")])
+def test_plan_with_one_column_for_symbol_or_spec_still_needs_a_specification(tmp_path, written, expected):
+    pf = write_book(tmp_path / "study.xlsx", ("PFMEA", [PART, ANALYSIS, ["椭圆度", "3±1", "变形", "定位", 5, 4, 6, "SC"]]))
+    pg = write_book(tmp_path / "plan.xlsx", ("PGQP1", [PART, ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["椭圆度", written, "光学仪"]]))
+    result = checked(cover_by_keys, pf, batch("E12", pg))
+    assert result.status == expected, result.suggestions
+    assert {"A3", "B3"} <= {s.locator.cell for s in result.evidence.sources if s.file_version_id == "counterpart-native" and s.locator.kind == "xlsx_cell"}
+
+
 @pytest.mark.parametrize(("target_spec", "expected"), [("3±1", "PASS"), ("3±2", "NG")])
 def test_quality_plan_joins_name_and_spec_and_reads_its_class(tmp_path, target_spec, expected):
     pf = write_book(tmp_path / "study.xlsx", ("PFMEA", [PART, ANALYSIS, ["椭圆度", target_spec, "椭圆度", "夹持偏移", 5, 4, 6, "SC"]]))
@@ -527,7 +731,10 @@ def test_quality_plan_supply_defects_are_verified(tmp_path, submitted):
     if submitted:
         assert defect.part_number == "P-786"
         assert defect.found_part_number == "P-111"
-        assert defect.sources[0].excerpt == "零件号：P-111"
+        assert {(s.file_version_id, s.locator.cell, s.excerpt) for s in defect.sources} == {
+            (study.name, "B1", "P-786"),
+            ("counterpart-native", "A1", "零件号：P-111"),
+        }
 
 
 def test_an_absent_process_flow_is_not_applicable(tmp_path):
@@ -537,12 +744,35 @@ def test_an_absent_process_flow_is_not_applicable(tmp_path):
     assert result.proof.outcomes[0].kind == "not_applicable"
 
 
-@pytest.mark.parametrize(("desc", "expected"), [("转运", "PASS"), ("转运中同步热处理：固溶淬火", "NG")])
-def test_only_a_pure_move_is_exempt(tmp_path, desc, expected):
+@pytest.mark.parametrize(
+    ("desc", "expected"),
+    [
+        ("转运", "PASS"),
+        ("转运中同步热处理：固溶淬火", "NG"),
+        ("工序间暂存", "PASS"),
+        ("成品暂存入库", "NG"),
+        ("暂存中同步热处理：固溶淬火", "NG"),
+    ],
+)
+def test_only_pure_logistics_between_operations_is_exempt(tmp_path, desc, expected):
     pf = write_book(tmp_path / "study.xlsx", ("PFMEA", [["工序号", *ANALYSIS], ["10", "压接", "", "连接松脱", "夹持偏移", 5, 4, 6, "SC"]]))
     flow = write_book(tmp_path / "flow.xlsx", ("过程流程图", [["STP工序号", "运输", "过程描述\nProcess description"], ["10", None, "压接"], ["20", "○", desc]]))
     result = checked(cover_by_number_and_name, pf, batch("过程流程图", flow))
     assert result.status == expected, result.suggestions
+
+
+def test_each_unresolved_operation_keeps_its_own_original_position(tmp_path):
+    from audit.proofs import Undetermined
+
+    pf = write_book(tmp_path / "study.xlsx", ("PFMEA", [["工序号", *ANALYSIS], ["10", "压接", "", "连接松脱", "夹持偏移", 5, 4, 6, "SC"]]))
+    steps = [[str(i * 10), "○", f"转运到工位{i}"] for i in range(2, 8)]
+    flow = write_book(tmp_path / "flow.xlsx", ("过程流程图", [["STP工序号", "运输", "过程描述\nProcess description"], ["10", None, "压接"], *steps]))
+    result = checked(cover_by_number_and_name, pf, batch("过程流程图", flow))
+    assert result.status == "UNABLE"
+    gaps = [item.gap for item in result.proof.outcomes if isinstance(item, Undetermined)]
+    assert len({gap.point_id for gap in gaps}) == len(steps)
+    for row, (number, _, _) in enumerate(steps, 3):
+        assert any(number in gap.scope_label and any(getattr(src.locator, "cell", "") == f"C{row}" for src in gap.sources) for gap in gaps)
 
 
 @pytest.mark.parametrize(("symbol", "expected"), [(" SC", "PASS"), ("", "NG")])

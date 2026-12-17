@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
+from documents.files.printed import printed_table
 from documents.original import Original
 from openpyxl.utils.cell import coordinate_to_tuple
 
@@ -15,7 +16,7 @@ from audit.engine.rule_engine import ReadAbort
 from audit.models import ModelObservation
 from audit.tools.compare import compact
 from audit.tools.read import FormText
-from audit.tools.text import read_facts
+from audit.tools.text import TextReadError, read_facts
 
 BLOCKS = ("零件基础信息", "供应商基础信息", "包装设计的基本要求", "针对该零件包装的特殊要求", "包装方案信息", "包装材料清单")
 
@@ -56,7 +57,7 @@ def _pdf_revision_blocks(form: FormText, doc: Original) -> set[int]:
     with fitz.open(doc.path) as pdf:
         for page in pdf:
             for table in page.find_tables().tables:
-                head = (table.extract() or [[]])[0]
+                head = (printed_table(page, table) or [[]])[0]
                 if revision_head(line for cell in head if cell for line in cell.splitlines()):
                     boxes.setdefault(page.number + 1, []).append(fitz.Rect(table.bbox))
     if not boxes:
@@ -171,7 +172,7 @@ def read_body_blocks(reads: OriginalReads, records, missing):
             ),
         )
     except ReadAbort as exc:
-        if exc.status != "UNABLE":
+        if isinstance(exc, TextReadError) or exc.status != "UNABLE":
             raise
         return set(), False
     if result.coverage != "complete":
