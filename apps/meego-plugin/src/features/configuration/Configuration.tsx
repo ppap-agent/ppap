@@ -5,7 +5,7 @@ import { request as host } from '../../hosted/client';
 import { useVisiblePanel } from '../../shared/visible-panel';
 import { toast } from '../../shared/feedback';
 import { PpapError, refused, say } from '../../shared/ppap';
-import { edit, emptySettings, problem, same, sameInputs, sameScope, type Plan, type Scope, type Settings } from './settings';
+import { edit, emptySettings, problem, same, sameInputs, sameScope, type Plan, type SavedScope, type Scope, type Settings } from './settings';
 import { Choice, Destinations, Mappings } from './Mappings';
 import './style.css';
 
@@ -45,7 +45,7 @@ export default function Configuration() {
   const [busy, setBusy] = useState<Operation | null>('read');
   const [failure, setFailure] = useState('');
   const [notice, setNotice] = useState('');
-  const [confirmDisable, setConfirmDisable] = useState(false);
+  const [confirmDisable, setConfirmDisable] = useState<SavedScope | null>(null);
   const [final, setFinal] = useState(false);
   const latest = useRef(0);
   const writing = useRef(false);
@@ -54,7 +54,6 @@ export default function Configuration() {
   const node = scope?.kind === 'node' ? scope.node_id : undefined;
   const complete = scope?.kind === 'work_item' || !!node;
   const saved = plan?.settings && scope && sameScope(plan.settings.scope, scope) ? plan.settings : null;
-  const configured = (plan: Plan) => plan.configured_scopes.some(row => scope && sameScope(row.scope, scope));
   const incompatible = scope && plan?.configured_scopes.some(row => row.scope.kind !== scope.kind);
   const revision = saved?.revision ?? 0;
   const selected = draft ?? saved;
@@ -62,21 +61,24 @@ export default function Configuration() {
   const canDeliver = saved && draft && !issue && sameInputs(saved, draft);
 
   function change(next: Settings | null) {
-    setDeliver(false); setConfirmDisable(false); setDraft(next); setFailure(''); setNotice('');
+    setDeliver(false); setConfirmDisable(null); setDraft(next); setFailure(''); setNotice('');
   }
 
   async function run(next: Target, operation: Operation = 'read') {
     if (writing.current) return;
     const id = ++latest.current;
     writing.current = operation !== 'read';
-    setConfirmDisable(false); setFailure(''); setNotice(''); setBusy(operation);
+    setConfirmDisable(null); setFailure(''); setNotice(''); setBusy(operation);
     const command: Change = { operation };
+    // A removed node cannot be opened again. Its binding is still listed in the type overview.
+    const after = operation === 'disable' ? { work_item_type_key: next.work_item_type_key } : next;
     if (operation === 'save' && draft) {
       command.settings = edit(draft);
+      command.expected_revision = revision;
       if (canDeliver && deliver) command.confirm_delivery = true;
     }
     setDeliver(false);
-    if (operation === 'save' || operation === 'disable') command.expected_revision = revision;
+    if (operation === 'disable') command.expected_revision = confirmDisable?.revision;
     try {
       let result: Plan;
       let stale = false;
@@ -86,11 +88,10 @@ export default function Configuration() {
         stale = error instanceof PpapError && error.code === 'settings_changed';
         if (operation === 'read' || (refused(error) && !stale)) throw error;
         // Never replay a write after a lost receipt or a version conflict.
-        result = await request(next, { operation: 'read' });
+        result = await request(after, { operation: 'read' });
       }
       if (latest.current !== id) return;
-      // Disabling returns the type overview, even if the old node no longer exists.
-      setTarget(operation === 'disable' && !configured(result) ? { work_item_type_key: next.work_item_type_key } : next);
+      setTarget(after);
       setPlan(result);
       const current = result.settings && next.scope && sameScope(result.settings.scope, next.scope) ? result.settings : null;
       setDraft(null);
@@ -102,7 +103,7 @@ export default function Configuration() {
           else setNotice('当前生效的配置与提交内容不一致，已重新读取。请核对后再修改。');
         }
         if (operation === 'disable') {
-          if (!configured(result)) toast('success', '已停用');
+          if (!result.configured_scopes.some(row => next.scope && sameScope(row.scope, next.scope))) toast('success', '已停用');
           else setNotice('未确认停用，已重新读取当前配置。');
         }
       }
@@ -111,7 +112,7 @@ export default function Configuration() {
       const end = Boolean(closed(error)) || (error instanceof PpapError && error.code === 'space_switched');
       if (end || (error instanceof PpapError && [401, 403].includes(error.status))) { setPlan(null); setDraft(null); }
       if (operation !== 'read' && !refused(error)) {
-        setPlan(null); setTarget(next); setDraft(null);
+        setPlan(null); setTarget(after); setDraft(null);
         setNotice('未确认操作结果，请重新读取配置。');
       }
       setFailure(failureText(error)); setFinal(end);
@@ -127,8 +128,12 @@ export default function Configuration() {
   const readOnly = !draft;
   const chooseScope = (scope: Scope) => void run({ work_item_type_key: type, scope });
   const enabled = plan?.configured_scopes ?? [];
-  const otherNodes = enabled.filter(row => row.scope.kind === 'node' && row.scope.template_id === template && row.scope.node_id !== node);
   const nodeName = (id?: string) => plan?.nodes.find(n => n.key === id)?.name ?? id;
+  const otherNodes = enabled.filter(({ scope: s }) => s.kind === 'node' && s.template_id === template && s.node_id !== node && plan?.nodes.some(n => n.key === s.node_id));
+  const unavailable = scope?.kind === 'node' && !draft ? enabled.filter(({ scope: s }) => s.kind === 'node' && (template
+    ? s.template_id === template && !plan?.nodes.some(n => n.key === s.node_id)
+    : !plan?.templates.some(t => t.key === s.template_id))) : [];
+  const describe = (s: Scope) => s.kind === 'work_item' ? '此工作项类型' : `模板 ${s.template_id} · 节点 ${s.node_id}`;
   const reset = () => change(null);
   const props = plan && selected ? { plan, draft: selected, busy: locked, readOnly, change } : null;
   return <main ref={panel} className="ppap-page ppap-configuration">
@@ -182,6 +187,10 @@ export default function Configuration() {
               {nodeName(scope.node_id)} · {plan.customers.find(c => c.code === customer)?.name ?? customer}
             </Button>)}
         </div>}
+        {unavailable.map(row => <div key={describe(row.scope)} className="ppap-row">
+          <p>{describe(row.scope)} · 飞书当前未列出此{template ? '节点' : '模板'}</p>
+          <Button disabled={locked} theme="borderless" type="danger" onClick={() => setConfirmDisable(row)}>停用此绑定</Button>
+        </div>)}
         {draft && !!otherNodes.length && <p>同一附件栏只能在一个节点送审，其他节点可用它比对。每个节点须使用独立的结果字段。</p>}
         {draft && <p>保存后生效。切换范围或标准会清除未保存的修改。</p>}
       </section>
@@ -194,14 +203,13 @@ export default function Configuration() {
       {notice && <p role="status" className="configuration-warning">{notice}</p>}
       {failure && <p role="alert">{failure}</p>}
       {failure && !final && <Button disabled={locked} onClick={() => void run(target)}>重新读取</Button>}
-      {plan && selected && <>
-        {confirmDisable ? <>
-          <p className="configuration-warning">停用后，{node ? '「' + nodeName(node) + '」' : '此范围'}将不能发起新审核。</p>
+      {plan && (confirmDisable ? <>
+          <p className="configuration-warning">停用后，{confirmDisable === saved && node ? '「' + nodeName(node) + '」' : describe(confirmDisable.scope)}将不能发起新审核。</p>
           <div className="ppap-row">
-            <Button disabled={locked} type="tertiary" onClick={() => setConfirmDisable(false)}>取消</Button>
-            <Button disabled={locked} type="danger" theme="solid" onClick={() => void run(target, 'disable')}>确认停用</Button>
+            <Button disabled={locked} type="tertiary" onClick={() => setConfirmDisable(null)}>取消</Button>
+            <Button disabled={locked} type="danger" theme="solid" onClick={() => void run({ work_item_type_key: type, scope: confirmDisable.scope }, 'disable')}>确认停用</Button>
           </div>
-        </> : <>
+        </> : selected && <>
           {issue && <p role="status" className="configuration-warning">{issue}</p>}
           {canDeliver && <Checkbox checked={deliver} disabled={locked} onChange={event => setDeliver(!!event.target.checked)}>
             将此范围内各工作项最新有效的审核结果补写到所选字段
@@ -211,12 +219,11 @@ export default function Configuration() {
               <Button disabled={locked} type="tertiary" onClick={reset}>取消</Button>
               <Button loading={busy === 'save'} theme="solid" disabled={locked || !!issue || (!!saved && same(saved, draft) && !deliver)} onClick={() => void run(target, 'save')}>保存并启用</Button>
             </> : saved && <>
-              <Button loading={busy === 'disable'} disabled={locked} theme="borderless" type="danger" onClick={() => setConfirmDisable(true)}>停用</Button>
+              <Button loading={busy === 'disable'} disabled={locked} theme="borderless" type="danger" onClick={() => setConfirmDisable(saved)}>停用</Button>
               <Button disabled={locked} theme="solid" onClick={() => change(edit(saved))}>修改配置</Button>
             </>}
           </div>
-        </>}
-      </>}
+        </>)}
     </footer>
   </main>;
 }

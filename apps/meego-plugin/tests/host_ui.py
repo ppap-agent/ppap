@@ -1858,6 +1858,37 @@ def test_admin_selects_one_source_and_maps_outputs_before_enabling(browser, dist
         page.close()
 
 
+@pytest.mark.parametrize("missing", ["template", "node"])
+def test_an_unlisted_binding_can_be_disabled_without_opening_its_missing_form(browser, dist, missing):
+    page = host_page(browser, 560)
+    try:
+        case = Host(page, dist)
+        api = Configuration(sibling=True, lost="disable")
+        scope = NODE | {"node_id": "removed", "template_id": "retired" if missing == "template" else "mechanical"}
+        api.saved = {"scope": scope, "revision": 3, "customer": "uaes"}
+        case.handlers.append(api)
+        case.open("configuration")
+        pick(page, "工作项类型", "零件送审")
+        pick(page, "资料范围", "工作项")
+        ui(page).get_by_role("button", name=re.compile("已启用.*资料节点")).click()
+        if missing == "node":
+            pick(page, "流程模板", "机械件")
+            expect(ui(page).get_by_role("button", name=re.compile("试装确认"))).to_be_visible()
+        for action in ("取消", "确认停用"):
+            ui(page).get_by_role("button", name="停用此绑定").click()
+            expect(ui(page).get_by_text(re.compile(f"停用后.*{scope['template_id']}.*removed"))).to_be_visible()
+            case.fits()
+            assert not any(r["operation"] != "read" for r in api.requests)
+            ui(page).get_by_role("button", name=action, exact=True).click()
+        expect(ui(page).get_by_role("button", name="已启用 1 个资料节点", exact=True)).to_be_visible()
+        assert [(r["scope"], r["expected_revision"]) for r in api.requests if r["operation"] == "disable"] == [(scope, 3)]
+        assert api.requests[-1]["operation"] == "read" and "scope" not in api.requests[-1]
+        assert not any(r.get("scope") == scope and r["operation"] == "read" for r in api.requests)
+        case.checked()
+    finally:
+        page.close()
+
+
 def test_delivery_to_new_fields_needs_consent_for_the_exact_bindings(browser, dist):
     page = host_page(browser, 920)
     try:
