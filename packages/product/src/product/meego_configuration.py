@@ -29,7 +29,7 @@ def output_catalog(fields: Sequence[Mapping]) -> list[dict]:
             "options": [{"name": label, "key": value} for label, value in active_options(dict(field)).items()] if field["field_type_key"] == "select" else [],
         }
         for field in fields
-        if field.get("field_type_key") in ("select", "multi_text", "multi_file") and not field.get("is_obsoleted")
+        if field.get("field_type_key") in ("select", "multi_text") and not field.get("is_obsoleted")
     ]
 
 

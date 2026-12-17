@@ -25,7 +25,7 @@ class Reports:
     package: Pdf | None
     files: dict[str, Pdf]
     per_version: dict[str, dict]
-    pending: bool
+    package_pending: bool
     bundle_available: bool
 
 
@@ -54,7 +54,7 @@ def reports_for(latest: dict, materials: list[dict], package: dict, jobs: list[d
         return Pdf({**base, "report_id": job["report_id"], **scope}, job["artifact_id"], filename)
 
     package_pdf = ready(package, f"PPAP-{latest['number']}.pdf", scope="package")
-    pending = package["status"] in ("queued", "leased")
+    package_pending = package["status"] in ("queued", "leased")
     expected = {file["file_version_id"]: file for file in listed if file["report"].get("filename")}
     by_version = {job["version"]: job for job in jobs if job["kind"] == "report_pdf"}
     files = {}
@@ -68,12 +68,11 @@ def reports_for(latest: dict, materials: list[dict], package: dict, jobs: list[d
             entry.pop("report_state")
             entry["report_id"] = job["report_id"]
         elif job["status"] in ("queued", "leased"):
-            pending = True
             entry["report_state"] = "pending"
         else:
             entry["report_state"] = "failed"
     complete = bool(package_pdf and files) and expected.keys() == by_version.keys() and len(files) == len(expected)
-    return Reports(package_pdf, files, per_version, pending, complete)
+    return Reports(package_pdf, files, per_version, package_pending, complete)
 
 
 def download(store, principal, reports: Reports, report_id: str | None) -> Response | None:

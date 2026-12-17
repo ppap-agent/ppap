@@ -17,6 +17,7 @@ export type Round = {
 };
 
 export type SavedFile = {
+  source_key?: string;
   field_name: string;
   name: string;
   display_name?: string;
@@ -36,7 +37,7 @@ export type Summary = {
   materials: { entries?: SavedFile[]; count: number; references?: number; changed?: boolean | null } | null;
   submission: Submission | null;
   round: Round | null;
-  audit_conclusion?: '符合' | '不符合' | '待审核' | null;
+  audit_conclusion?: '符合' | '不符合' | '尚有未确定项' | null;
   /** Counts of frozen files used in the audit. */
   audited_count?: number | null;
   reference_count?: number | null;
@@ -64,8 +65,25 @@ export type ItemRow =
   | { kind: 'check'; number: string; location: string; check: string; category?: 'customer' | 'technical' }
   | { kind: 'item'; number: string; location: string; problem: string; fix: string; basis: string }
   | { kind: 'see_also'; number: string; target: string; target_document: string };
-export type ItemGroup = { field_name?: string; key: string; kind: 'file' | 'missing' | 'check'; document: string; file: string | null; count: number; rows: ItemRow[] };
+export type ItemGroup = { source_key?: string; field_name?: string; key: string; kind: 'file' | 'missing' | 'check'; document: string; file: string | null; count: number; rows: ItemRow[] };
 export type Opinion = Exclude<ItemRow, { kind: 'see_also' }>;
+
+export const groupId = (group: ItemGroup, index: number) => (group.kind === 'check' ? 'checks-' : 'fixes-') + index;
+
+/** Match only an identified original in this round. Names and display order are not identities. */
+export function fileLinks(groups: ItemGroup[], checks: ItemGroup[]) {
+  const links = new Map<string, { id: string; label: string }[]>();
+  for (const section of [groups, checks]) {
+    section.forEach((group, index) => {
+      if (!group.source_key || group.kind === 'missing') return;
+      const label = group.kind === 'check' ? `核对 ${group.count} 项` : group.count ? `整改 ${group.count} 处` : '关联意见';
+      const items = links.get(group.source_key) ?? [];
+      items.push({ id: groupId(group, index), label });
+      links.set(group.source_key, items);
+    });
+  }
+  return links;
+}
 
 /** Keep the target for each number, including consecutive numbers in the same document. */
 export function groupRows(group: ItemGroup) {
@@ -108,7 +126,7 @@ export type View = {
 };
 
 const again: Action = { label: REFRESH, primary: false, reload: true };
-const conclusionColors = { 符合: 'green', 不符合: 'red', 待审核: 'orange' } as const;
+const conclusionColors = { 符合: 'green', 不符合: 'red', 尚有未确定项: 'orange' } as const;
 
 /** 「约 5 分钟」 for the files, from the slower end of the measured time; empty without an estimate. */
 export function duration(estimate: Summary['estimate'], count: number): string {
@@ -152,12 +170,12 @@ function ratings(counts: Summary['file_counts']) {
     counts.passed ? `通过 ${counts.passed} 份` : '',
     counts.conditional ? `有条件通过 ${counts.conditional} 份` : '',
     counts.failed ? `不通过 ${counts.failed} 份` : '',
-    counts.pending ? `待审核 ${counts.pending} 份` : '',
+    counts.pending ? `待判断 ${counts.pending} 份` : '',
     counts.incomplete ? `未取得完整结果 ${counts.incomplete} 份` : '',
   ].filter(Boolean);
 }
 
-function auditStatus(summary: Summary): View {
+function auditStatus(summary: Summary, reports: Reports): View {
   const { submission, round, materials, block, audit_conclusion: conclusion, audited_count, reference_count, writeback } = summary;
   const code = block?.code ?? null;
   const count = materials?.count ?? 0;
@@ -193,7 +211,7 @@ function auditStatus(summary: Summary): View {
     const context = [partial ? '' : `第 ${round.number} 轮`, audited_count == null ? '' : `${partial ? '送审' : '已检查'} ${audited_count} 份文件`,
       reference_count ? `${reference_count} 份仅用于比对` : ''];
     const written = writeback === 'pending' ? '正在将结果写入飞书。' : writeback === 'failed' ? '结果未写入飞书，请联系空间管理员。' : '';
-    const report = !partial && summary.report_pending ? (summary.file_counts ? '正在生成报告。' : '正在生成整包报告。') : '';
+    const report = !partial && reports !== 'none' && summary.report_pending && !summary.report_available ? '正在生成整包报告。' : '';
     const detailsUnavailable = (fixes > 0 || missing > 0 || !!summary.pending || !!customer || !!technical) && summary.items_round !== round.id;
     const details = detailsUnavailable ? '暂时无法读取审核明细，请刷新。' : '';
     return describe(line('', {
@@ -225,7 +243,9 @@ function auditStatus(summary: Summary): View {
   return start ? line('', { action: start }) : quiet('当前资料还没有审核结果。');
 }
 
-export function view(summary: Summary, { unconfirmed = false } = {}): View {
+export type Reports = 'none' | 'package' | 'all';
+
+export function view(summary: Summary, { unconfirmed = false, reports = 'package' }: { unconfirmed?: boolean; reports?: Reports } = {}): View {
   // The host may have replaced a file while a previous conclusion or receipt is still on screen.
   if (summary.block?.code === 'audit_fields_unavailable') {
     return line(summary.block.message || '暂时读不到飞书项目，请稍后刷新。', { tone: 'warning', action: again });
@@ -237,7 +257,7 @@ export function view(summary: Summary, { unconfirmed = false } = {}): View {
     ? line('暂未确认提交结果。重试会先核对记录，查不到时才会再次提交。', {
         tone: 'warning', action: { label: '重试提交', primary: true },
       })
-    : auditStatus(summary);
+    : auditStatus(summary, reports);
   if (shown.action && !shown.action.reload) {
     const cost = summary.audit_points;
     const sameScope = shown.showItems && summary.audited_count === summary.materials?.count
@@ -250,9 +270,11 @@ export function view(summary: Summary, { unconfirmed = false } = {}): View {
 }
 
 /** Poll when work is still in progress. */
-export function moving(summary: Summary): boolean {
+export function moving(summary: Summary, reports: Reports = 'package'): boolean {
   const { submission, round, writeback, checking_materials, evidence_limited, voided } = summary;
   if (submission?.state === 'preparing' || (checking_materials && !voided)) return true;
   if (evidence_limited) return Boolean(voided && summary.block?.code === 'work_item_audit_in_progress');
-  return running(summary) || round?.settled === false || writeback === 'pending' || summary.report_pending === true;
+  return running(summary) || round?.settled === false || writeback === 'pending'
+    || (reports !== 'none' && !!summary.report_pending && !summary.report_available)
+    || (reports === 'all' && !!summary.materials?.entries?.some(file => file.report_state === 'pending'));
 }

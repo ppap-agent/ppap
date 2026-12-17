@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { duration, moving, groupRows, view } from '../src/features/ppap_node/status.ts';
+import { duration, moving, groupRows, fileLinks, view } from '../src/features/ppap_node/status.ts';
 
 const round = { id: 'r', number: 2, state: 'completed', outcome: 'complete', supplier_items: 3, missing_items: 0, settled: true };
 const submission = (state, extra = {}) => ({ request_id: 'q', state, reason: null, ...extra });
@@ -184,4 +184,49 @@ test('separate confirmed corrections and missing files from customer checks and 
   const old = view({ ...receipt, round: { ...receipt.round, missing_items: null }, customer_pending: undefined, technical_pending: undefined });
   assert.match(old.text, /整改意见 108 项.*核对项 620 项/);
   assert.doesNotMatch(old.text, /判断|裁决|需修改|补交/);
+});
+
+test('a finished round with open decisions is distinct from an audit in progress', () => {
+  const audited = summary({
+    round: { ...round, supplier_items: 0 }, items_round: 'r', audit_conclusion: '尚有未确定项',
+    customer_pending: 5, technical_pending: 0, pending: 5, can_submit: false,
+    file_counts: { passed: 0, conditional: 0, failed: 0, pending: 3, incomplete: 0 },
+  });
+  const shown = view(audited);
+  assert.equal(shown.tag?.text, audited.audit_conclusion);
+  assert.match(shown.text, /客户裁决 5 项/);
+  assert.match(shown.ratings.join(' '), /待判断 3 份/);
+  assert.equal(shown.action, null);
+  assert.equal(moving(audited), false);
+});
+
+test('single PDF generation keeps only an entry serving single PDFs active', () => {
+  const audited = summary({
+    round, items_round: 'r', audit_conclusion: '不符合', report_available: true,
+    materials: { count: 1, entries: [{ report_state: 'pending' }] },
+  });
+  assert.equal(moving(audited, 'all'), true);
+  for (const reports of ['none', 'package']) {
+    assert.equal(moving(audited, reports), false);
+    assert.doesNotMatch(view(audited, { reports }).text, /生成/);
+  }
+  const generating = { ...audited, report_available: false, report_pending: true };
+  assert.equal(moving(generating, 'none'), false);
+  assert.doesNotMatch(view(generating, { reports: 'none' }).text, /生成/);
+  assert.equal(moving(generating, 'package'), true);
+  assert.match(view(generating, { reports: 'package' }).text, /生成整包报告/);
+  assert.equal(moving({ ...audited, materials: { count: 1, entries: [{ report_state: 'failed' }] } }, 'all'), false);
+});
+
+test('one file can link to both kinds of detail without borrowing rows from a namesake', () => {
+  const group = { kind: 'file', file: 'CP.xlsx', count: 2, rows: [] };
+  const links = fileLinks(
+    [{ ...group, source_key: 'one' }, { ...group, source_key: 'two' }, group, { ...group, kind: 'missing' }],
+    [{ ...group, kind: 'check', source_key: 'two', count: 3 }],
+  );
+  assert.equal(links.size, 2);
+  assert.equal(links.get('one').length, 1);
+  assert.equal(links.get('two').length, 2);
+  assert.deepEqual(new Set([...links.values()].flat().map(link => link.id)).size, 3);
+  assert.match(links.get('two')[1].label, /核对 3 项/);
 });

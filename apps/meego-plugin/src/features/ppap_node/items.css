@@ -115,11 +115,15 @@ body:has(.ppap-reading) { overflow: visible; }
 
 .ppap-index-count { color: var(--semi-color-text-1); white-space: nowrap; }
 .ppap-section-end { display: flex; gap: 18px; justify-content: flex-end; }
-.ppap-section-title { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.ppap-section-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; }
+.ppap-section-title > span { font-size: 13px; }
+.ppap-section-title a { margin-inline-start: auto; }
 .ppap-section-title a, .ppap-location a { font-size: 13px; flex: none; }
 .ppap-node a { color: var(--semi-color-primary-active); text-underline-offset: 3px; }
 .ppap-node a:hover { text-decoration-thickness: 2px; }
 #ppap-summary, .ppap-node :where(.ppap-number, .ppap-related a, h3) { scroll-margin-block-start: 12px; }
+/* The surrounding page can scroll just enough for the target. Include the first lines of the opinion. */
+.ppap-items-area :is(h3, h4, .ppap-number) { scroll-margin-block-end: 9lh; }
 .ppap-file-group h4.ppap-tall { position: static; }
 :is(.ppap-reading, .ppap-scroll, .ppap-mobile) .ppap-items-area :is(.ppap-number, .ppap-related a) {
   scroll-margin-block-start: calc(var(--ppap-heading-height, 0px) + 12px);

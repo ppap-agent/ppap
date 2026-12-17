@@ -2,7 +2,7 @@ import { IconAlertCircle, IconInfoCircle } from '@douyinfe/semi-icons';
 import { Button, Spin } from '@douyinfe/semi-ui';
 import { useVisiblePanel } from '../../shared/visible-panel';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { onHost, request } from '../../hosted/client';
+import { onHost, request, supportsDownloads } from '../../hosted/client';
 import { lostAccess, PpapError, refused, say } from '../../shared/ppap';
 import { AuditDetails } from './Items';
 import { Frame, type Face, type Layout } from './Frame';
@@ -55,7 +55,8 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
       // Reread native checks on explicit refresh and on changes to delivery or report visibility.
       setScreen(previous => {
         const unchanged = poll && previous.kind === 'ready'
-          && previous.summary.writeback === summary.writeback && previous.summary.report_pending === summary.report_pending;
+          && previous.summary.writeback === summary.writeback && previous.summary.report_pending === summary.report_pending
+          && previous.summary.report_available === summary.report_available && !!previous.summary.file_counts === !!summary.file_counts;
         return { kind: 'ready', summary, revision: unchanged ? previous.revision : current };
       });
     } catch (error) {
@@ -96,7 +97,8 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
   }, [load, soon]);
 
   const ready = screen.kind === 'ready' ? screen : null;
-  const active = ready ? moving(ready.summary) : false;
+  const reports = at === 'control' || at === 'reader' ? 'none' : at === 'tab' && supportsDownloads() ? 'all' : 'package';
+  const active = ready ? moving(ready.summary, reports) : false;
   useEffect(() => {
     if (!active) return;
     let live = true;
@@ -131,13 +133,13 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
 
   const { summary, revision } = screen;
   if (at === 'reader') {
-    const shown = view({ ...summary, can_submit: false });
+    const shown = view({ ...summary, can_submit: false }, { reports });
     if (!shown.showItems || !readerRound || summary.round?.id !== readerRound || behind)
       return <p role="alert">无法确认本轮结果，请关闭后在工作项中刷新。</p>;
     return <Frame at={at}>
       <AuditDetails at={at} revision={revision} summary={summary} shown={shown} behind={false} onRefused={refuse} />
     </Frame>;
   }
-  return <Submit at={at} revision={revision} summary={summary} behind={behind} reload={load}
+  return <Submit at={at} reports={reports} revision={revision} summary={summary} behind={behind} reload={load}
     fullScreen={fullScreen} patch={patch} onRefused={refuse} />;
 }

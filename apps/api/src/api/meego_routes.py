@@ -21,7 +21,7 @@ from product.identity import Principal, Session
 from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item
 from product.meego_configuration import MeegoConfiguration
-from product.meego_feedback import attachment_entries, attachment_notes, attachment_notices, check_groups, checks_summary, file_counts, opinion_summary, text_digest
+from product.meego_feedback import CONCLUSION_LABELS, attachment_entries, attachment_notes, attachment_notices, check_groups, checks_summary, file_counts, opinion_summary, text_digest
 from product.meego_spaces import Registration, record_removal, registrations
 from product.meego_writeback import (
     Steps,
@@ -29,7 +29,7 @@ from product.meego_writeback import (
     open_text,
     run,
 )
-from product.opinion_sheet import CONCLUSION_LABELS, incomplete_markdown, sheet_from_json, sheet_json
+from product.opinion_sheet import incomplete_markdown, sheet_from_json, sheet_json
 from product.store import meego_submissions as submissions
 from product.store import meego_writebacks
 from product.store.durations import audit_duration_estimate
@@ -343,7 +343,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         emit("meego_event", event_type=kind, project_key=project, work_items=len(numbers), queued=queued)
         return JSONResponse({})
 
-    # Approvals -----------------------------------------------------------
+    # Work item audits ------------------------------------------------------
 
     item_base = "/integrations/meego/work-items/{project_key}/{work_item_type_key}/{work_item_id}"
 
@@ -431,7 +431,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 "standard": standard.name if standard else None,
                 "watch_field_keys": listed["watch_field_keys"],
                 "report_available": bool(reports and reports.package),
-                "report_pending": bool(reports and reports.pending),
+                "report_pending": bool(reports and reports.package_pending),
                 "bundle_available": bool(reports and reports.bundle_available),
                 "work_item": {"ended": listed["ended"]},
                 "materials": {
@@ -475,12 +475,12 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     result["file_counts"] = file_counts(reports.per_version)
             return result, (latest or {}).get("id")
 
-    def visible_checks(seen: Seen, standing: dict) -> str:
+    def visible_checks(seen: Seen, receipt: dict | None) -> str:
         """Read only the current viewer's native field after verifying the delivery destination."""
-        if not seen.settings or not standing["checks_written"]:
+        if not seen.settings or not receipt:
             return ""
         key = seen.settings["outputs"]["checks"]
-        if standing["checks_notice_field"] not in (None, key):
+        if key != receipt["field"]:
             return ""
         try:
             return seen.client.field_text(seen.user_key, seen.item, key)
@@ -490,9 +490,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
     def current_reports(conn, seen: Seen, latest: dict, facts: dict) -> meego_reports.Reports | None:
         """The summary and every download use the same authorized round and result attempt."""
         accepted = facts["accepted"]
-        if not accepted or accepted["voided"] or not seen.settings or not seen.listed["audit_fields_available"]:
-            return None
-        if (facts["delivery_outputs"] or accepted["contract"]["outputs"]) != seen.settings["outputs"]:
+        if not accepted or accepted["voided"] or facts["changed"] or not facts["sources_visible"] or not seen.settings:
             return None
         with conn.cursor(row_factory=dict_row) as cur:
             jobs = cur.execute(
@@ -510,8 +508,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if not package or not package["files"]:
             return None
         if package["has_checks"]:
-            native = visible_checks(seen, facts)
-            if not native or text_digest(native) != facts["checks_digest"]:
+            receipt = facts["checks_receipt"]
+            native = visible_checks(seen, receipt)
+            if not native or text_digest(native) != receipt["digest"]:
                 return None
         return meego_reports.reports_for(latest, accepted["materials"], package, jobs)
 
@@ -566,30 +565,23 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return refuse("submission_changed", 409)
             listed["checks_state"] = "none"
             if listed["state"] == "shown":
-                accepted = listed.pop("_accepted")
-                kept = listed.pop("_kept")
-                result = meego_writebacks.jobs_of(conn, requested)[meego_writebacks.RESULT]
-                standing = meego_writebacks.conclusion_standing(result, True)
-                if kept and kept[0].get("checks"):
+                receipt, sheet, counts, materials = listed.pop("_checks")
+                if sheet.get("checks"):
                     listed["checks_state"] = "unavailable"
-                    if accepted and not accepted["voided"] and (standing["delivery_outputs"] or accepted["contract"]["outputs"]) == chosen.get("outputs"):
-                        native = visible_checks(seen, standing)
-                        notice = standing["checks_notice_field"]
-                        if native:
-                            groups = check_groups(
-                                sheet_from_json(kept[0]),
-                                listed["round"]["number"],
-                                native,
-                                notice=bool(notice),
-                                counts=result["payload"]["opinion"]["counts"] if result else None,
-                                digest=standing["checks_digest"],
-                                materials=accepted["materials"],
-                                files=seen.listed["files"],
-                            )
-                            if groups:
-                                listed.update(checks_state="shown", check_groups=groups)
-                            elif not notice:
-                                listed.update(checks_state="native", checks=native)
+                    native = visible_checks(seen, receipt)
+                    if native:
+                        groups = check_groups(
+                            sheet_from_json(sheet),
+                            native,
+                            counts=counts,
+                            digest=receipt["digest"],
+                            materials=materials,
+                            files=seen.listed["files"],
+                        )
+                        if groups:
+                            listed.update(checks_state="shown", check_groups=groups)
+                        else:
+                            listed.update(checks_state="native", checks=native)
                 latest = submissions.latest_round(conn, tenant, ref)
                 if not latest or str(latest["id"]) != requested:
                     return refuse("submission_changed", 409)
@@ -637,22 +629,20 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if isinstance(seen, JSONResponse):
                 return seen
             settings = seen.settings
-            if not settings or not seen.listed["audit_fields_available"]:
+            if not settings:
                 return refuse("report_unavailable", 403, "当前账号不能读取本轮报告。")
             with store._conn() as conn:
                 basis = basis_key(settings["customer"], seen.listed["files"], settings["scope"])
                 latest, facts = submissions.round_summary(conn, seen.principal.tenant_id, seen.item.object_ref(), space=seen.space, visible=seen.listed["visible_sources"], basis=basis)
                 if not latest or latest["id"] != round_id or latest["outcome"] != "complete":
                     return refuse("submission_changed", 409, "请刷新后查看当前轮次。")
-                if facts["changed"] or not facts["sources_visible"]:
-                    return refuse("report_unavailable", 403, "当前资料或访问权限已变更。")
                 reports = current_reports(conn, seen, latest, facts)
             try:
                 response = meego_reports.download(store, seen.principal, reports, report_id) if reports else None
             except (ValueError, KeyError, ObjectMissing, OSError):
                 return refuse("report_unavailable", 409, "报告不可用，请刷新后查看。")
             if response is None:
-                return refuse("report_unavailable", 403, "报告尚未生成，或当前账号无法读取完整核对项。")
+                return refuse("report_unavailable", 403, "报告尚未生成，或当前资料和权限不允许读取本轮报告。")
             return response
 
     @app.post(item_base + "/submissions", include_in_schema=False)
@@ -729,12 +719,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if not locked:
                 return {"state": "retry", "reason": "writeback_in_progress"}
             state = meego_writebacks.round_state(store, tenant_id, round_id)
-            if state is None or state["object_ref"] != item.object_ref():
-                return {"state": "not_writable", "reason": "writeback_older_round"}
-            if phase == meego_writebacks.REPORT:
-                with meego_writebacks.delivery_lock(store, round_id) as (voided, delivery):
-                    return sync_report(job, client, item, plan, state, voided, delivery)
-            if not state["latest"]:
+            if state is None or state["object_ref"] != item.object_ref() or not state["latest"]:
                 return {"state": "not_writable", "reason": "writeback_older_round"}
             if phase == meego_writebacks.OPEN and state["finished"]:
                 return {"state": "not_writable", "reason": "round_finished"}
@@ -744,62 +729,6 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 freeze_result(job, plan, state)
             with meego_writebacks.delivery_lock(store, round_id) as (voided, delivery):
                 return deliver(job, client, item, plan, state["number"], voided, delivery)
-
-    def sync_report(job: dict, client: MeegoClient, item: WorkItemRef, plan: dict, state: dict, voided: bool, delivery: dict | None) -> dict:
-        """Generate no new report here. Only publish the same PDF the current round may serve."""
-        tenant, rid = job["tenant_id"], job["round_id"]
-        space = Space(tenant, plan["plugin_id"], plan["meego_tenant_key"], item.project_key)
-        steps = Steps(client, item, rid, job["phase"], plan["contract"], delivery)
-
-        def remember(receipt: dict | None) -> None:
-            meego_writebacks.note(store, job, {"attachment": receipt})
-
-        def sync(user: str) -> dict:
-            def put(content: bytes | None) -> dict:
-                return steps.report(user, job.get("attachment"), remember, number=state["number"], content=content)
-
-            if voided or not state["latest"] or not steps.outputs.get("report"):
-                return put(None)
-
-            def check():
-                settings, listed = submissions.read_current(store, space, item, client, user)
-                read = steps.materials(plan["materials"], settings, listed)
-                if read["changed"]:
-                    with store._conn() as conn, conn.transaction():
-                        submissions.void(conn, rid)
-                        meego_writebacks.queue_void(conn, tenant, rid, asked=read["basis"])
-                return settings, listed, read
-
-            settings, listed, read = check()
-            if read["changed"] or read["paused"]:
-                return put(None)
-            with store._conn() as conn:
-                latest, facts = submissions.round_summary(conn, tenant, item.object_ref(), space=space, visible=listed["visible_sources"], basis=read["basis"])
-                if not latest or latest["id"] != rid or latest["outcome"] != "complete" or facts["accepted"]["voided"]:
-                    return put(None)
-                if not facts["sources_visible"]:
-                    raise MeegoError("meego_evidence_unavailable", refusal="permission")
-                reports = current_reports(conn, Seen(plan["reader"], client, user, item, space, settings, listed), latest, facts)
-            if not reports:
-                raise MeegoError("meego_report_unavailable", refusal="permission")
-            pdf = reports.package
-            if not pdf:
-                return {"state": "pending" if reports.pending else "unavailable"}
-            content = store.audit_report_pdf(plan["reader"], pdf.reference, pdf.artifact_id)[1]
-            result = put(content)
-            if result["state"] == "written":
-                # The attachment event can arrive before the upload response or after the tab is closed.
-                after = check()[2]
-                if after["changed"] or after["paused"]:
-                    return put(None)
-            return result
-
-        receipts: dict = {}
-        result = run([("report", sync)], plan["writers"], receipts, lambda _: None)
-        status = receipts.get("report", {}).get("state")
-        if status in {"pending", "unavailable"}:
-            return {"state": "retry" if status == "pending" else "failed", "reason": "report_" + status}
-        return result
 
     def freeze_result(job: dict, plan: dict, state: dict) -> None:
         """The result belongs to the round, even when its native delivery must wait."""
@@ -879,11 +808,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             meego_writebacks.note(store, job, {"delivery": confirmation, "pending_delivery": None, "steps": receipts, "baseline": None})
             steps = Steps(client, item, round_id, phase, contract, confirmation, remember_text=remember_text)
         actions = opening_steps(job, steps, number) if phase == meego_writebacks.OPEN else result_steps(job, steps, number, plan, recheck)
-        result = run(actions, plan["writers"], receipts, save)
-        if result["state"] == "written" and phase == meego_writebacks.RESULT and steps.outputs.get("report") and job["opinion"]["conclusion"] != "INCOMPLETE":
-            with store._conn() as conn, conn.transaction():
-                meego_writebacks.queue_report(conn, job)
-        return result
+        return run(actions, plan["writers"], receipts, save)
 
     def opening_steps(job: dict, steps: Steps, number: int) -> list:
         def remember(value: str | None) -> str | None:

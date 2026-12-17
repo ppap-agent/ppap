@@ -1,3 +1,4 @@
+body[theme-mode="dark"]:has(.ppap-node) { background-color: var(--semi-color-bg-0); }
 .ppap-node {
   container: audit / inline-size;
   box-sizing: border-box;
@@ -130,6 +131,13 @@
 .ppap-file-label { position: absolute; clip-path: inset(50%); overflow: hidden; width: 1px; height: 1px; }
 .ppap-original { display: flex; align-items: flex-start; gap: 10px; }
 .ppap-original .semi-icon { flex: none; font-size: 20px; margin-top: 1px; }
+.ppap-file-links { display: flex; flex-wrap: wrap; column-gap: 16px; }
+.ppap-file-links a { font-size: 13px; padding-block: 3px; }
+.ppap-file-links a:focus-visible { outline: 2px solid var(--semi-color-primary); outline-offset: 2px; }
+@container audit (width >= 62rem) {
+  .ppap-results .ppap-original > div { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 16px; }
+  .ppap-results .ppap-file-links a { padding-block: 0; }
+}
 
 .ppap-file-result { display: grid; gap: 2px; }
 .ppap-file-result strong { font-weight: 600; }
@@ -187,7 +195,7 @@
 @container audit (width < 36rem) {
   .ppap-actions { flex-basis: 100%; }
   .ppap-actions .ppap-cost { flex-basis: 100%; }
-  .ppap-actions .semi-button { flex: 1 0 auto; min-height: 40px; }
+  .ppap-actions .semi-button { flex: 1 1 auto; min-height: 40px; }
   .ppap-status { gap: 10px; }
   .ppap-node .ppap-symbol { align-self: flex-start; }
   .ppap-message { column-gap: 10px; }

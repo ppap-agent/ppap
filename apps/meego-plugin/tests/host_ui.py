@@ -481,7 +481,7 @@ def test_files_changed_after_the_round_ask_for_a_new_submission(browser, dist, i
         case.open()
         card = control(page)
         # A conclusion about replaced files is not shown as the current one.
-        expect(card.get_by_text(re.compile(r"^(符合|不符合|待审核)$"))).to_have_count(0)
+        expect(card.get_by_text(re.compile(r"^(符合|不符合|尚有未确定项)$"))).to_have_count(0)
         if in_flight:
             expect(audit_summary(card)).to_have_text(PREPARING)
             expect(actions(card)).to_have_count(0)
@@ -536,7 +536,7 @@ def test_submission_sends_only_one_id_and_the_shown_selection(browser, dist):
         # A received submission must not offer to send it again.
         eventually(page, lambda: case.count("GET", ITEM + "/summary") == 2)
         expect(actions(card)).to_have_count(0)
-        expect(card.get_by_text(re.compile(r"^(符合|不符合|待审核)$"))).to_have_count(0)
+        expect(card.get_by_text(re.compile(r"^(符合|不符合|尚有未确定项)$"))).to_have_count(0)
         assert not any(path.startswith(ITEM + "/submissions/") for _method, path in case.calls)
         case.checked()
     finally:
@@ -686,13 +686,13 @@ def test_polling_follows_audit_progress_and_confirms_writeback(browser, dist):
         case.summary.update(round=completed_round(id="round-1", number=1, supplier_items=0, settled=False))
         page.clock.run_for(5000)
         expect(status).to_have_text("正在整理审核结果。")
-        expect(card.get_by_text(re.compile(r"^(符合|不符合|待审核)$"))).to_have_count(0)
+        expect(card.get_by_text(re.compile(r"^(符合|不符合|尚有未确定项)$"))).to_have_count(0)
 
-        case.summary.update(round=completed_round(id="round-1", number=1, supplier_items=0), audit_conclusion="待审核", writeback="pending", audited_count=3, pending=1, items_round="round-1")
+        case.summary.update(round=completed_round(id="round-1", number=1, supplier_items=0), audit_conclusion="尚有未确定项", writeback="pending", audited_count=3, pending=1, items_round="round-1")
         case.items = dict(items_of("round-1", 1), groups=[], checks_state="unavailable")
         page.clock.run_for(5000)
         expect(status).to_contain_text("正在将结果写入飞书。")
-        expect(card.get_by_text("待审核", exact=True)).to_be_visible()
+        expect(card.get_by_text("尚有未确定项", exact=True)).to_be_visible()
         expect(actions(card)).to_have_count(0)
 
         case.summary["writeback"] = "done"
@@ -908,6 +908,39 @@ def test_a_large_round_shows_its_opinions_by_file_without_individually_opening_t
         page.close()
 
 
+def test_file_directory_links_to_the_correct_round_items_and_back(browser, dist):
+    page = host_page(browser, 900)
+    try:
+        case = Host(page, dist)
+        first, second, related, _missing = case.items["groups"]
+        first.update(source_key="a", file="原件.xlsx", field_name="流程图")
+        second.update(source_key="b", file="原件.xlsx", field_name="控制计划")
+        related.update(source_key="c", field_name="PFMEA")
+        entries = [{"name": group["file"], "field_name": group["field_name"], "source_key": group["source_key"], "reference": False} for group in (second, first, related)]
+        case.summary.update(materials={"count": 3, "entries": entries}, pending=1)
+        check = {"kind": "check", "number": "2-S1", "location": "第 9 页", "check": "核对控制计划"}
+        case.items.update(checks_state="shown", check_groups=[dict(second, key="c1", kind="check", rows=[check])])
+        case.open("tab")
+        card = control(page)
+        rows = card.get_by_role("region", name="已保存的资料").get_by_role("listitem")
+        checks = card.get_by_role("region", name="PPAP 核对项")
+        fixes = items_box(card)
+        for field, action, section in (("控制计划", "整改 1 处", fixes), ("控制计划", "核对 1 项", checks), ("PFMEA", "关联意见", fixes)):
+            source = rows.filter(has_text=field).get_by_role("link", name=action)
+            source.press("Enter")
+            heading = section.get_by_role("heading", name=re.compile(field))
+            expect(heading).to_be_focused()
+            expect(heading).to_be_in_viewport()
+            heading.get_by_role("link", name="返回文件目录").click()
+            expect(source).to_be_focused()
+        expect(rows.filter(has_text="流程图").get_by_role("link", name=re.compile("核对"))).to_have_count(0)
+        assert not case.posts
+        case.fits()
+        case.checked()
+    finally:
+        page.close()
+
+
 def test_reader_distinguishes_identical_file_names_in_different_fields(browser, dist):
     page = host_page(browser, 900)
     try:
@@ -927,7 +960,7 @@ def test_reader_distinguishes_identical_file_names_in_different_fields(browser, 
         page.close()
 
 
-@pytest.mark.parametrize("entry,width", [("tab", 1237), ("control", 760), ("mobile", 375)])
+@pytest.mark.parametrize("entry,width", [("tab", 1237), ("mobile", 375)])
 def test_long_checks_start_at_the_first_item_and_keep_the_reading_position_when_refreshed(browser, dist, entry, width):
     page = host_page(browser, width)
     try:
@@ -1491,10 +1524,10 @@ def test_audit_delivers_a_current_result_and_checks_permission_after_replacement
                 }
             ],
         )
-        case.open()
+        case.open("tab")
         card = control(page)
         expect(card.get_by_text("不符合", exact=True)).to_be_visible()
-        expect(audit_summary(card)).to_contain_text("人工判断")
+        expect(audit_summary(card)).to_contain_text("核对项 1 项")
         expect(audit_summary(card)).to_contain_text(re.compile(r"2 份文件.*1 份仅用于比对"))
         expect(audit_summary(card)).to_contain_text("正在将结果写入飞书")
         expect(card.get_by_role("region", name="PPAP 核对项")).to_contain_text("核对控制计划")
@@ -1534,7 +1567,6 @@ CUSTOMERS = [
 CATALOG = [
     {"field_key": "selected", "name": "项目控制文件", "type": "attachment"},
     {"field_key": "homonym", "name": "控制计划", "type": "attachment"},
-    {"field_key": "report", "name": "审核报告", "type": "attachment"},
 ]
 OUTPUTS = {
     "conclusion": {"field_key": "review", "options": {"PASS": "ok", "NG": "no", "UNKNOWN": "check"}},
@@ -1547,7 +1579,6 @@ DESTINATIONS = [
     {"field_key": "supplier", "type": "multi_text", "name": "供应商意见"},
     {"field_key": "quality", "type": "multi_text", "name": "评审依据"},
     {"field_key": "feedback", "type": "multi_text", "name": "就地整改"},
-    *(field | {"type": "multi_file"} for field in CATALOG),
 ]
 NODE = {"kind": "node", "template_id": "mechanical", "node_id": "upload"}
 
@@ -1657,7 +1688,7 @@ def test_admin_selects_one_source_and_maps_outputs_before_enabling(browser, dist
         pick(page, "审核结论", "预审结论")
         pick(page, "「符合」写为", re.compile("(?<!不)符合"))
         pick(page, "「不符合」写为", "不符合")
-        pick(page, "「待审核」写为", "待审核")
+        pick(page, "「尚有未确定项」写为", "待审核")
         pick(page, "审核意见", "供应商意见")
         pick(page, "核对项", "评审依据")
         expect(save).to_be_enabled()
@@ -1722,25 +1753,11 @@ def test_delivery_to_new_fields_needs_consent_for_the_exact_bindings(browser, di
         expect(save).to_be_disabled()
         ui(page).get_by_text("补写到所选字段", exact=False).click()
         expect(consent).to_be_checked()
-        report = "本轮整包报告（可选）"
-        chosen(page, report).click()
-        expect(ui(page).get_by_role("option", name="项目控制文件")).to_have_count(0)
-        ui(page).get_by_role("option", name="审核报告").click()
-        expect(consent).not_to_be_checked()
-        expect(ui(page).get_by_role("region", name="未接入的附件栏")).not_to_contain_text("审核报告")
-        ui(page).get_by_text("补写到所选字段", exact=False).click()
         save.click()
         expect(edit).to_be_visible()
         assert api.requests[-1]["confirm_delivery"] is True and api.requests[-1]["expected_revision"] == 3
-        assert api.saved["outputs"]["report"] == "report"
-        expect(ui(page).get_by_text("审核报告", exact=True)).to_be_visible()
         edit.click()
         expect(consent).not_to_be_checked()
-        pick(page, report, "仅在插件下载")
-        save.click()
-        expect(edit).to_be_visible()
-        assert "report" not in api.saved["outputs"]
-        edit.click()
         ui(page).get_by_text("补写到所选字段", exact=False).click()
         expect(consent).to_be_checked()
         pick(page, "审核标准", "蔚来")
@@ -1994,8 +2011,30 @@ def file_reports(case):
     return reports
 
 
-@pytest.mark.parametrize("entry,width,legacy", [("tab", 320, False), ("tab", 1200, False), ("tab", 800, True), ("control", 800, False)])
-def test_file_results_and_downloads_belong_to_the_displayed_version(browser, dist, entry, width, legacy):
+def test_completed_node_keeps_corrections_in_place_and_opens_the_full_review(browser, dist):
+    page = host_page(browser, 800)
+    try:
+        case = Host(page, dist)
+        file_reports(case)
+        case.open("control")
+        card = control(page)
+        expect(items_box(card)).to_contain_text("孔径 Φ8")
+        for value in ("待客户裁决 1 项", "技术原因未完成 1 项"):
+            expect(audit_summary(card)).to_contain_text(value)
+        expect(card.get_by_role("region", name="已保存的资料")).to_have_count(0)
+        expect(card.get_by_role("region", name="PPAP 核对项")).to_have_count(0)
+        expect(card.get_by_role("button", name=re.compile("下载|PDF|ZIP"))).to_have_count(0)
+        card.get_by_role("button", name="全屏阅读").click()
+        reader = control(page.frame_locator('iframe[title="AuditReader"]'))
+        expect(reader.get_by_role("region", name="PPAP 核对项")).to_contain_text("请核对原件日期。")
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("width,legacy", [(320, False), (1200, False), (800, True)])
+def test_file_results_and_downloads_belong_to_the_displayed_version(browser, dist, width, legacy):
     page = host_page(browser, width)
     try:
         case = Host(page, dist)
@@ -2015,7 +2054,7 @@ def test_file_results_and_downloads_belong_to_the_displayed_version(browser, dis
             route.fulfill(body=content, content_type="application/zip" if report_id == "bundle" else "application/pdf", headers=headers)
 
         page.route("**/report?*", respond)
-        case.open(entry)
+        case.open("tab")
         card = control(page)
         summary = audit_summary(card)
         for value in ("有条件通过 1 份", "待客户裁决 1 项", "技术原因未完成 1 项"):
@@ -2023,7 +2062,7 @@ def test_file_results_and_downloads_belong_to_the_displayed_version(browser, dis
         files = card.get_by_role("region", name="已保存的资料")
         expect(files).not_to_contain_text("用点上限")
         rows = files.get_by_role("listitem")
-        for value in ("有条件通过", "NG", "不符合 2 条", "待审核 1 条"):
+        for value in ("有条件通过", "NG", "不符合 2 条", "待判断 1 条"):
             expect(rows.first).to_contain_text(value)
         expect(rows.nth(1).get_by_text("通过", exact=True)).to_be_visible()
         expect(rows.last).to_contain_text("仅比对")
@@ -2031,7 +2070,7 @@ def test_file_results_and_downloads_belong_to_the_displayed_version(browser, dis
         summary.get_by_role("link", name=re.compile("需修改")).press("Enter")
         expect(card.get_by_role("heading", name="整改意见")).to_be_focused()
         archive = card.get_by_role("button", name=re.compile("ZIP"))
-        if legacy or entry != "tab":
+        if legacy:
             expect(archive).to_have_count(0)
             expect(files.get_by_role("button")).to_have_count(0)
         else:
@@ -2179,21 +2218,22 @@ def test_file_report_generation_and_loss_of_access(browser, dist):
         duplicate = {"name": first["name"], "field_name": first["field_name"], "display_name": "控制计划.xlsx · 提交时栏内第 3 份", "reference": False}
         case.summary["materials"]["entries"].insert(2, duplicate)
         case.summary["materials"]["count"] = 3
-        case.summary.update(report_pending=True, bundle_available=False)
+        case.summary.update(report_pending=False, bundle_available=False)
         case.open("tab")
         card = control(page)
         rows = card.get_by_role("region", name="已保存的资料").get_by_role("listitem")
         expect(rows.first).to_contain_text("生成中")
+        expect(card.get_by_role("button", name=re.compile("整包报告"))).to_be_visible()
+        expect(audit_summary(card)).not_to_contain_text("生成整包报告")
         expect(rows.nth(1)).to_contain_text("生成失败")
-        expect(rows.nth(1)).to_contain_text("计入待审核")
-        expect(audit_summary(card)).to_contain_text("待审核 1 份")
+        expect(rows.nth(1)).to_contain_text("计入待判断")
+        expect(audit_summary(card)).to_contain_text("待判断 1 份")
         expect(rows.nth(2)).to_contain_text("未单列结果")
         expect(rows.get_by_role("button")).to_have_count(0)
         expect(card.get_by_role("button", name=re.compile("ZIP"))).to_have_count(0)
         first.pop("report_state")
         first.update(report_id=first_id)
         second.update(report_state="unavailable")
-        case.summary.update(report_pending=False)
         page.clock.run_for(10000)
         expect(rows.nth(1)).to_contain_text("本轮无可下载的单件报告")
         rows.nth(1).get_by_role("link", name=re.compile("整包")).press("Enter")
@@ -2266,7 +2306,7 @@ def test_only_the_authorized_current_round_offers_a_report(browser, dist, late_p
         case = Host(page, dist)
         case.summary.update(report_available=not late_pdf, report_pending=late_pdf, writeback="done" if late_pdf else "pending")
         case.handlers.append(lambda method, path, body: (200, b"%PDF-1.6") if (method, path) == ("GET", ITEM + "/report") else None)
-        case.open()
+        case.open("tab")
         card = control(page)
         expect(audit_summary(card)).to_contain_text("不符合")
         download = card.get_by_role("button", name=re.compile("整包报告"))
@@ -2301,12 +2341,12 @@ def test_only_the_authorized_current_round_offers_a_report(browser, dist, late_p
 
 
 @pytest.mark.parametrize("changed", [False, True])
-def test_report_refusal_refreshes_the_node_without_resubmitting(browser, dist, changed):
+def test_report_refusal_refreshes_the_tab_without_resubmitting(browser, dist, changed):
     page = host_page(browser, 820)
     try:
         case = Host(page, dist)
         case.summary.update(report_available=True)
-        case.open()
+        case.open("tab")
         card = control(page)
         download = card.get_by_role("button", name=re.compile("整包报告"))
         expect(download).to_be_visible()
@@ -2336,7 +2376,7 @@ def test_report_unavailable_after_generation_stops_refreshing(browser, dist, acc
         case = Host(page, dist)
         case.summary.update(report_available=False, report_pending=True, pending=1)
         case.items.update(checks_state="native", checks="请核对原件日期。")
-        case.open()
+        case.open("tab")
         card = control(page)
         expect(card.get_by_text("请核对原件日期。")).to_be_visible()
         case.items.update(checks_state="unavailable", checks=None)

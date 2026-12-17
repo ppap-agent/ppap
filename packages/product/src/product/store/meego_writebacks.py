@@ -20,13 +20,11 @@ KIND = "meego_writeback"
 OPEN = "open"
 RESULT = "result"
 MATERIALS = "materials"
-REPORT = "report"
-PHASES = (OPEN, RESULT, MATERIALS, REPORT)
 # Retry missing write access as well as transient failures, even when no plugin page is open.
 LONGEST_WAIT = timedelta(hours=1)
 MAX_WRITERS = 8
 _TARGET = "w.provider = 'meego' AND w.object_kind = 'work_item'"
-_KNOWN_PHASE = f"payload->>'phase' IN ('{OPEN}', '{RESULT}', '{MATERIALS}', '{REPORT}')"
+_KNOWN_PHASE = f"payload->>'phase' IN ('{OPEN}', '{RESULT}', '{MATERIALS}')"
 
 
 def work_item_rounds(tenant: str, meego_tenant: str, object_ref: str) -> str:
@@ -53,34 +51,6 @@ def _insert(conn, tenant_id: str, round_id: str, object_ref: str, phase: str) ->
 def queue_open(conn, tenant_id: str, round_id: str, object_ref: str) -> None:
     """In the transaction that accepts a submission's round: say on the work item that the round is under way."""
     _insert(conn, tenant_id, round_id, object_ref, OPEN)
-    # A new round can precede its predecessor's change notification. Retire only that installation's receipts.
-    for (prior,) in conn.execute(
-        """SELECT p.round_id FROM engine.jobs j JOIN product.meego_submissions p ON p.tenant_id=j.tenant_id AND p.round_id::text=j.payload->>'round_id'
-           JOIN product.meego_submissions s
-             ON (p.tenant_id,p.plugin_id,p.meego_tenant_key,p.object_ref) = (s.tenant_id,s.plugin_id,s.meego_tenant_key,s.object_ref)
-           WHERE s.round_id = %s AND p.round_id <> s.round_id AND p.state = 'accepted'
-             AND j.tenant_id=%s AND j.kind=%s AND j.payload->>'object_ref'=%s AND j.payload->>'phase'=%s AND j.payload->>'attachment' IS NOT NULL""",
-        (round_id, tenant_id, KIND, object_ref, REPORT),
-    ).fetchall():
-        wake_report(conn, str(prior), withdraw=True)
-
-
-def wake_report(conn, round_id: str, *, withdraw: bool = False) -> None:
-    """Reconcile the PDF separately from the result. Preserve an in-flight writer's receipt."""
-    conn.execute(
-        """UPDATE engine.jobs SET
-               status = CASE WHEN status = 'leased' THEN status ELSE 'queued' END,
-               lease_until = CASE WHEN status = 'leased' THEN lease_until END,
-               payload = payload || CASE WHEN status = 'leased' THEN '{"again":true}'::jsonb ELSE '{}'::jsonb END,
-               updated_at = now()
-           WHERE id = %s AND kind = %s AND (NOT %s OR payload->>'attachment' IS NOT NULL)""",
-        (job_id(round_id, REPORT), KIND, withdraw),
-    )
-
-
-def queue_report(conn, job: dict) -> None:
-    _insert(conn, job["tenant_id"], job["round_id"], job["object_ref"], REPORT)
-    wake_report(conn, job["round_id"])
 
 
 def queue_void(conn, tenant_id: str, round_id: str, *, asked: str | None = None) -> None:
@@ -112,7 +82,6 @@ def queue_void(conn, tenant_id: str, round_id: str, *, asked: str | None = None)
     if taken is None:
         # Being carried out now. ON CONFLICT locked its row until this transaction ends, so it cannot end unmarked.
         conn.execute(f"""UPDATE engine.jobs SET payload = payload || %s WHERE id = %s AND kind = '{KIND}'""", (Jsonb({"again": True, **({"asked": asked} if asked else {})}), job))
-    wake_report(conn, round_id, withdraw=True)
 
 
 def _event_rounds(store, plugin_id: str, event_key: str, space, work_item_ids: list[str], only: str, params: tuple = ()) -> int:
@@ -216,7 +185,7 @@ def claim(store, worker_ident: str) -> dict | None:
         )
         row = conn.execute(
             f"""SELECT id, tenant_id, payload, attempt FROM engine.jobs WHERE kind = '{KIND}' AND {_KNOWN_PHASE} AND status IN ('queued', 'leased')
-               AND (lease_until IS NULL OR lease_until < now()) ORDER BY (payload->>'phase' = '{REPORT}'), created_at, id FOR UPDATE SKIP LOCKED LIMIT 1""",
+               AND (lease_until IS NULL OR lease_until < now()) ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1""",
         ).fetchone()
         if row is None:
             return None
@@ -295,10 +264,10 @@ def record_admin(store, space, user_id: str, user_key: str) -> None:
             f"""UPDATE engine.jobs j SET status='queued', lease_until=NULL, updated_at=now()
                 FROM product.meego_submissions s JOIN product.audit_rounds r ON r.id=s.round_id
                 WHERE j.tenant_id=s.tenant_id AND j.kind='{KIND}' AND s.state='accepted'
-                  AND j.payload->>'round_id'=s.round_id::text AND j.payload->>'phase' IN ('{OPEN}', '{RESULT}', '{MATERIALS}', '{REPORT}')
+                  AND j.payload->>'round_id'=s.round_id::text AND j.payload->>'phase' IN ('{OPEN}', '{RESULT}', '{MATERIALS}')
                   AND s.tenant_id=%s AND s.plugin_id=%s AND s.meego_tenant_key=%s AND split_part(s.object_ref,'/',1)=%s
                   AND ((j.status='queued' AND j.result->>'state'='waiting_writer' AND j.lease_until IS NOT NULL)
-                    OR (j.status='failed' AND (j.payload->>'attachment' IS NOT NULL OR NOT {_superseded("j", "r")})))""",
+                    OR (j.status='failed' AND NOT {_superseded("j", "r")}))""",
             space.key,
         )
 
@@ -313,15 +282,6 @@ def close_open(store, round_id: str) -> dict:
         )
         row = conn.execute("SELECT payload FROM engine.jobs WHERE id = %s AND kind = %s", (job_id(round_id, OPEN), KIND)).fetchone()
     return row[0] if row else {}
-
-
-def kept_items(conn, round_id: str) -> tuple[dict, int] | None:
-    """The frozen sheet and the round it belongs to."""
-    row = conn.execute(
-        "SELECT payload->'sheet', payload->'opinion'->'number' FROM engine.jobs WHERE id = %s AND kind = %s AND payload ? 'sheet'",
-        (job_id(round_id, RESULT), KIND),
-    ).fetchone()
-    return (row[0], row[1]) if row and isinstance(row[0], dict) and isinstance(row[1], int) else None
 
 
 def kept_materials(conn, round_id: str, *, tenant_id: str | None = None, space=None) -> dict | None:
@@ -347,29 +307,29 @@ def bound_of(rows: list[dict]) -> dict[str, dict]:
     return {row["field_key"]: {"type_code": row["type_code"], "reference": bool(row["reference"])} for row in rows}
 
 
-def jobs_of(conn, round_id: str) -> dict[str, dict | None]:
-    """The round's writebacks as they stand, by phase: status, payload (without the kept items) and result, or None when
-    there is none."""
-    ids = {job_id(round_id, phase): phase for phase in PHASES}
-    rows = conn.execute("SELECT id::text, status, payload - 'sheet', result, payload ? 'sheet' FROM engine.jobs WHERE id = ANY(%s::uuid[]) AND kind = %s", (list(ids), KIND)).fetchall()
+def jobs_of(conn, round_id: str, *, phases: tuple[str, ...] = (RESULT,), with_sheet: bool = False) -> dict[str, dict | None]:
+    """Read the delivery receipt and, only for detail requests, the sheet from that same result."""
+    ids = {job_id(round_id, phase): phase for phase in phases}
+    rows = conn.execute(
+        """SELECT id::text, status, CASE WHEN %s THEN payload ELSE payload - 'sheet' END, result, payload ? 'sheet'
+           FROM engine.jobs WHERE id = ANY(%s::uuid[]) AND kind = %s""",
+        (with_sheet, list(ids), KIND),
+    ).fetchall()
     found: dict[str, dict | None] = dict.fromkeys(ids.values())
     for row in rows:
         found[ids[row[0]]] = {"status": row[1], "payload": row[2] or {}, "result": row[3] or {}, "has_sheet": row[4]}
     return found
 
 
-def conclusion_standing(result: dict | None, finished: bool) -> dict:
-    """The frozen result and the receipt determining access to its checks."""
-    payload = (result or {}).get("payload") or {}
-    settled = finished and (isinstance(payload.get("opinion"), dict) or (result is not None and result["status"] in {"succeeded", "cancelled", "failed"}))
+def checks_receipt(payload: dict, accepted: dict | None, number: int) -> dict | None:
+    """A confirmed redelivery changes the destination; editing settings alone does not."""
     checks = payload.get("steps", {}).get("checks", {})
-    return {
-        "settled": settled,
-        "checks_written": checks.get("state") in {"written", "unchanged"},
-        "checks_notice_field": checks.get("notice_field"),
-        "checks_digest": checks.get("digest"),
-        "delivery_outputs": payload.get("delivery", {}).get("outputs"),
-    }
+    if not accepted or payload.get("round_id") != accepted["round_id"] or payload.get("opinion", {}).get("number") != number:
+        return None
+    if checks.get("state") not in {"written", "unchanged"} or not checks.get("digest"):
+        return None
+    outputs = payload.get("delivery", {}).get("outputs") or accepted["contract"]["outputs"]
+    return {"field": outputs["checks"], "digest": checks["digest"]}
 
 
 def round_state(store, tenant_id: str, round_id: str) -> dict | None:
@@ -452,7 +412,7 @@ def delivery_lock(store, round_id: str):
 
 def delivered(conn, round_id: str, outputs: dict) -> dict:
     """What this round actually delivered. A manual decision is never a withdrawal target."""
-    jobs = jobs_of(conn, round_id)
+    jobs = jobs_of(conn, round_id, phases=(OPEN, RESULT))
     delivered = {}
     redirected = (jobs[RESULT] or {}).get("payload", {}).get("delivery")
     for phase in (RESULT,) if redirected else (OPEN, RESULT):

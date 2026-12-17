@@ -84,7 +84,6 @@ body:has(.ppap-configuration) { overflow: visible; }
 }
 .configuration-source { border-bottom: 1px solid var(--semi-color-border); }
 @container settings (width >= 38rem) {
-  .configuration-destinations .configuration-grid > p { grid-column: span 2; }
   .configuration-source .configuration-cell > span[id] {
     position: absolute;
     width: 1px;

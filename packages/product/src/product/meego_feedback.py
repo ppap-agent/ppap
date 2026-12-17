@@ -10,7 +10,10 @@ from collections.abc import Iterable, Mapping, Sequence
 from product.customers import RegisteredCustomer, input_type
 from product.feishu_usage import AUDIT_COST_PER_FILE
 from product.files import FileVersion
-from product.opinion_sheet import CONCLUSION_LABELS, Row, Sheet, _clean, checks_title, inert, render_checks
+from product.opinion_sheet import CONCLUSION_LABELS as AUDIT_LABELS
+from product.opinion_sheet import Row, Sheet, _clean, inert
+
+CONCLUSION_LABELS = {**AUDIT_LABELS, "UNKNOWN": "尚有未确定项"}
 
 
 def _notices(title: str, entries: Sequence[tuple[str, str, str]]) -> tuple[str, ...]:
@@ -34,11 +37,7 @@ def checks_summary(number: int, counts: Mapping[str, int]) -> str:
         parts.append(f"技术原因未完成 {counts['technical']} 项")
     if not parts:
         return f"第 {number} 轮没有待核对项。"
-    return f"第 {number} 轮 · {' · '.join(parts)}\n\n请在「PPAP 审核」查看核对明细。"
-
-
-def checks_notices(number: int, sheet: Sheet) -> tuple[str, ...]:
-    return _notices(checks_title(number, len(sheet.checks)), [(c.file or c.document or "其他核对项", c.number, c.location) for c in sheet.checks])
+    return f"第 {number} 轮 · {' · '.join(parts)}"
 
 
 def text_digest(text: str) -> str:
@@ -48,23 +47,20 @@ def text_digest(text: str) -> str:
 
 def check_groups(
     sheet: Sheet,
-    number: int,
     native: str,
     *,
     digest: str | None,
-    notice: bool = False,
-    counts: Mapping[str, int] | None = None,
+    counts: Mapping[str, int],
     materials: Sequence[Mapping] | None = None,
     files: Sequence[Mapping] = (),
 ) -> list[dict]:
-    """Only expand the written representation still visible to this reader."""
-    if not digest or text_digest(native) != digest:
+    """Verify what was delivered to this reader, independent of how a new summary would render."""
+    if not native.strip() or not digest or text_digest(native) != digest:
         return []
-    if not counts or len(sheet.checks) != counts["customer"] + counts["technical"] or native.split() != checks_summary(number, counts).split():
-        # Existing receipts can refer to a complete native record or to its file index.
-        expected = checks_notices(number, sheet) if notice else (render_checks(number, sheet).replace("**", ""),)
-        if not any(native.split() == text.split() for text in expected):
-            return []
+    classified = Counter(entry.category for entry in sheet.checks if entry.category)
+    if len(sheet.checks) != counts["customer"] + counts["technical"] or any(n > counts.get(k, 0) for k, n in classified.items()):
+        return []
+    keys = source_keys(materials or ())
     names = attachment_names(materials, files)
     groups: dict[str | None, dict] = {}
     for entry in sheet.checks:
@@ -81,6 +77,7 @@ def check_groups(
         )
         if entry.file_version_id and (name := names.get(entry.file_version_id)):
             group["field_name"] = name
+            group["source_key"] = keys[entry.file_version_id]
         row = {"kind": "check", "number": entry.number, "location": entry.location, "check": entry.check}
         if entry.category:
             row["category"] = entry.category
@@ -175,23 +172,20 @@ def file_counts(per_version: Mapping[str, dict]) -> dict[str, int]:
 
 def opinion_summary(facts: Mapping, sheet: Sheet) -> str:
     """Keep the native record short. File outcomes and actions are different units."""
-    totals = facts.get("file_counts")
-    if totals:
-        outcome = CONCLUSION_LABELS.get(facts["conclusion"], "取证未完成，暂不给出整包结论")
-        grades = "、".join(f"{label} {totals[key]} 份" for key, label in _FILE_TOTALS.items() if totals.get(key))
-        lines = [f"**PPAP 第 {facts['number']} 轮意见 · {outcome}**", f"送审 {sum(totals.values())} 份（{grades}）"]
-        missing = sum(group.count for group in sheet.groups if group.kind == "missing")
-        changes = facts["counts"]["supplier"] - missing
-        actions = []
-        if changes:
-            actions.append(f"修改 {changes} 处")
-        if missing:
-            actions.append(f"补交 {missing} 份文件")
-        if actions:
-            lines.append("请" + "，".join(actions) + "。")
-    else:
-        # A queued result can predate the per-grade totals. Its own frozen summary is authoritative.
-        lines = [f"**{facts['summary']}**"]
+    outcome = CONCLUSION_LABELS.get(facts["conclusion"], "取证未完成，暂不给出整包结论")
+    lines = [f"**第 {facts['number']} 轮 · {outcome}**"]
+    if totals := facts.get("file_counts"):
+        grades = "、".join(f"{'待判断' if key == 'pending' else label} {totals[key]} 份" for key, label in _FILE_TOTALS.items() if totals.get(key))
+        lines.append(f"送审 {sum(totals.values())} 份（{grades}）")
+    missing = sum(group.count for group in sheet.groups if group.kind == "missing")
+    changes = facts["counts"]["supplier"] - missing
+    actions = []
+    if changes:
+        actions.append(f"修改 {changes} 处")
+    if missing:
+        actions.append(f"补交 {missing} 份文件")
+    if actions:
+        lines.append("请" + "，".join(actions) + "。")
     lines.append("请在「PPAP 审核」查看逐件结果和审核依据。")
     return "\n\n".join(lines)
 
@@ -202,6 +196,7 @@ def attachment_entries(files: Sequence[Mapping], accepted: Sequence[Mapping] | N
     for submitted in accepted or ():
         source = submitted["field_key"], submitted["uid"]
         sources[source] = None if source in sources else submitted
+    keys = source_keys(accepted or ())
     visible = [dict(file) for file in files]
     identify_originals(visible, None)
     entries = []
@@ -212,11 +207,18 @@ def attachment_entries(files: Sequence[Mapping], accepted: Sequence[Mapping] | N
         entry["max_points"] = 0 if file["reference"] else AUDIT_COST_PER_FILE
         if "display_name" in file:
             entry["display_name"] = original.get("display_name") or file["display_name"]
-        if per_version and not file["reference"] and not original.get("reference") and (version := original.get("file_version_id")):
-            data = per_version.get(version, {})
+        if not file["reference"] and (version := original.get("file_version_id")) and version in keys:
+            entry["source_key"] = keys[version]
+            data = (per_version or {}).get(version, {})
             entry.update({key: data[key] for key in ("result", "report_id", "report_state") if key in data})
         entries.append(entry)
     return entries
+
+
+def source_keys(materials: Sequence[Mapping]) -> dict[str, str]:
+    """The frozen order links a file to its findings within one round, even if the current form was reordered."""
+    unique = attachment_targets(materials)
+    return {version: str(i) for i, material in enumerate(materials, 1) if (version := material.get("file_version_id")) in unique}
 
 
 def attachment_targets(materials: Sequence[Mapping] | None) -> dict[str, str]:

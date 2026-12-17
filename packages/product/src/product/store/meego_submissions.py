@@ -22,14 +22,13 @@ from product.feishu_usage import audit_usage_points
 from product.files import FileVersion
 from product.identity import PROVIDER_MEEGO, Principal
 from product.meego import MeegoClient, MeegoError, WorkItemRef, sources_visible
-from product.meego_feedback import attachment_names, identify_originals
+from product.meego_feedback import attachment_names, identify_originals, source_keys
 from product.meego_writeback import basis_key
 from product.store.meego_writebacks import (
     RESULT,
     bound_of,
-    conclusion_standing,
+    checks_receipt,
     jobs_of,
-    kept_items,
     kept_materials,
     queue_open,
     queue_settings_changed,
@@ -37,6 +36,7 @@ from product.store.meego_writebacks import (
 )
 
 KIND = "meego_submission"
+OUTPUT_KEYS = ("conclusion", "opinion", "checks", "feedback")
 # Only time spent on preparation consumes its budget. Registration still uses the original submission time.
 PREPARATION_LIMIT = timedelta(hours=6)
 PREPARATION_LEASE = timedelta(minutes=10)
@@ -218,7 +218,7 @@ def _space_settings(conn, space: Space, type_key: str, template_id: str = "") ->
         "customer": cfg["customer"],
         "scope": _scope(template_id, cfg["node_id"]),
         "revision": cfg["revision"],
-        "outputs": cfg["outputs"],
+        "outputs": {key: cfg["outputs"][key] for key in OUTPUT_KEYS},
         "type_fields": _ordered(cfg["customer"], [row for row in rows if row["field_key"] is not None]),
     }
 
@@ -244,8 +244,8 @@ def _identifier(value: object) -> bool:
     return isinstance(value, str) and 0 < len(value) <= 200 and value.strip() == value and chr(0) not in value
 
 
-def _check_outputs(outputs: object, fields: Sequence[Mapping], sources: set[str], audited: set[str]) -> None:
-    if not isinstance(outputs, dict) or outputs.keys() - {"report"} != {"conclusion", "opinion", "checks", "feedback"}:
+def _check_outputs(outputs: object, fields: Sequence[Mapping], sources: set[str]) -> None:
+    if not isinstance(outputs, dict) or set(outputs) != set(OUTPUT_KEYS):
         raise SettingsRefused("invalid_space_settings", _INVALID)
     conclusion, feedback = outputs["conclusion"], outputs["feedback"]
     if not isinstance(conclusion, dict) or set(conclusion) != {"field_key", "options"} or not isinstance(feedback, dict):
@@ -253,7 +253,7 @@ def _check_outputs(outputs: object, fields: Sequence[Mapping], sources: set[str]
     options = conclusion["options"]
     if not isinstance(options, dict) or set(options) != {"PASS", "NG", "UNKNOWN"} or not all(_identifier(v) for v in options.values()):
         raise SettingsRefused("invalid_space_settings", "请为每种审核结论选择对应的选项。")
-    if feedback.keys() - audited:
+    if feedback.keys() - sources:
         raise SettingsRefused("invalid_feedback_source", "只能给已绑定的送审栏配置整改意见。")
     text = [outputs["opinion"], outputs["checks"], *feedback.values()]
     destinations = [conclusion["field_key"], *text]
@@ -262,12 +262,6 @@ def _check_outputs(outputs: object, fields: Sequence[Mapping], sources: set[str]
     if len(set(destinations)) != len(destinations):
         raise SettingsRefused("field_bound_twice", "每个结果字段只能对应一种用途。")
     available = {field["field_key"]: field for field in fields}
-    if "report" in outputs:
-        report = outputs["report"]
-        if not _identifier(report) or available.get(report, {}).get("type") != "multi_file":
-            raise SettingsRefused("invalid_output_field", "请为整包报告选择可用的附件栏。")
-        if report in sources:
-            raise SettingsRefused("field_bound_twice", "整包报告不能写入送审或比对资料栏。")
     choice = available.get(conclusion["field_key"], {})
     if choice.get("type") != "select" or any(available.get(key, {}).get("type") != "multi_text" for key in text):
         raise SettingsRefused("invalid_output_field", "结果字段已停用、已删除或类型不符，请重新选择。")
@@ -305,7 +299,7 @@ def _checked_settings(settings: object, catalog: Sequence[Mapping], output_catal
             audited[code] = key
     if not audited:
         raise SettingsRefused("invalid_space_settings", "请至少选择一个送审栏。")
-    _check_outputs(settings["outputs"], output_catalog, sources, set(audited.values()))
+    _check_outputs(settings["outputs"], output_catalog, set(audited.values()))
     return customer.id, rows, settings["outputs"]
 
 
@@ -397,11 +391,7 @@ def read_current(product, space: Space, item: WorkItemRef, client: MeegoClient, 
     chosen = space_settings(product, space, kind, template) if scopes else None
     if chosen is None:
         return None, {"name": "", "files": [], "visible_sources": set(), "bound_field_keys": [], "watch_field_keys": [], "others": [], "ended": False, "audit_fields_available": False}
-    listed = read_bound(client, user_key, item, chosen, row=row)
-    if report := chosen["outputs"].get("report"):
-        listed["others"] = [field for field in listed["others"] if field["field_key"] != report]
-        listed["watch_field_keys"] = [key for key in listed["watch_field_keys"] if key != report]
-    return chosen, listed
+    return chosen, read_bound(client, user_key, item, chosen, row=row)
 
 
 def read_bound(client: MeegoClient, user_key: str, item: WorkItemRef, chosen: dict, *, row: dict | None = None) -> dict:
@@ -670,8 +660,8 @@ def round_summary(conn, tenant_id: str, object_ref: str, *, space: Space, visibl
     materials = accepted["materials"] if accepted else None
     finished = row["execution"] in {"completed", "failed"}
     result = jobs_of(conn, round_id)[RESULT] if finished else None
-    standing = conclusion_standing(result, finished)
-    opinion = result["payload"].get("opinion") if result else None
+    payload = result["payload"] if result else {}
+    opinion = payload.get("opinion")
     incomplete = row["execution"] == "failed" or (opinion and opinion["conclusion"] == "INCOMPLETE")
     summary = {
         "id": round_id,
@@ -680,7 +670,7 @@ def round_summary(conn, tenant_id: str, object_ref: str, *, space: Space, visibl
         "outcome": ("incomplete" if incomplete else "complete") if finished else None,
         "supplier_items": opinion["counts"]["supplier"] if opinion else None,
         "missing_items": opinion.get("missing_items") if opinion else None,
-        "settled": standing.pop("settled"),
+        "settled": finished and (isinstance(opinion, dict) or (result is not None and result["status"] in {"succeeded", "cancelled", "failed"})),
         "materials": {"count": count, "references": references},
     }
     return summary, {
@@ -690,7 +680,7 @@ def round_summary(conn, tenant_id: str, object_ref: str, *, space: Space, visibl
         "writeback": _writeback_state(result),
         "sources_visible": sources_visible(materials, visible),
         "changed": accepted is not None and materials is not None and basis_key(accepted["customer"], materials, accepted["contract"]["scope"]) != basis,
-        **standing,
+        "checks_receipt": checks_receipt(payload, accepted, row["number"]),
     }
 
 
@@ -706,15 +696,18 @@ def round_items(
     accepted = kept_materials(conn, round_id, tenant_id=tenant_id, space=space)
     if accepted is None or accepted["voided"]:
         return empty
-    kept = kept_items(conn, round_id)
-    if kept is None:
-        return empty
     materials = accepted["materials"]
     if not sources_visible(materials, visible):
         return {**empty, "state": "unavailable"}
     if basis_key(accepted["customer"], materials, accepted["contract"]["scope"]) != basis_key(customer, files, scope):
         return empty
-    sheet, number = kept
+    result = jobs_of(conn, round_id, with_sheet=True)[RESULT]
+    payload = result["payload"] if result else {}
+    sheet = payload.get("sheet")
+    number = payload.get("opinion", {}).get("number")
+    if not isinstance(sheet, dict) or number != row["number"]:
+        return empty
+    keys = source_keys(materials)
     names = attachment_names(materials, files)
     groups = []
     for group in sheet["groups"]:
@@ -722,8 +715,15 @@ def round_items(
         version = row.pop("file_version_id")
         if row["kind"] == "file" and (field := names.get(version)):
             row["field_name"] = field
+        if row["kind"] == "file" and version in keys:
+            row["source_key"] = keys[version]
         groups.append(row)
-    return {"state": "shown", "round": {"id": round_id, "number": number}, "groups": groups, "_accepted": accepted, "_kept": kept}
+    return {
+        "state": "shown",
+        "round": {"id": round_id, "number": number},
+        "groups": groups,
+        "_checks": (checks_receipt(payload, accepted, number), sheet, payload["opinion"]["counts"], materials),
+    }
 
 
 def _writeback_state(job: dict | None) -> str | None:

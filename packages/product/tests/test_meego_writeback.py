@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from product.meego import MeegoClient, MeegoError, WorkItemRef, work_item, work_item_url
-from product.meego_feedback import text_digest
+from product.meego_feedback import checks_summary, opinion_summary, text_digest
 from product.meego_writeback import (
     DONE,
     Steps,
@@ -99,16 +99,18 @@ class WorkItem:
 
 
 def result_steps(host: WorkItem, opinion, number: int, baseline):
-    """The result writeback's steps in order, as the API runs them."""
+    """Exercise joint delivery of the supplier summary and conclusion."""
     steps = Steps(host, ITEM, ROUND, "result", CONTRACT)
 
     incomplete = opinion.conclusion == "INCOMPLETE"
+    facts = {"number": number, "conclusion": opinion.conclusion, "counts": opinion.counts}
+    summary = opinion_summary(facts, opinion.sheet) if opinion.sheet else opinion.markdown
 
     def conclude(user_key):
         return steps.withhold(user_key, baseline) if incomplete else steps.conclusion(user_key, opinion.conclusion, baseline)
 
     return [
-        ("opinion", lambda user_key: steps.text(user_key, opinion.markdown)),
+        ("opinion", lambda user_key: steps.text(user_key, summary)),
         ("conclusion", conclude),
     ]
 
@@ -222,7 +224,7 @@ def test_when_nobody_can_write_a_step_the_rest_waits_and_a_later_writer_finishes
     waiting = run(result_steps(host, opinion, 2, lambda current: None), ["approver"], receipts, lambda done: None)
     assert waiting == {"state": "waiting_writer", "reason": "no_writer", "step": "conclusion", "partial": True}
     assert set(receipts) == {"opinion"}
-    # A space administrator opens the approval plan and is tried first.
+    # An administrator with write permission becomes available.
     assert run(result_steps(host, opinion, 2, lambda current: None), ["admin", "approver"], receipts, lambda done: None)["state"] == "written"
     assert [what for writer, what in host.writes if writer == "admin"] == ["conclusion"]
     assert all(receipts[name]["state"] in DONE for name in ("opinion", "conclusion"))
@@ -253,12 +255,12 @@ def test_interrupted_read_keeps_the_verified_opinion_without_a_conclusion():
     receipts: dict = {}
     run(result_steps(host, opinion, 2, lambda _: None), ["approver"], receipts, lambda _: None)
     assert receipts["conclusion"]["state"] == "withheld"
-    assert "件号为空" in host.values["f_opinion"]
-    assert host.values["f_opinion"] == opinion.markdown
+    assert "件号为空" in opinion.markdown and "件号为空" not in host.values["f_opinion"]
+    assert "修改 1 处" in host.values["f_opinion"]
 
 
 def test_native_opinion_and_package_agree_on_files_with_pending_and_interrupted_checks():
-    from product.meego_feedback import checks_summary, file_counts, file_results, opinion_summary
+    from product.meego_feedback import file_counts, file_results
     from product.package_report import build_package_input
     from product.store.meego_writebacks import round_opinion
 
@@ -297,7 +299,7 @@ def test_native_opinion_and_package_agree_on_files_with_pending_and_interrupted_
     assert frozen["counts"]["supplier"] == 1
     assert frozen["file_counts"] == file_counts(results)
     text = opinion_summary(frozen, opinion.sheet)
-    assert all(word in text for word in ("送审 4 份", "通过 1 份", "不通过 1 份", "待审核 1 份", "未取得完整结果 1 份", "修改 1 处"))
+    assert all(word in text for word in ("送审 4 份", "通过 1 份", "不通过 1 份", "待判断 1 份", "未取得完整结果 1 份", "修改 1 处"))
     checks = checks_summary(2, frozen["counts"])
     assert "待客户裁决 1 项" in checks and "技术原因未完成 1 项" in checks
     assert {c.category for c in opinion.sheet.checks} == {"technical", "customer"}
@@ -332,7 +334,7 @@ def test_attachment_results_follow_the_frozen_source_and_do_not_disclose_report_
     assert "internal" not in str(shown) and all("file_version_id" not in entry and "uid" not in entry for entry in shown)
     for hidden in (None, accepted + [accepted[0]], [{**accepted[0], "field_key": "other"}]):
         [unmatched] = attachment_entries([file], hidden, standard, per_version=results)
-        assert not {"result", "report_id", "report_state"}.intersection(unmatched)
+        assert not {"result", "report_id", "report_state", "source_key"}.intersection(unmatched)
 
 
 def test_a_missing_delivery_field_cannot_be_replaced_by_a_field_with_the_same_name():
@@ -546,33 +548,26 @@ def test_a_result_for_changed_materials_writes_no_conclusion_and_leaves_one_a_pe
 def test_checks_are_written_and_withdrawn_separately_from_supplier_feedback():
     checks_field = {"field_key": "f_checks", "field_alias": "ppap_checks", "field_name": "PPAP 核对项", "field_type_key": "multi_text"}
     host = WorkItem([*DEFINITIONS, checks_field])
-    unable = {"item_key": "plan:rule:CP:1", "item": "须写明件号", "status": "UNABLE", "suggestions": "件号看不清", "review": None}
-    semantic = {"rule_version_id": "rule-plan", "clause_id": "CP:1", "rule_text": "须写明件号", "sources": [], "diagnostic_schema_version": "1"}
-    unable["locator"] = {"file_version_id": "plan", "rule_item_id": "CP:1", "semantic": semantic}
-    round = frozen_round(findings=[unable])
-    round["coverage"] = {"rule_items": [{"file_version_id": "plan", "id": "CP:1", "coverage": "executed", "item_key": "plan:rule:CP:1"}]}
-    opinion = opinion_of(round)
-    assert opinion.conclusion == "UNKNOWN" and opinion.markdown.endswith("另有 1 项待判断。\n")
-    assert opinion.checks_markdown.startswith("**第 2 轮有 1 项待判断。**\n\n2-S1）控制计划（控制计划.xlsx）：")
+    summary = checks_summary(2, {"customer": 1, "technical": 0})
 
     # Under way, it says so as 「PPAP 审核意见」 does; then the round's own text replaces it.
     opened = Steps(host, ITEM, ROUND, "open", CONTRACT)
     assert opened.text("approver", open_text(2), "checks")["state"] == "written" and host.values["f_checks"] == "**PPAP 第 2 轮审核中**\n"
     result = Steps(host, ITEM, ROUND, "result", CONTRACT)
-    assert result.text("approver", opinion.checks_markdown, "checks")["state"] == "written"
-    assert host.values["f_checks"] == opinion.checks_markdown and result.text("admin", opinion.checks_markdown, "checks")["state"] == "unchanged"
+    assert result.text("approver", summary, "checks")["state"] == "written"
+    assert host.values["f_checks"] == summary and result.text("admin", summary, "checks")["state"] == "unchanged"
     assert {what for _, what in host.writes} == {"checks"} and host.keys["checks"].isdisjoint(host.keys.get("opinion", set()))
     # The files change: it opens with the same line as 「PPAP 审核意见」, all it said stays.
     withdrawal = Steps(host, ITEM, ROUND, "materials", CONTRACT)
-    delivered = {"digest": text_digest(opinion.checks_markdown.replace("**", ""))}
+    delivered = {"digest": text_digest(summary.replace("**", ""))}
     assert withdrawal.notice("admin", 2, "v2", "checks_notice", delivered=delivered, remember={}.setdefault)["state"] == "written"
-    assert host.values["f_checks"] == "**审核依据在第 2 轮之后改过，需要重新提交**\n\n" + opinion.checks_markdown
+    assert host.values["f_checks"] == "**审核依据在第 2 轮之后改过，需要重新提交**\n\n" + summary
     with pytest.raises(MeegoError, match="meego_output_unavailable"):
-        Steps(WorkItem(), ITEM, ROUND, "result", CONTRACT).text("approver", opinion.checks_markdown, "checks")
+        Steps(WorkItem(), ITEM, ROUND, "result", CONTRACT).text("approver", summary, "checks")
 
 
 def test_native_summaries_keep_all_620_checks_available_only_to_their_authorized_reader():
-    from product.meego_feedback import check_groups, checks_notices, checks_summary
+    from product.meego_feedback import check_groups
     from product.opinion_sheet import Check, Sheet, sheet_from_json, sheet_json
 
     checks = tuple(Check(f"2-S{i}", "控制计划", "cp.xlsx", f"G{i}", f"原文 {i}", "plan", "technical" if i == 2 else "customer") for i in range(1, 621))
@@ -581,40 +576,48 @@ def test_native_summaries_keep_all_620_checks_available_only_to_their_authorized
     native = checks_summary(2, counts)
     digest = text_digest(native)
     assert "待客户裁决 619 项" in native and "技术原因未完成 1 项" in native and "原文" not in native
-    groups = check_groups(sheet, 2, native, digest=digest, counts=counts)
+    groups = check_groups(sheet, native, digest=digest, counts=counts)
     rows = [r for g in groups for r in g["rows"]]
     assert [(r["number"], r["location"], r["check"], r["category"]) for r in rows] == [(c.number, c.location, c.check, c.category) for c in checks]
-    assert not check_groups(sheet, 2, "", digest=digest, counts=counts)
-    assert not check_groups(sheet, 1, native, digest=digest, counts=counts)
-    assert not check_groups(sheet, 2, native + "已失效", digest=digest, counts=counts)
-    assert not check_groups(sheet, 2, native, digest=digest, counts={"customer": 620, "technical": 0})
-    for index in checks_notices(2, sheet):
-        assert len(check_groups(sheet, 2, index, notice=True, digest=text_digest(index), counts=counts)[0]["rows"]) == 620
+    assert not check_groups(sheet, "", digest=digest, counts=counts)
+    assert not check_groups(sheet, native + "已失效", digest=digest, counts=counts)
+    assert not check_groups(sheet, native, digest=digest, counts={"customer": 620, "technical": 0})
 
 
 def test_only_the_visible_unedited_check_can_be_presented_as_structured_data():
-    from product.meego_feedback import check_groups, checks_notices
+    from product.meego_feedback import check_groups
     from product.opinion_sheet import Check, Sheet
 
     check = Check("1-S1", "追溯说明", "同名.pdf · 444 KB", "第 1 页", "请确认：甲、乙", "trace")
     sheet = Sheet((), (check,))
-    visible = "第 1 轮有 1 项待判断。\n1-S1）追溯说明（同名.pdf · 444 KB）第 1 页：请确认：甲、乙"
+    counts = {"customer": 1, "technical": 0}
+    visible = checks_summary(1, counts)
     digest = text_digest(visible)
-    assert not check_groups(sheet, 1, visible, digest=None)
-    materials = [{"file_version_id": "trace", "field_key": "trace-source"}]
+    assert not check_groups(sheet, visible, digest=None, counts=counts)
+    materials = [{"file_version_id": "trace", "field_key": "trace-source", "reference": False}]
     files = [{"field_key": "trace-source", "field_name": "追溯资料"}]
-    (group,) = check_groups(sheet, 1, visible, digest=digest, materials=materials, files=files)
+    (group,) = check_groups(sheet, visible, digest=digest, counts=counts, materials=materials, files=files)
     assert group["field_name"] == "追溯资料"
     assert group["file"] == check.file and group["document"] == check.document
     assert group["rows"] == [{"kind": "check", "number": check.number, "location": check.location, "check": check.check}]
-    assert not check_groups(sheet, 1, visible.replace("乙", "丙"), digest=digest)
-    assert not check_groups(sheet, 2, visible, digest=digest)
-    assert not check_groups(sheet, 1, checks_notices(1, sheet)[0], digest=digest)
-    assert not check_groups(sheet, 1, visible, notice=True, digest=digest)
+    edited = visible + "已更正"
+    assert not check_groups(sheet, edited, digest=digest, counts=counts)
+    earlier = "第 1 轮 · 1 项待核对"
+    assert check_groups(sheet, earlier, digest=text_digest(earlier), counts=counts)[0]["rows"] == group["rows"]
+
+
+def test_delivery_receipt_is_bound_to_the_accepted_round_and_its_number():
+    from product.store.meego_writebacks import checks_receipt
+
+    accepted = {"round_id": "first", "contract": {"outputs": {"checks": "private"}}}
+    payload = {"round_id": "first", "opinion": {"number": 2}, "steps": {"checks": {"state": "written", "digest": "verified"}}}
+    assert checks_receipt(payload, accepted, 2) == {"field": "private", "digest": "verified"}
+    assert checks_receipt(payload, accepted, 1) is None
+    assert checks_receipt(payload, {**accepted, "round_id": "other"}, 2) is None
 
 
 def test_large_result_delivers_the_file_index_before_the_host_can_lose_the_request():
-    from product.meego_feedback import attachment_notes, attachment_notices, opinion_summary
+    from product.meego_feedback import attachment_notes, attachment_notices
     from product.opinion_sheet import Group, Row, Sheet
 
     class Host(WorkItem):

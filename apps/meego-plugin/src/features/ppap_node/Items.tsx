@@ -4,14 +4,14 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 're
 import { request } from '../../hosted/client';
 import { evidenceUnavailable, lostAccess, PpapError, say } from '../../shared/ppap';
 import { Head, useReadingHeight, type Face } from './Frame';
-import { groupRows, type Destination, type ItemGroup, type RoundItems, type Opinion, type View } from './status';
+import { SavedFiles, type FilePage, type Files } from './NodeInfo';
+import { fileLinks, groupId, groupRows, type Destination, type ItemGroup, type RoundItems, type Opinion, type View } from './status';
 import './items.css';
 
 const { Text } = Typography;
 
 const large = (groups: ItemGroup[]) => groups.length > 5 || groups.reduce((sum, group) => sum + group.count, 0) > 30;
 const fileTitle = (group: ItemGroup) => group.kind === 'missing' ? '缺少的文件' : group.file || group.document;
-const groupId = (group: ItemGroup, index: number) => (group.kind === 'check' ? 'checks-' : 'fixes-') + index;
 
 function destinations(groups: ItemGroup[], checks: ItemGroup[], hasChecks: boolean) {
   const anchors: Partial<Record<Destination, string>> = {};
@@ -68,7 +68,9 @@ function Entry({ row, id, origin }: { row: Opinion; id: string; origin?: string 
   </li>;
 }
 
-function ItemList({ groups, round, indexed }: { groups: ItemGroup[]; round: number; indexed: boolean }) {
+function ItemList({ groups, round, directory, showSource }: {
+  groups: ItemGroup[]; round: number; directory?: string; showSource?: (page: FilePage) => void;
+}) {
   const [jump, setJump] = useState<{ from: string; to: string }>();
   const title = groups[0].kind === 'check' ? '核对项' : '要改的地方';
   const files = groups.map((group, i) => ({ group, id: groupId(group, i), ...groupRows(group) }));
@@ -79,7 +81,12 @@ function ItemList({ groups, round, indexed }: { groups: ItemGroup[]; round: numb
     {files.map(({ group, id, items, references }) => <div className="ppap-file-group" key={group.key}>
       <h4 id={id} tabIndex={-1}>
         <Heading group={group} />
-        {indexed && <a href="#ppap-contents" aria-label="返回文件目录"><IconArrowUp /></a>}
+        {directory && <a href={directory} aria-label="返回文件目录" onClick={event => {
+          if (showSource && group.source_key) {
+            event.preventDefault();
+            showSource({ source: group.source_key, link: 'source-' + id });
+          }
+        }}><IconArrowUp /></a>}
       </h4>
       <ul className="ppap-entries">
         {items.map((row, i) => {
@@ -100,7 +107,7 @@ function ItemList({ groups, round, indexed }: { groups: ItemGroup[]; round: numb
 }
 
 type Details = Pick<Face, 'at' | 'revision' | 'summary' | 'behind' | 'onRefused'> & {
-  shown: View; children?: ReactNode; files?: ReactNode;
+  shown: View; children?: ReactNode; files?: Files;
 };
 type Read = 'reading' | 'failed' | { items: RoundItems; checksRevision: number };
 
@@ -147,10 +154,12 @@ function useReadingPosition(refreshing: boolean, read: Read) {
 
 function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, children, files }: Details & { round?: string | null }) {
   const [read, setRead] = useState<Read>('reading');
+  const [page, setPage] = useState<FilePage>(1);
   const [retries, setRetries] = useState(0);
   const hasFixes = (summary.round?.supplier_items ?? 0) > 0;
   const waiting = summary.writeback === 'pending';
-  const checksRevision = summary.pending ? revision : 0;
+  const task = at === 'control';
+  const checksRevision = !task && summary.pending ? revision : 0;
 
   useEffect(() => {
     if (!round) return;
@@ -177,22 +186,25 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
   const data = typeof read === 'string' ? null : read;
   const refreshing = !!data && (behind === 'changing' || data.checksRevision !== checksRevision);
   const { groups = [], checks_state, checks, check_groups } = behind || refreshing ? {} : data?.items ?? {};
-  const structured = checks_state === 'shown' ? check_groups ?? [] : [];
-  const native = checks_state === 'native' && checks;
+  const structured = !task && checks_state === 'shown' ? check_groups ?? [] : [];
+  const native = !task && checks_state === 'native' && checks;
   const hasChecks = !!(structured.length || native);
   const hasOpinions = groups.length > 0;
   const { ref: area, minHeight, remember } = useReadingPosition(refreshing, read);
   const long = large(groups.concat(structured));
-  const embedded = (at === 'control' || at === 'tab') && (summary.pending ?? 0) + (summary.round?.supplier_items ?? 0) > 30;
-  const indexed = long && groups.length + structured.length > 1;
-  const list = (files: ItemGroup[]) => data?.items.round && <ItemList groups={files} round={data.items.round.number} indexed={indexed} />;
+  const embedded = (task || at === 'tab') && (task ? 0 : summary.pending ?? 0) + (summary.round?.supplier_items ?? 0) > 30;
+  const indexed = !files && long && groups.length + structured.length > 1;
+  const links = fileLinks(groups, structured);
+  const directory = indexed ? '#ppap-contents' : files && links.size ? '#ppap-sources' : undefined;
+  const list = (section: ItemGroup[]) => data?.items.round && <ItemList groups={section} round={data.items.round.number}
+    directory={directory} showSource={files && setPage} />;
   const back = (long || (hasChecks && hasOpinions)) &&
     <a href="#ppap-summary">返回摘要</a>;
   return <>
-    <Head shown={shown} standard={summary.standard} behind={behind} targets={destinations(groups, structured, hasChecks)}>
+    <Head shown={task ? { ...shown, ratings: undefined } : shown} standard={summary.standard} behind={behind} targets={destinations(groups, structured, hasChecks)}>
       {children}
     </Head>
-    {files}
+    {files && <SavedFiles {...files} links={links} page={page} setPage={setPage} />}
     {(round || !!outside?.length) && <div className={embedded ? 'ppap-scroll' : undefined}>
       <div className="ppap-items-area" ref={area} onFocus={event => remember(event.target)}
         style={refreshing ? { minHeight, alignContent: 'start' } : undefined}>
@@ -221,10 +233,14 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
           </div>)}
         </nav>}
         {hasOpinions && <section aria-label="整改意见">
-          <div className="ppap-section-title"><h3 id="ppap-fixes" tabIndex={-1}>整改意见</h3>{back}</div>
+          <div className="ppap-section-title">
+            <h3 id="ppap-fixes" tabIndex={-1}>整改意见</h3>
+            {task && !summary.work_item?.ended && <span className="ppap-muted">在对应附件栏更新资料，保存后重新送审。</span>}
+            {back}
+          </div>
           {list(groups)}
         </section>}
-        {(hasChecks || (refreshing && !!summary.pending) || (!waiting && checks_state === 'unavailable')) &&
+        {!task && (hasChecks || (refreshing && !!summary.pending) || (!waiting && checks_state === 'unavailable')) &&
           <section aria-label="PPAP 核对项">
           <div className="ppap-section-title"><h3 id="ppap-checks" tabIndex={-1}>核对项</h3>{back}</div>
           {refreshing ? <div role="status" aria-label="读取核对项"><Spin size="small" /></div>
@@ -232,7 +248,7 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
             : <Text type="secondary">当前无法查看核对项。</Text>}
         </section>}
         {long && <div className="ppap-section-end">
-          {indexed && <a href="#ppap-contents">返回文件目录</a>}
+          {directory && <a href={directory}>返回文件目录</a>}
           {back}
         </div>}
       </div>
@@ -242,6 +258,7 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
 
 export function AuditDetails(props: Details) {
   const { shown, summary } = props;
-  const round = shown.showItems && !summary.evidence_limited && !summary.checking_materials ? summary.items_round : null;
-  return <RoundDetails key={round} {...props} round={round} />;
+  const needsItems = props.at !== 'control' || summary.round?.supplier_items !== 0;
+  const round = needsItems && shown.showItems && !summary.evidence_limited && !summary.checking_materials ? summary.items_round : null;
+  return <RoundDetails key={round ?? summary.submission_basis} {...props} round={round} />;
 }

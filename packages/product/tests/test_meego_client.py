@@ -1,8 +1,6 @@
 """Native file reads and audit result writes through the Feishu Project client."""
 
 import json
-from email import policy
-from email.parser import BytesParser
 
 import httpx
 import pytest
@@ -90,7 +88,7 @@ def test_only_the_bound_fields_are_read_each_file_as_its_field_s_type_and_the_ot
         attachment("field_pfd", "5. 过程流程图"),
         attachment("field_tests", "10.2  材料、性能试验结果"),
         attachment("field_empty", "16. 检查辅具清单"),
-        attachment("field_report", "PPAP 审核报告", field_alias="ppap_reports"),
+        attachment("field_permit", "供应商资质", field_alias="qualification"),
         attachment("field_old", "旧附件", is_obsoleted=True),
         {"field_key": "field_note", "field_name": "备注", "field_type_key": "text"},
     ]
@@ -100,7 +98,7 @@ def test_only_the_bound_fields_are_read_each_file_as_its_field_s_type_and_the_ot
         "field_pfd": None,
         "field_tests": [file("u4", "tests.pdf")],
         "field_empty": [],
-        "field_report": [file("u7", "report.pdf")],
+        "field_permit": [file("u7", "permit.pdf")],
         "field_old": [file("u8", "old.pdf")],
         "field_note": "text",
     }
@@ -141,14 +139,14 @@ def test_only_the_bound_fields_are_read_each_file_as_its_field_s_type_and_the_ot
         {"uid": "u3", "name": "drawing.pdf", "size": "1024", "content_type": "application/pdf", "field_key": "field_design", "field_name": "1. 设计记录", "type_code": "图纸", "reference": True},
     ]
     # Count the other active input fields with files.
-    assert {row["field_key"]: row["count"] for row in package["others"]} == {"field_tests": 1, "field_report": 1}
+    assert {row["field_key"]: row["count"] for row in package["others"]} == {"field_tests": 1, "field_permit": 1}
     # Nothing was downloaded: one read of the work item, one of the type's fields.
     assert sorted(request.url.path for request in sent) == ["/open_api/space/field/all", "/open_api/space/work_item/story/query"]
     only_reference_missing = {"field_cp": bound["field_cp"], "field_gone": {"type_code": "图纸", "reference": True}}
     assert adapter.work_item_files(OWNER, ITEM, only_reference_missing, scope=WORK_ITEM_SCOPE)["audit_fields_available"]
     # Nothing bound: nothing read, every attachment field with files counted.
     unbound = adapter.work_item_files(OWNER, ITEM, {}, scope=WORK_ITEM_SCOPE)
-    assert (unbound["files"], unbound["bound_field_keys"]) == ([], []) and [other["field_key"] for other in unbound["others"]] == ["field_cp", "field_design", "field_tests", "field_report"]
+    assert (unbound["files"], unbound["bound_field_keys"]) == ([], []) and [other["field_key"] for other in unbound["others"]] == ["field_cp", "field_design", "field_tests", "field_permit"]
 
 
 def test_a_hidden_reference_is_distinct_from_a_visible_empty_field():
@@ -223,65 +221,6 @@ def test_attachment_and_opinion_values_are_read_back_as_feishu_project_holds_the
     read = adapter.field_values(OWNER, ITEM, ["field_files", "field_opinion", "field_missing"])
     assert json.loads(sent[-1].content) == {"work_item_ids": [42], "fields": ["field_files", "field_opinion", "field_missing"]}
     assert read == {"field_files": [file("u1", "控制计划.xlsx")], "field_opinion": {"doc_text": "第 2 轮意见"}, "field_missing": None}
-
-
-def test_report_upload_and_removal_target_one_native_field_as_the_bound_person():
-    adapter, sent = client(lambda request: httpx.Response(200, json={"err_code": 0}))
-    pdf = b"%PDF-1.7\r\n\x00\xff\r\n%%EOF\n"
-    adapter.upload_file(OWNER, ITEM, "report", "第 2 轮.pdf", pdf)
-    adapter.delete_file(OWNER, ITEM, "report", "file_2-X")
-    upload, delete = sent
-    for request in sent:
-        assert request.method == "POST"
-        assert (request.headers["X-Plugin-Token"], request.headers["X-User-Key"], request.headers["x-auth-mode"]) == ("p-token", OWNER, "1")
-    assert upload.url.path == "/open_api/space/work_item/story/42/file/upload"
-    message = BytesParser(policy=policy.default).parsebytes(b"Content-Type: " + upload.headers["Content-Type"].encode() + b"\r\n\r\n" + upload.content)
-    assert message.get_content_type() == "multipart/form-data"
-    parts = {part.get_param("name", header="content-disposition"): part for part in message.iter_parts()}
-    assert parts["field_key"].get_content() == "report"
-    assert (parts["file"].get_filename(), parts["file"].get_content_type(), parts["file"].get_content()) == ("第 2 轮.pdf", "application/pdf", pdf)
-    assert delete.url.path == "/open_api/file/delete"
-    assert json.loads(delete.content) == {"project_key": "space", "work_item_id": "42", "field_key": "report", "uuids": ["file_2-X"]}
-
-
-def test_invalid_file_writes_never_reach_feishu(monkeypatch):
-    adapter, sent = client(lambda request: pytest.fail("unexpected file write"))
-    monkeypatch.setattr("product.meego.MAX_UPLOAD_BYTES", 4)
-    with pytest.raises(MeegoError, match="meego_upload_failed"):
-        adapter.upload_file(OWNER, ITEM, "report", "empty.pdf", b"")
-    with pytest.raises(MeegoError, match="file_too_large"):
-        adapter.upload_file(OWNER, ITEM, "report", "large.pdf", b"12345")
-    with pytest.raises(MeegoError, match="meego_delete_failed"):
-        adapter.delete_file(OWNER, ITEM, "report", " ")
-    assert not sent
-
-
-@pytest.mark.parametrize("operation", ["upload", "delete"])
-@pytest.mark.parametrize(
-    "answer, unknown, refusal",
-    [
-        (httpx.ConnectTimeout("offline"), False, None),
-        (httpx.ReadTimeout("no receipt"), True, None),
-        (httpx.Response(200, json={"data": {}}), True, None),
-        (refused(503, 50006, "RPC Call Error", ""), True, None),
-        (refused(403, 10001, "No Permission", ""), False, "permission"),
-        (refused(200, 50006, "RPC Call Error", "bad field"), False, "request"),
-    ],
-)
-def test_file_writes_mark_uncertain_outcomes_and_do_not_retry(operation, answer, unknown, refusal):
-    def reply(request):
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
-
-    adapter, sent = client(reply)
-    with pytest.raises(MeegoError) as raised:
-        if operation == "upload":
-            adapter.upload_file(OWNER, ITEM, "report", "report.pdf", b"%PDF")
-        else:
-            adapter.delete_file(OWNER, ITEM, "report", "one")
-    assert (raised.value.unknown, raised.value.refusal) == (unknown, refusal)
-    assert len(sent) == 1
 
 
 def test_nested_refusal_preserves_ids_and_diagnostics_without_file_contents(monkeypatch):

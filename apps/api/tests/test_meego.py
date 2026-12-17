@@ -548,8 +548,7 @@ def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type(auth_stor
         assert index["space"]["name"] == "测试空间" and index["settings"] is None and "token" not in index
         assert (index["catalog"], host.scope_reads) == ([], [])
         preview = client.post(path, json=story).json()
-        assert preview["settings"] is None
-        assert {field["field_key"] for field in preview["output_catalog"] if field["type"] == "multi_file"} == {"f_plan", "f_material", "f_drawing", "f_other"}
+        assert preview["output_catalog"] == [] and preview["settings"] is None
 
 
 def test_explicit_bindings_are_scoped_versioned_and_never_derived_from_titles(auth_store_factory):
@@ -589,10 +588,6 @@ def test_explicit_bindings_are_scoped_versioned_and_never_derived_from_titles(au
         refused("type_not_in_customer", customer="li", type_fields=[plan, drawing])
         refused("invalid_space_settings", type_fields=[drawing])
         refused("field_bound_twice", outputs={**outputs, "opinion": outputs["checks"]})
-        refused("field_bound_twice", outputs={**outputs, "report": "f_plan"})
-        refused("field_bound_twice", type_fields=[plan, drawing], outputs={**outputs, "report": "f_drawing"})
-        refused("invalid_output_field", outputs={**outputs, "report": "f_gone"})
-        refused("invalid_output_field", outputs={**outputs, "report": outputs["opinion"]})
         refused("invalid_feedback_source", type_fields=[plan, drawing], outputs={**outputs, "feedback": {"f_drawing": "feedback"}})
         conclusion = outputs["conclusion"]
         wrong_option = {**conclusion, "options": {**conclusion["options"], "PASS": "missing"}}
@@ -606,10 +601,8 @@ def test_explicit_bindings_are_scoped_versioned_and_never_derived_from_titles(au
         host.definitions[0]["field_name"] = "会议纪要"
         assert client.post(path, json=story).json()["settings"] == saved
         refused("settings_changed")
-        report = {**chosen, "outputs": {**outputs, "report": "f_other"}}
-        revised = client.post(path, json={**save, "expected_revision": saved["revision"], "settings": report}).json()["settings"]
+        revised = client.post(path, json={**save, "expected_revision": saved["revision"], "settings": chosen}).json()["settings"]
         assert revised["type_fields"] == [plan] and revised["revision"] > saved["revision"]
-        assert client.post(path, json=story).json()["settings"]["outputs"] == report["outputs"]
         host.definitions[0]["field_key"] = "replacement"
         save["expected_revision"] = revised["revision"]
         refused("field_not_attachment")
@@ -832,15 +825,12 @@ class NativeSpace:
         feedback: dict | None = None,
         checks: str = "field_checks",
         opinion: str = "field_opinion",
-        report: str | None = None,
         confirm_delivery: bool = False,
         scope: dict | None = None,
     ) -> dict:
         self.acting(self.admin_key)
         rows = [{"field_key": "field_files", "type_code": CONTROL_PLAN, "reference": False}] if type_fields is None else type_fields
         outputs = output_bindings(opinion=opinion, checks=checks, feedback=feedback)
-        if report is not None:
-            outputs["report"] = report
         path = "/integrations/meego/configuration"
         body = {"code": "good-code", "plugin_id": CUSTOMER_PLUGIN, "project_key": "A", "work_item_type_key": "story", "scope": scope or {"kind": "work_item"}}
         current = self.client.post(path, json={**body, "operation": "read"}).json()["settings"]
@@ -1349,7 +1339,6 @@ def test_a_round_is_written_to_its_work_item_as_it_is_accepted_and_as_it_ends_by
 
     with NativeSpace(auth_store_factory, monkeypatch, feishu_trial_quota_overrides={FieldDefinitionHost().enterprise: 2000}) as space:
         client, host = space.client, space.host
-        options = CONCLUSION_OPTIONS
         # An existing conclusion is cleared while the new round runs.
         host.values["field_ppap"] = "702"
         supplier = space.enter(space.supplier_key)
@@ -1379,10 +1368,10 @@ def test_a_round_is_written_to_its_work_item_as_it_is_accepted_and_as_it_ends_by
         assert writeback() and not writeback()
         with space.seed._conn() as conn:
             stored = meego_writebacks.jobs_of(conn, first)[meego_writebacks.RESULT]["payload"]["opinion"]
-        label = {"PASS": "符合", "NG": "不符合", "UNKNOWN": "待审核"}[stored["conclusion"]]
+        label = {"PASS": "符合", "NG": "不符合", "UNKNOWN": "尚有未确定项"}[stored["conclusion"]]
         assert stored["number"] == 1
-        assert host.values["field_ppap"] == next(option["value"] for option in options if option["label"] == label)
-        assert host.values["field_opinion"].startswith("**PPAP 第 1 轮意见")
+        assert host.values["field_ppap"] == output_bindings()["conclusion"]["options"][stored["conclusion"]]
+        assert "第 1 轮" in host.values["field_opinion"]
         assert "送审 1 份" in host.values["field_opinion"]
         shown = client.get(ITEM + "/summary", headers=supplier).json()
         assert (shown["round"]["outcome"], shown["writeback"], shown.get("audit_conclusion")) == ("complete", "done", label)
@@ -1412,7 +1401,7 @@ def test_a_round_is_written_to_its_work_item_as_it_is_accepted_and_as_it_ends_by
 
         finish_round()
         assert writeback() and not writeback()
-        assert host.values["field_opinion"].startswith("**PPAP 第 2 轮意见")
+        assert "第 2 轮" in host.values["field_opinion"]
         assert {writer for writer, _ in host.item_writes[writes:]} == {second_admin}
 
 
@@ -1456,7 +1445,7 @@ def test_a_writeback_waits_out_feishu_project_being_unreachable_and_leaves_a_con
         assert audit is not None and space.worker.complete_job(audit, "test-worker", {"findings": [], "coverage": {}}, "succeeded")
         assert job(meego_writebacks.RESULT)[0] == "queued"
         assert space.writeback() and job(meego_writebacks.RESULT)[0] == "succeeded"
-        assert host.values["field_ppap"] == "701" and host.values["field_opinion"].startswith("**PPAP 第 1 轮意见")
+        assert host.values["field_ppap"] == "701" and "第 1 轮" in host.values["field_opinion"]
 
 
 def signature_question(file_id: str, clause: str, rule_text: str) -> ClauseProof:
@@ -1617,7 +1606,7 @@ def test_a_batch_delivers_checks_once_and_refuses_a_second_charge_for_the_same_b
         assert space.summary()["can_submit"]
         round_id = space.written_round(unable=2)
         shown = space.summary()
-        assert shown["audit_conclusion"] == "待审核"
+        assert shown["audit_conclusion"] == "尚有未确定项"
         assert shown["pending"] == 2 and "checks" not in shown and "check_groups" not in shown
         details = space.items(round_id)
         assert details["checks_state"] == "shown" and sum(g["count"] for g in details["check_groups"]) == 2
@@ -1801,7 +1790,11 @@ def test_same_named_attachments_in_one_field_are_distinguishable_in_the_file_lis
         labels = {group["file"] for group in details["groups"]}
         assert len(labels) == 2
         assert all(original["name"] in label for label in labels)
-        assert labels == {g["file"] for g in details["check_groups"]} == {entry["display_name"] for entry in space.summary()["materials"]["entries"]}
+        space.host.files.reverse()
+        links = {entry["source_key"]: entry["display_name"] for entry in space.summary()["materials"]["entries"]}
+        assert len(links) == 2 and labels == set(links.values())
+        for groups in (details["groups"], details["check_groups"]):
+            assert {g["source_key"]: g["file"] for g in groups} == links
 
 
 def test_same_named_target_and_reference_point_to_the_audited_original_only_while_both_are_visible(auth_store_factory, monkeypatch):
@@ -1944,7 +1937,7 @@ def test_configuration_restores_delivery_without_switching_writers_for_an_invali
         host.reject_requests = {}
         space.space_info(second_admin)
         space.write_all()
-        assert space.job(round_id, "result")[0] == "succeeded" and host.values["field_opinion"].startswith("**PPAP 第 1 轮意见")
+        assert space.job(round_id, "result")[0] == "succeeded" and "第 1 轮" in host.values["field_opinion"]
         assert space.charged()[0] == 1
 
 
@@ -2025,6 +2018,61 @@ def test_changed_recipients_pause_a_queued_result_until_the_confirmed_targets_ar
         assert space.items(round_id)["checks_state"] == "shown" and space.charged() == charged
 
 
+def test_reading_a_finished_round_requires_its_originals_not_an_additional_empty_field(auth_store_factory, monkeypatch):
+    with WrittenSpace(auth_store_factory, monkeypatch) as space:
+        rid = space.written_round(unable=1, reports=True)
+        path = ITEM + "/report?round_id=" + rid
+        charged = space.charged()
+        space.host.definitions.append({"field_key": "extra", "field_type_key": "multi_file", "field_name": "新增资料"})
+        space.configure(
+            [
+                {"field_key": "field_files", "type_code": CONTROL_PLAN, "reference": False},
+                {"field_key": "extra", "type_code": MATERIAL, "reference": False},
+            ]
+        )
+        space.write_all()
+        space.host.hidden[space.supplier_key] = {"extra"}
+        shown = space.summary()
+        assert not shown["can_submit"] and shown["items_round"] == rid and shown["report_available"]
+        assert space.items(rid)["checks_state"] == "shown"
+        assert space.client.get(path, headers=space.supplier).content.startswith(b"%PDF-")
+        space.host.hidden[space.supplier_key] = {"field_files"}
+        assert not space.summary()["report_available"]
+        assert space.client.get(path, headers=space.supplier).status_code == 403
+        assert space.charged() == charged
+
+
+def test_unrelated_output_change_preserves_read_access_but_a_new_check_destination_cannot_inherit_it(auth_store_factory, monkeypatch):
+    with WrittenSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        host.definitions += [
+            {"field_key": "new_opinion", "field_type_key": "multi_text", "field_name": "供应商反馈"},
+            {"field_key": "new_checks", "field_type_key": "multi_text", "field_name": "核对项"},
+        ]
+        rid = space.written_round(unable=1, reports=True)
+        download = ITEM + "/report?round_id=" + rid
+        before = space.summary()
+        original = space.items(rid)
+        charged = space.charged()
+        assert before["report_available"] and original["checks_state"] == "shown"
+
+        space.configure(opinion="new_opinion")
+        space.write_all()
+        shown = space.summary()
+        assert shown["materials"] == before["materials"] and shown["items_round"] == rid
+        assert space.items(rid) == original and not host.values.get("new_opinion")
+        assert space.client.get(download, headers=space.supplier).content.startswith(b"%PDF-")
+
+        # Even an exact copy of the summary in a different field cannot grant access.
+        host.values["new_checks"] = host.values["field_checks"]
+        space.configure(opinion="new_opinion", checks="new_checks")
+        restricted = space.items(rid)
+        assert restricted["checks_state"] == "unavailable" and "check_groups" not in restricted and "checks" not in restricted
+        assert space.client.get(download, headers=space.supplier).status_code == 403
+        assert not space.summary()["can_submit"]
+        assert space.charged() == charged
+
+
 def test_explicit_redirect_reuses_the_current_result_and_only_removes_unedited_old_content(auth_store_factory, monkeypatch):
     with WrittenSpace(auth_store_factory, monkeypatch) as space:
         host = space.host
@@ -2083,7 +2131,7 @@ def test_copied_result_fields_do_not_prevent_the_first_audit_of_a_new_work_item(
         assert summary["writeback"] == "done" and summary["items_round"] == rid
         assert summary["round"]["number"] == 1 and summary["audited_count"] == 1
         assert values["field_ppap"] == "702" and summary["audit_conclusion"] == "不符合"
-        assert "第 1 轮意见" in values["field_opinion"] and "送审 1 份" in values["field_opinion"]
+        assert "第 1 轮" in values["field_opinion"] and "送审 1 份" in values["field_opinion"]
         assert "第 1 轮" in values["field_checks"] and "待客户裁决 1 项" in values["field_checks"]
         assert "来源工作项" not in values["field_opinion"] + values["field_checks"]
         details = space.items(rid)
@@ -2159,7 +2207,7 @@ def test_the_control_lists_the_items_of_the_latest_round_as_its_records_were_wri
         shown = space.summary()
         [file] = shown["materials"]["entries"]
         assert all(part in opinion for part in ("第 1 轮", "送审 1 份", f"{file['result']['rating']} 1 份", "1 处", "PPAP 审核"))
-        assert all(part in checks for part in ("第 1 轮", "待客户裁决 2 项", "PPAP 审核"))
+        assert all(part in checks for part in ("第 1 轮", "待客户裁决 2 项"))
         assert "没有写检验频次" not in opinion + checks and "需要核对签字是否齐全" not in opinion + checks
         delivered = [row for group in listed["check_groups"] for row in group["rows"]]
         assert [(row["number"], row["location"], row["check"], row["category"]) for row in delivered] == [(check.number, check.location, check.check, "customer") for check in sheet.checks]
@@ -2324,7 +2372,7 @@ def test_enterprise_answer_before_delivery_does_not_change_frozen_checks_or_pack
 
         space.write_all()
         shown = space.summary()
-        assert shown["audit_conclusion"] == "待审核" and shown["pending"] == 1
+        assert shown["audit_conclusion"] == "尚有未确定项" and shown["pending"] == 1
         assert space.host.values["field_ppap"] == output_bindings()["conclusion"]["options"]["UNKNOWN"]
         (check,) = original["checks"]
         (delivered,) = [row for group in space.items(round_id)["check_groups"] for row in group["rows"]]
@@ -2428,7 +2476,7 @@ def test_each_file_is_audited_as_the_type_of_the_field_it_sits_in_and_unbound_fi
         host.attachments["field_other"].append({"uid": "other-3", "name": "补充纪要.xlsx", "size": "1KB", "type": "application/vnd.ms-excel"})
         assert space.client.post(EVENTS, json=materials_event("unbound-changed", field="field_other")).status_code == 200
         space.write_all()
-        assert space.summary()["audit_conclusion"] == "待审核"
+        assert space.summary()["audit_conclusion"] == "尚有未确定项"
         host.attachments["field_drawing"][0]["uid"] = "drawing-2"
         assert space.client.post(EVENTS, json=materials_event("drawing-changed", field="field_drawing")).status_code == 200
         space.write_all()

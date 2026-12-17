@@ -5,7 +5,7 @@ import { toast } from '../../shared/feedback';
 import { onHost, request } from '../../hosted/client';
 import { evidenceUnavailable, lostAccess, refused, say } from '../../shared/ppap';
 import type { Face } from './Frame';
-import type { Round, SavedFile } from './status';
+import type { Round, SavedFile, fileLinks } from './status';
 
 function FileIcon({ name }: { name: string }) {
   if (/\.pdf$/i.test(name)) return <IconPdf className="ppap-red" />;
@@ -25,13 +25,14 @@ function FileResult({ file, download }: { file: SavedFile; download: Download | 
   const { rating, conclusion, ng, pending } = result;
   const same = rating === conclusion || (rating === '通过' && conclusion === 'PASS') || (rating === '不通过' && conclusion === 'NG');
   const verdict = conclusion === 'NG' ? '不符合（NG）' : conclusion === 'PASS' ? '符合（PASS）' : conclusion;
-  const clauses = [ng ? `不符合 ${ng} 条` : '', pending ? `待审核 ${pending} 条` : ''].filter(Boolean);
+  const grade = (value: string) => value === '待审核' ? '待判断' : value;
+  const clauses = [ng ? `不符合 ${ng} 条` : '', pending ? `待判断 ${pending} 条` : ''].filter(Boolean);
   const progress = report_state === 'pending' ? '生成中' : report_state === 'failed' ? '生成失败' : '';
   return <>
     <span className="ppap-file-result">
-      <span><span className="ppap-file-label">{rating ? '总评' : '结论'} </span><strong>{rating || verdict}</strong></span>
-      {rating && !same && <span className="ppap-muted"><span>结论 </span>{verdict}</span>}
-      {rating === '通过' && !!pending && <span className="ppap-muted">计入待审核</span>}
+      <span><span className="ppap-file-label">{rating ? '总评' : '结论'} </span><strong>{grade(rating || verdict)}</strong></span>
+      {rating && !same && <span className="ppap-muted"><span>结论 </span>{grade(verdict)}</span>}
+      {rating === '通过' && !!pending && <span className="ppap-muted">计入待判断</span>}
     </span>
     <span className="ppap-file-clauses"><span className="ppap-file-label">需处理条款 </span>
       <span className="ppap-clause-counts">
@@ -46,7 +47,7 @@ function FileResult({ file, download }: { file: SavedFile; download: Download | 
   </>;
 }
 
-type Files = {
+export type Files = {
   entries: SavedFile[];
   refreshing: boolean;
   completed: boolean;
@@ -54,8 +55,11 @@ type Files = {
   download: Download | null;
 };
 
-export function SavedFiles({ entries, refreshing, completed, results, download }: Files) {
-  const [page, setPage] = useState(1);
+export type FilePage = number | { source: string; link: string };
+
+export function SavedFiles({ entries, refreshing, completed, results, download, links, page, setPage }: Files & {
+  links: ReturnType<typeof fileLinks>; page: FilePage; setPage: (page: number) => void;
+}) {
   const list = useRef<HTMLElement>(null);
   const resume = useRef<HTMLElement | null>(null);
   // Capture before the change removes the old result and its download controls.
@@ -76,9 +80,17 @@ export function SavedFiles({ entries, refreshing, completed, results, download }
     }
     resume.current = null;
   }, [refreshing]);
-  const current = Math.min(page, Math.ceil(entries.length / PAGE_SIZE));
+  const selected = typeof page === 'number' ? page : 1 + Math.floor(entries.findIndex(file => file.source_key === page.source) / PAGE_SIZE);
+  const current = Math.max(1, Math.min(selected, Math.ceil(entries.length / PAGE_SIZE)));
   const start = (current - 1) * PAGE_SIZE;
   const end = Math.min(start + PAGE_SIZE, entries.length);
+  useLayoutEffect(() => {
+    if (typeof page === 'number') return;
+    const source = document.getElementById(page.link);
+    const target = source ?? list.current;
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: source ? 'center' : 'start' });
+  }, [page]);
   function turn(next: number) {
     setPage(next);
     list.current?.focus({ preventScroll: true });
@@ -87,7 +99,7 @@ export function SavedFiles({ entries, refreshing, completed, results, download }
   const references = entries.filter(file => file.reference).length;
   const label = references === entries.length ? '仅比对文件' : references ? '送审与比对文件' : '送审文件';
   const priced = !completed && entries.some(file => file.max_points != null);
-  return <section ref={list} tabIndex={-1} className={`ppap-scope-files${results ? ' ppap-results' : ''}`}
+  return <section id="ppap-sources" ref={list} tabIndex={-1} className={`ppap-scope-files${results ? ' ppap-results' : ''}`}
     aria-label="已保存的资料" aria-busy={refreshing}>
     {entries.length > PAGE_SIZE && <div className="ppap-file-pages">
       <span aria-live="polite">第 {start + 1}{end > start + 1 && `–${end}`} 份，共 {entries.length} 份</span>
@@ -103,10 +115,16 @@ export function SavedFiles({ entries, refreshing, completed, results, download }
       {priced && <span className="ppap-file-limit">用点上限</span>}
     </div>
     <ul aria-label={label}>{entries.slice(start, end).map((file, i) => {
-      const { name, display_name, reference, field_name, purpose, max_points } = file;
+      const { name, display_name, reference, field_name, purpose, max_points, source_key } = file;
+      const targets = source_key && !reference && links.get(source_key);
       return <li key={start + i}>
         <div className="ppap-source">
-          <span className="ppap-original"><FileIcon name={name} /><span>{display_name || name}</span></span>
+          <div className="ppap-original"><FileIcon name={name} /><div>
+            <span>{display_name || name}</span>
+            {targets && <div className="ppap-file-links">
+              {targets.map(({ id, label }) => <a key={id} id={`source-${id}`} href={`#${id}`}>{label}</a>)}
+            </div>}
+          </div></div>
           <span className="ppap-file-origin"><span className="ppap-file-label">附件栏 </span><span>{field_name}</span></span>
           <span className="ppap-file-use">
             <span className={reference || !purpose ? 'ppap-file-role' : 'ppap-file-label'}>{reference ? '仅比对' : '送审'}</span>

@@ -10,7 +10,7 @@ type ChoiceProps = {
   selected?: string;
   busy: boolean;
   readOnly?: boolean;
-  optional?: string;
+  optional?: boolean;
   onChange: (key: string) => void;
 };
 
@@ -24,13 +24,12 @@ export function Choice({ label, options, selected, busy, readOnly, optional, onC
   const current = options.find(o => o.key === selected);
   const unavailable = !!selected && !current;
   const missing = selected + '（已不可用）';
-  const choices = readOnly ? [] : options.map(o => ({ value: o.key, label: title(o, options) }));
-  if (optional) choices.unshift({ value: '', label: optional });
   return <div className="configuration-cell">
     <span id={id}>{label}</span>
-    {readOnly ? <strong className={unavailable ? 'configuration-warning' : undefined}>{current ? title(current, options) : unavailable ? missing : optional ?? '未设置'}</strong> :
-      <Select aria-labelledby={id} placeholder="请选择" value={selected || (optional ? '' : undefined)}
-        disabled={busy} filter showClear={!!optional && !!selected} invalid={unavailable} optionList={choices}
+    {readOnly ? <strong className={unavailable ? 'configuration-warning' : undefined}>{current ? title(current, options) : unavailable ? missing : '未设置'}</strong> :
+      <Select aria-labelledby={id} placeholder={optional ? '不单独写入' : '请选择'} value={selected || undefined}
+        disabled={busy} filter showClear={optional} invalid={unavailable}
+        optionList={options.map(o => ({ value: o.key, label: title(o, options) }))}
         onChange={value => { if (value || optional) onChange(String(value ?? '')); }} />}
     {!readOnly && unavailable && <span role="alert">{missing}</span>}
   </div>;
@@ -39,7 +38,6 @@ export function Choice({ label, options, selected, busy, readOnly, optional, onC
 type Props = { plan: Plan; draft: Settings; busy: boolean; readOnly: boolean; change: (settings: Settings) => void };
 
 const column = ({ field_key, name }: { field_key: string; name: string }) => ({ key: field_key, name });
-const distinguish = (option: Option, _: number, all: Option[]) => ({ ...option, name: title(option, all) });
 const purposeKey = (row: Mapping) => row.type_code && (row.reference ? 'reference/' : 'audit/') + row.type_code;
 
 export function Mappings({ plan, draft, busy, readOnly, change }: Props) {
@@ -50,7 +48,8 @@ export function Mappings({ plan, draft, busy, readOnly, change }: Props) {
     ...(standard?.reference_kinds ?? []).map(t => ({ ...t, reference: true })),
   ].map(t => ({ ...t, key: purposeKey({ field_key: '', type_code: t.code, reference: t.reference }),
     name: (t.reference ? '仅比对 · ' : '送审 · ') + t.name }));
-  const fields = plan.catalog.map(column).map(distinguish).filter(field => field.key !== outputs.report);
+  const all = plan.catalog.map(column);
+  const fields = all.map(option => ({ ...option, name: title(option, all) }));
   const available = fields.filter(field => !rows.some(row => row.field_key === field.key));
   const texts = plan.output_catalog.filter(f => f.type === 'multi_text').map(column);
   const shared = { busy, readOnly };
@@ -91,7 +90,7 @@ export function Mappings({ plan, draft, busy, readOnly, change }: Props) {
               if (chosen) update(index, { ...row, type_code: chosen.code, reference: chosen.reference });
             }} />
           {showFeedback && row.field_key && !row.reference && (!readOnly || target) ?
-            <Choice {...shared} label={readOnly ? '附件旁反馈' : '附件旁反馈（可选）'} selected={target} options={texts} optional="不单独写入"
+            <Choice {...shared} label={readOnly ? '附件旁反馈' : '附件旁反馈（可选）'} selected={target} options={texts} optional
               onChange={key => {
                 const feedback = { ...outputs.feedback };
                 if (key) feedback[row.field_key] = key;
@@ -117,11 +116,9 @@ export function Mappings({ plan, draft, busy, readOnly, change }: Props) {
 
 export function Destinations({ plan, draft, busy, readOnly, change }: Props) {
   const { outputs } = draft;
-  const { conclusion, checks, opinion, report } = outputs;
+  const { conclusion, checks, opinion } = outputs;
   const selects = plan.output_catalog.filter(f => f.type === 'select');
   const texts = plan.output_catalog.filter(f => f.type === 'multi_text').map(column);
-  const reports = plan.output_catalog.filter(f => f.type === 'multi_file').map(column).map(distinguish)
-    .filter(field => !draft.type_fields.some(row => row.field_key === field.key));
   const options = selects.find(f => f.field_key === conclusion.field_key)?.options ?? [];
   const shared = { busy, readOnly };
   const set = (values: Partial<Outputs>) => change({ ...draft, outputs: { ...outputs, ...values } });
@@ -139,13 +136,5 @@ export function Destinations({ plan, draft, busy, readOnly, change }: Props) {
         label={'「' + conclusions[code] + '」写为'} options={options} selected={conclusion.options[code]}
         onChange={key => set({ conclusion: { ...conclusion, options: { ...conclusion.options, [code]: key } } })} />)}
     </div>}
-    <div className={readOnly ? undefined : 'configuration-grid'}>
-      <Choice {...shared} label={readOnly ? '本轮整包报告' : '本轮整包报告（可选）'} selected={report}
-        options={reports} optional="仅在插件下载" onChange={key => set({ report: key || undefined })} />
-      {!readOnly && <p>
-        如需自动写入 PDF，请{reports.length ? '选择' : '先在飞书项目添加'}专用附件栏。
-        仅向有权查看全部原件和核对项的人开放只读权限，允许写回账号上传和移除文件。PPAP 收到换件通知后才会撤下旧报告。
-      </p>}
-    </div>
   </section>;
 }
