@@ -1,3 +1,5 @@
+import type { Input } from '../../shared/channel';
+
 export type Submission = {
   request_id: string;
   state: 'preparing' | 'accepted' | 'blocked';
@@ -66,6 +68,20 @@ export type Summary = {
   standard: string | null;
   watch_field_keys: string[];
 };
+
+export type PendingSubmissions = Map<Summary['node_id'], Input<'submit'>>;
+
+/** A confirmed receipt or refusal can settle only the request it answers. */
+export function settle(pending: PendingSubmissions, node: Summary['node_id'], command: Input<'submit'>) {
+  return pending.get(node) === command && pending.delete(node);
+}
+
+export function reconcile(pending: PendingSubmissions, summary: Summary) {
+  const command = pending.get(summary.node_id);
+  if (command && (command.expected_basis !== summary.submission_basis || command.request_id === summary.submission?.request_id)) {
+    pending.delete(summary.node_id);
+  }
+}
 
 /** One row of a file's group: an item numbered k-n, or a pointer to an item numbered in another file's group. */
 export type ItemRow =
@@ -172,7 +188,7 @@ const delivery: Record<NonNullable<Summary['writeback']>, string> = {
   pending: '正在将结果写入飞书。',
   recovering: '正在自动恢复写回，无需为此重新送审。',
   partial: '部分结果已写入飞书，其余正在自动恢复，无需为此重新送审。',
-  configuration: '结果字段已变更，请空间管理员核对字段绑定。',
+  configuration: '结果写回已暂停，请空间管理员恢复本轮原有的字段绑定。',
   partial_failed: '部分结果已写入飞书，请空间管理员检查其余字段和写入权限。',
   failed: '结果未写入飞书，请空间管理员检查结果字段和写入权限。',
 };

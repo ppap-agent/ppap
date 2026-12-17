@@ -828,26 +828,3 @@ def test_reader_must_see_the_original_in_the_configured_node_before_feedback_is_
     steps = Steps(host, ITEM, ROUND, "result", {**CONTRACT, "scope": scope})
     receipt = steps.text("writer", "本轮意见", reader_key="supplier", materials=[{"field_key": "f_plan", "uid": "a1"}])
     assert receipt["state"] not in DONE and not host.writes
-
-
-def test_rebinding_withdraws_only_the_owned_text_and_keeps_the_other_delivery_receipts():
-    class Native(WorkItem):
-        def set_rich_fields(self, user_key, item, values, idempotency):
-            self.values.update(values)
-
-    host = Native([*DEFINITIONS, {"field_key": "f_checks", "field_type_key": "multi_text"}, {"field_key": "new_checks", "field_type_key": "multi_text"}])
-    previous = Steps(host, ITEM, ROUND, "result", CONTRACT)
-    proof = previous.text("writer", "原核对项", "checks")
-    receipts = {"materials": {"paused": True}, "opinion": previous.text("writer", "原意见"), "checks": proof}
-    host.values["f_opinion"] = "保留人工修改"
-    confirmation = {"outputs": {**OUTPUTS, "checks": "new_checks"}, "revision": 2}
-    assert previous.retire("writer", receipts, confirmation)["state"] == "written"
-    assert host.values["f_checks"] == ""
-    kept = previous.rebind_receipts(receipts, confirmation["outputs"])
-    assert kept["opinion"] == receipts["opinion"] and "checks" not in kept
-    active = Steps(host, ITEM, ROUND, "result", CONTRACT, confirmation)
-    assert active.text("writer", "原核对项", "checks")["state"] == "written"
-    assert host.values["new_checks"] == "原核对项" and host.values["f_opinion"] == "保留人工修改"
-    host.values["f_checks"] = "旧字段已修改"
-    previous.retire("writer", receipts, confirmation)
-    assert host.values["f_checks"] == "旧字段已修改"

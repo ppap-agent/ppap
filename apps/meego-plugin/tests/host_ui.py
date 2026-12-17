@@ -1868,13 +1868,12 @@ def test_admin_selects_one_source_and_maps_outputs_before_enabling(browser, dist
         pick(page, "核对项", "评审依据")
         expect(save).to_be_enabled()
         assert not api.saved
-        expect(ui(page).get_by_role("checkbox", name=re.compile("补写"))).to_have_count(0)
         save.click()
         # The receipt was lost. Only the configuration read back from PPAP may appear as active.
         expect(ui(page).get_by_role("button", name="修改配置")).to_be_visible()
         assert [request["operation"] for request in api.requests if request["operation"] != "read"] == ["save"]
         assert api.requests[-1]["operation"] == "read"
-        assert api.requests[-2]["expected_revision"] == 0 and "confirm_delivery" not in api.requests[-2]
+        assert api.requests[-2]["expected_revision"] == 0
         assert api.saved == {
             "scope": NODE if node else {"kind": "work_item"},
             "customer": "uaes",
@@ -1931,7 +1930,7 @@ def test_an_unlisted_binding_can_be_disabled_without_opening_its_missing_form(br
         page.close()
 
 
-def test_delivery_to_new_fields_needs_consent_for_the_exact_bindings(browser, dist):
+def test_admin_can_change_just_the_opinion_field_for_future_rounds(browser, dist):
     page = host_page(browser, 920)
     try:
         case = Host(page, dist)
@@ -1949,30 +1948,14 @@ def test_delivery_to_new_fields_needs_consent_for_the_exact_bindings(browser, di
         pick(page, "资料范围", "工作项")
         edit = ui(page).get_by_role("button", name="修改配置")
         edit.click()
-        consent = ui(page).get_by_role("checkbox", name=re.compile("补写"))
-        expect(consent).not_to_be_checked()
-        ui(page).get_by_text("补写到所选字段", exact=False).click()
-        expect(consent).to_be_checked()
-        pick(page, "审核意见", "就地整改")
-        expect(consent).not_to_be_checked()
         save = ui(page).get_by_role("button", name="保存并启用")
-        save.click()
-        edit.click()
-        assert "confirm_delivery" not in api.requests[-1]
         expect(save).to_be_disabled()
-        ui(page).get_by_text("补写到所选字段", exact=False).click()
-        expect(consent).to_be_checked()
+        pick(page, "审核意见", "就地整改")
         save.click()
         expect(edit).to_be_visible()
-        assert api.requests[-1]["confirm_delivery"] is True and api.requests[-1]["expected_revision"] == 3
-        edit.click()
-        expect(consent).not_to_be_checked()
-        ui(page).get_by_text("补写到所选字段", exact=False).click()
-        expect(consent).to_be_checked()
-        pick(page, "审核标准", "蔚来")
-        expect(consent).to_have_count(0)
-        pick(page, "审核标准", "联合汽车电子")
-        expect(consent).not_to_be_checked()
+        assert api.saved["revision"] == 3
+        assert api.saved["outputs"] == OUTPUTS | {"opinion": "feedback"}
+        expect(ui(page).get_by_text("就地整改", exact=True)).to_be_visible()
         case.checked()
     finally:
         page.close()

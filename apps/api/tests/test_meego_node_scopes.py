@@ -8,7 +8,8 @@ import pytest
 from product.meego import MeegoClient, WorkItemRef
 from product.store import meego_submissions as submissions
 
-from apps.api.tests.test_meego import PLUGIN, output_bindings, settings_for
+from apps.api.tests.test_meego import ITEM as ITEM_PATH
+from apps.api.tests.test_meego import PLUGIN, NativeSpace, output_bindings, settings_for
 
 ITEM = WorkItemRef("A", "story", "42")
 SUPPLIER = {"kind": "node", "template_id": "10", "node_id": "supplier"}
@@ -94,12 +95,12 @@ def test_native_template_and_node_isolate_concurrent_submissions_and_receipts(co
     ref = ITEM.object_ref()
     together = Barrier(4)
 
-    def send(scope, request_id, *, race=False):
+    def send(scope, request_id, *, race=False, basis="confirmed"):
         chosen, listed = view(scope["node_id"])
         name = next(node["name"] for node in listed["nodes"] if node["node_id"] == scope["node_id"])
         if race:
             together.wait(timeout=10)
-        return submissions.submit(store, admin, space, admin.subject, ref, request_id, chosen, listed["files"], None, listed["visible_sources"], node_name=name)
+        return submissions.submit(store, admin, space, admin.subject, ref, request_id, chosen, listed["files"], None, listed["visible_sources"], expected_basis=basis, node_name=name)
 
     # One supplier click delivered twice, alongside two distinct clicks on the other node.
     supplier_request = str(uuid4())
@@ -119,6 +120,8 @@ def test_native_template_and_node_isolate_concurrent_submissions_and_receipts(co
         assert submissions.load(store, sid)["node_name"] == name
         with pytest.raises(ValueError, match="idempotency_conflict"):
             send(other, sid)
+        with pytest.raises(ValueError, match="idempotency_conflict"):
+            send(own, sid, basis="changed")
         visible = view(own["node_id"])[1]["visible_sources"]
         assert submissions.read(store, space, ref, sid, visible, scope=other) is None
         with store._conn() as conn:
@@ -127,6 +130,39 @@ def test_native_template_and_node_isolate_concurrent_submissions_and_receipts(co
     assert view("trial")[0] is None and view(None)[0] == supplier
     row["template_id"] = 20
     assert view("supplier")[0] is None
+
+
+def test_required_psw_archive_blocks_trial_submission_before_download(auth_store_factory, monkeypatch):
+    with NativeSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        host.definitions.append({"field_key": "psw", "field_type_key": "multi_file", "field_name": "零件提交保证书"})
+        host.files[0]["name"] = "试装单.xlsx"
+        host.attachments["psw"] = [{**host.files[0], "uid": "psw", "name": "PSW.zip"}]
+        space.configure([{**ASSEMBLY, "field_key": "field_files"}, REFERENCE])
+        supplier = space.enter(space.supplier_key)
+        shown = space.client.get(ITEM_PATH + "/summary", headers=supplier).raise_for_status().json()
+        assert not shown["can_submit"] and shown["block"]["code"] == "unsupported_attachment_format"
+        assert "PSW.zip" in shown["block"]["message"]
+        request = str(uuid4())
+        assert space.submit(supplier, request).status_code == 409
+        assert space.submission(request) is None and not space.downloaded and space.charged() == (0, [])
+
+
+def test_receipt_without_original_basis_can_be_read_but_not_replayed(auth_store_factory, monkeypatch):
+    with NativeSpace(auth_store_factory, monkeypatch) as space:
+        space.configure()
+        supplier = space.enter(space.supplier_key)
+        path = ITEM_PATH + "/submissions"
+        command = space.submit_command(supplier)
+        sid = command["request_id"]
+        assert space.client.post(path, headers=supplier, json=command).status_code == 202
+        submissions.block(space.api, sid, "submission_changed")
+        with space.seed._conn() as conn:
+            conn.execute("UPDATE product.meego_submissions SET contract=contract-'expected_basis'-'expected_round_id' WHERE id=%s", (sid,))
+        receipt = space.client.get(f"{path}/{sid}", headers=supplier).raise_for_status().json()["submission"]
+        assert receipt["state"] == "blocked"
+        denied = space.client.post(path, headers=supplier, json=command)
+        assert (denied.status_code, denied.json()["error"]) == (409, "idempotency_conflict")
 
 
 def test_work_item_form_ignores_node_context(configured, monkeypatch):

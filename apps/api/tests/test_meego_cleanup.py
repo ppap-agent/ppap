@@ -41,7 +41,8 @@ def test_closed_submission_can_be_reclaimed_and_replayed_after_interrupted_objec
         objects = space.seed.objects
         tenant = UUID(str(space.tenant_id))
         old, current = uuid4(), uuid4()
-        space.submit(supplier, str(old)).raise_for_status()
+        command = space.submit_command(supplier, str(old))
+        space.client.post(ITEM + "/submissions", headers=supplier, json=command).raise_for_status()
         with pytest.raises(ValueError, match="not_closed_unaccepted"):
             cleanup(conn, objects, tenant, old, apply=True)
         space.prepare()
@@ -81,7 +82,7 @@ def test_closed_submission_can_be_reclaimed_and_replayed_after_interrupted_objec
         assert objects.data == before
         assert not conn.execute("SELECT 1 FROM product.file_versions WHERE id=%s", (vid,)).fetchone()
         assert not conn.execute("SELECT 1 FROM product.audit_drafts WHERE id=%s", (old_draft,)).fetchone()
-        assert space.submit(supplier, str(old)).raise_for_status().json()["submission"] == receipt
+        assert space.client.post(ITEM + "/submissions", headers=supplier, json=command).raise_for_status().json()["submission"] == receipt
         assert space.submission(str(current))[0] == "blocked"
         assert space.charged() == (0, [])
 
@@ -94,14 +95,15 @@ def test_reclaim_before_a_draft_exists_keeps_blocked_receipt_and_respects_file_v
         space.contents[space.host.files[0]["uid"]] = b"invalid workbook"
         objects = space.seed.objects
         before = dict(objects.data)
-        space.submit(supplier, str(request)).raise_for_status()
+        command = space.submit_command(supplier, str(request))
+        space.client.post(ITEM + "/submissions", headers=supplier, json=command).raise_for_status()
         space.prepare()
         receipt = space.client.get(ITEM + f"/submissions/{request}", headers=supplier).raise_for_status().json()["submission"]
         assert receipt["state"] == "blocked" and receipt["reason_code"] == "file_not_auditable"
         assert space.submission(str(request))[2] is None and objects.data != before
         cleanup(conn, objects, UUID(str(space.tenant_id)), request, apply=True)
         assert objects.data == before
-        assert space.submit(supplier, str(request)).raise_for_status().json()["submission"] == receipt
+        assert space.client.post(ITEM + "/submissions", headers=supplier, json=command).raise_for_status().json()["submission"] == receipt
         assert space.client.get(ITEM + "/summary", headers=supplier).raise_for_status().json()["submission"] == receipt
         space.host.hidden[space.supplier_key] = {"field_files"}
         hidden = space.client.get(ITEM + f"/submissions/{request}", headers=supplier).raise_for_status().json()["submission"]

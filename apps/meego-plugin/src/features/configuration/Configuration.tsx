@@ -1,17 +1,18 @@
 // Configuration uses a fresh auth code per request and never creates a host session.
-import { Button, Checkbox, ConfigProvider, Spin, Tag } from '@douyinfe/semi-ui';
+import { Button, ConfigProvider, Spin, Tag } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState } from 'react';
 import { request as host } from '../../hosted/client';
+import type { Input } from '../../shared/channel';
 import { useVisiblePanel } from '../../shared/visible-panel';
 import { toast } from '../../shared/feedback';
 import { PpapError, refused, say } from '../../shared/ppap';
-import { edit, emptySettings, problem, same, sameInputs, sameScope, type Plan, type SavedScope, type Scope, type Settings } from './settings';
+import { edit, emptySettings, problem, same, sameScope, type Plan, type SavedScope, type Scope, type Settings } from './settings';
 import { Choice, Destinations, Mappings } from './Mappings';
 import './style.css';
 
 type Target = { work_item_type_key?: string; scope?: Scope };
-type Operation = 'read' | 'save' | 'disable';
-type Change = { operation: Operation; expected_revision?: number; settings?: Settings; confirm_delivery?: true };
+type Change = Omit<Input<'configuration'>, keyof Target>;
+type Operation = Change['operation'];
 
 async function request(target: Target, change: Change): Promise<Plan> {
   const plan = await host('configuration', { ...target, ...change });
@@ -41,7 +42,6 @@ export default function Configuration() {
   const [plan, setPlan] = useState<Plan | null>(null);
   const [target, setTarget] = useState<Target>({});
   const [draft, setDraft] = useState<Settings | null>(null);
-  const [deliver, setDeliver] = useState(false);
   const [busy, setBusy] = useState<Operation | null>('read');
   const [failure, setFailure] = useState('');
   const [notice, setNotice] = useState('');
@@ -58,10 +58,9 @@ export default function Configuration() {
   const revision = saved?.revision ?? 0;
   const selected = draft ?? saved;
   const issue = selected && plan ? problem(plan, selected) : '';
-  const canDeliver = saved && draft && !issue && sameInputs(saved, draft);
 
   function change(next: Settings | null) {
-    setDeliver(false); setConfirmDisable(null); setDraft(next); setFailure(''); setNotice('');
+    setConfirmDisable(null); setDraft(next); setFailure(''); setNotice('');
   }
 
   async function run(next: Target, operation: Operation = 'read') {
@@ -75,9 +74,7 @@ export default function Configuration() {
     if (operation === 'save' && draft) {
       command.settings = edit(draft);
       command.expected_revision = revision;
-      if (canDeliver && deliver) command.confirm_delivery = true;
     }
-    setDeliver(false);
     if (operation === 'disable') command.expected_revision = confirmDisable?.revision;
     try {
       let result: Plan;
@@ -211,13 +208,10 @@ export default function Configuration() {
           </div>
         </> : selected && <>
           {issue && <p role="status" className="configuration-warning">{issue}</p>}
-          {canDeliver && <Checkbox checked={deliver} disabled={locked} onChange={event => setDeliver(!!event.target.checked)}>
-            将此范围内各工作项最新有效的审核结果补写到所选字段
-          </Checkbox>}
           <div className="ppap-row">
             {draft ? <>
               <Button disabled={locked} type="tertiary" onClick={reset}>取消</Button>
-              <Button loading={busy === 'save'} theme="solid" disabled={locked || !!issue || (!!saved && same(saved, draft) && !deliver)} onClick={() => void run(target, 'save')}>保存并启用</Button>
+              <Button loading={busy === 'save'} theme="solid" disabled={locked || !!issue || (!!saved && same(saved, draft))} onClick={() => void run(target, 'save')}>保存并启用</Button>
             </> : saved && <>
               <Button loading={busy === 'disable'} disabled={locked} theme="borderless" type="danger" onClick={() => setConfirmDisable(saved)}>停用</Button>
               <Button disabled={locked} theme="solid" onClick={() => change(edit(saved))}>修改配置</Button>

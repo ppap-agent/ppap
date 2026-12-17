@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { emptySettings, problem, same, sameInputs, sameScope } from '../src/features/configuration/settings.ts';
+import { emptySettings, problem, same, sameScope } from '../src/features/configuration/settings.ts';
 
 const option = (key) => ({ key, name: key });
 const field = (field_key, type) => ({ field_key, type, name: field_key });
@@ -58,16 +58,9 @@ test('a read-back must match the complete binding, including node and option ide
   assert.ok(!sameScope(node, { ...node, node_id: 'another' }));
   assert.ok(!sameScope(node, { kind: 'work_item' }));
   assert.ok(same(uaes, { ...uaes, type_fields: [drawing, cp] }));
+  assert.ok(!same(uaes, { ...uaes, type_fields: [cp] }));
+  assert.ok(!same(uaes, { ...uaes, type_fields: [cp, input('other', '图纸', true)] }));
+  assert.ok(!same(uaes, { ...uaes, customer: 'li' }));
   assert.ok(!same(uaes, { ...uaes, outputs: { ...outputs, feedback: {} } }));
   assert.ok(!same(uaes, { ...uaes, outputs: { ...outputs, conclusion: { ...outputs.conclusion, options: { PASS: 'bad', NG: 'ok', UNKNOWN: 'manual' } } } }));
-});
-
-test('changing the delivery destination keeps the same inputs, changing the material scope does not', () => {
-  const next = { ...uaes, outputs: { ...outputs, feedback: {} } };
-  assert.ok(sameInputs(uaes, next));
-  assert.ok(!same(uaes, next));
-  assert.ok(!sameInputs(uaes, { ...uaes, type_fields: [cp] }));
-  assert.ok(!sameInputs(uaes, { ...uaes, type_fields: [cp, input('other', '图纸', true)] }));
-  const cpOnly = { ...uaes, type_fields: [cp] };
-  assert.ok(!sameInputs(cpOnly, { ...cpOnly, customer: 'li' }));
 });

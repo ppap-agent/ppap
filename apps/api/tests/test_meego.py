@@ -225,31 +225,19 @@ def test_acceptance_rejects_frozen_files_that_are_not_current_meego_attachments(
             )
         return round_id
 
-    seen: list[set[str]] = []
-
-    def allow(_object_ref, refs):
-        seen.append(set(refs))
-
+    current = frozenset({f"{work_item['object_ref']}/{FILE_UID}"})
     bound_task = draft(2, [attached.id, unsourced], writeback=work_item)
     with pytest.raises(ValueError, match="^meego_material_changed$"):
-        store.confirm_audit_task(principal, bound_task, str(uuid.uuid4()), 0, check_meego_materials=allow)
-    assert seen == []
+        store.confirm_audit_task(principal, bound_task, str(uuid.uuid4()), 0, meego_sources=current)
 
     inherited = finished_round()
     missing_task = draft(3, [unsourced], predecessor_id=inherited)
     with pytest.raises(ValueError, match="^meego_material_changed$"):
-        store.confirm_audit_task(principal, missing_task, str(uuid.uuid4()), 0, check_meego_materials=allow)
-    assert seen == []
-
-    def live(object_ref, refs):
-        seen.append(set(refs))
-        if not refs <= {object_ref + "/replacement"}:
-            raise ValueError("meego_material_changed")
+        store.confirm_audit_task(principal, missing_task, str(uuid.uuid4()), 0, meego_sources=current)
 
     stale_task = draft(4, [attached.id], predecessor_id=inherited)
     with pytest.raises(ValueError, match="^meego_material_changed$"):
-        store.confirm_audit_task(principal, stale_task, str(uuid.uuid4()), 0, check_meego_materials=live)
-    assert seen == [{f"{work_item['object_ref']}/{FILE_UID}"}]
+        store.confirm_audit_task(principal, stale_task, str(uuid.uuid4()), 0, meego_sources=frozenset({work_item["object_ref"] + "/replacement"}))
 
     elsewhere = draft(5, [attached.id], writeback=work_item)
     with pytest.raises(ValueError, match="^meego_submit_in_work_item$"):
@@ -825,7 +813,6 @@ class NativeSpace:
         feedback: dict | None = None,
         checks: str = "field_checks",
         opinion: str = "field_opinion",
-        confirm_delivery: bool = False,
         scope: dict | None = None,
     ) -> dict:
         self.acting(self.admin_key)
@@ -835,7 +822,7 @@ class NativeSpace:
         body = {"code": "good-code", "plugin_id": CUSTOMER_PLUGIN, "project_key": "A", "work_item_type_key": "story", "scope": scope or {"kind": "work_item"}}
         current = self.client.post(path, json={**body, "operation": "read"}).json()["settings"]
         settings = {"customer": customer, "type_fields": rows, "outputs": outputs}
-        configured = self.client.post(path, json={**body, "operation": "save", "expected_revision": current["revision"] if current else 0, "settings": settings, "confirm_delivery": confirm_delivery})
+        configured = self.client.post(path, json={**body, "operation": "save", "expected_revision": current["revision"] if current else 0, "settings": settings})
         assert configured.status_code == 200, configured.text
         return configured.json()["settings"]
 
@@ -1086,12 +1073,13 @@ def test_a_supplier_submits_once_from_the_shared_enterprise_balance(auth_store_f
         # The supplier asks; the same request is taken once.
         space.acting(space.supplier_key)
         assert client.get(ITEM + "/summary", headers=supplier).json()["can_submit"] is True
-        first = str(uuid.uuid4())
-        taken = space.submit(supplier, first)
+        command = space.submit_command(supplier)
+        first = command["request_id"]
+        taken = client.post(ITEM + "/submissions", headers=supplier, json=command)
         assert taken.status_code == 202, taken.text
         assert set(taken.json()["submission"]) == {"request_id", "state", "reason_code", "reason"}
         assert (taken.json()["submission"]["request_id"], taken.json()["submission"]["state"]) == (first, "preparing")
-        again = space.submit(supplier, first)
+        again = client.post(ITEM + "/submissions", headers=supplier, json=command)
         assert (again.status_code, again.json()["submission"]) == (200, taken.json()["submission"])
         summary = client.get(ITEM + "/summary", headers=supplier).json()
         assert (summary["can_submit"], summary["block"]["code"]) == (False, "submission_preparing")
@@ -1102,7 +1090,7 @@ def test_a_supplier_submits_once_from_the_shared_enterprise_balance(auth_store_f
         assert client.get(ITEM + f"/submissions/{uuid.uuid4()}", headers=supplier).status_code == 404
         receipt = client.get(ITEM + f"/submissions/{first}", headers=supplier).raise_for_status().json()["submission"]
         assert receipt["state"] == "accepted"
-        assert space.submit(supplier, first).raise_for_status().json()["submission"] == receipt
+        assert client.post(ITEM + "/submissions", headers=supplier, json=command).raise_for_status().json()["submission"] == receipt
         assert space.space_info()["points"] == {"total": 2000, "used": 500, "remaining": 1500}
         with space.seed._conn() as conn:
             supplier_id = conn.execute("SELECT user_id::text FROM product.identities WHERE provider = 'meego' AND subject = %s", (space.supplier_key,)).fetchone()[0]
@@ -1649,20 +1637,6 @@ def test_material_selection_is_kept_from_display_through_preparation(auth_store_
         assert space.charged() == (0, [])
 
 
-def test_a_click_that_finds_the_work_item_being_written_is_told_to_try_again(auth_store_factory, monkeypatch):
-    with WrittenSpace(auth_store_factory, monkeypatch) as space:
-        monkeypatch.setattr("api.meego_routes.CLICK_WAIT_SECONDS", 0.0)
-        space.acting(space.supplier_key)
-        command = space.submit_command(space.supplier)
-        with space.seed._conn() as holder:
-            assert holder.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", ("meego-writeback:" + OBJECT_REF,)).fetchone() == (True,)
-            busy = space.client.post(ITEM + "/submissions", json=command, headers=space.supplier)
-            assert (busy.status_code, busy.json()["error"]) == (409, "work_item_busy")
-            holder.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", ("meego-writeback:" + OBJECT_REF,))
-        assert space.submission(command["request_id"]) is None and space.charged() == (0, [])
-        assert space.client.post(ITEM + "/submissions", json=command, headers=space.supplier).status_code == 202
-
-
 def test_bound_field_events_recheck_the_full_basis_and_never_charge(auth_store_factory, monkeypatch):
     from product.meego_writeback import void_text
     from product.store import meego_writebacks
@@ -2042,6 +2016,8 @@ def test_changed_recipients_pause_a_queued_result_until_the_confirmed_targets_ar
         assert host.values == before
         assert space.job(round_id, "result")[2]["reason"] == "writeback_outputs_changed"
         assert space.summary()["writeback"] == "configuration"
+        space.space_info()
+        assert space.summary()["writeback"] == "configuration"
         space.configure()
         space.write_all()
         assert not host.values.get("public") and host.values["field_checks"] != before["field_checks"]
@@ -2093,9 +2069,15 @@ def test_unrelated_output_change_preserves_read_access_but_a_new_check_destinati
         assert space.items(rid) == original and not host.values.get("new_opinion")
         assert space.client.get(download, headers=space.supplier).content.startswith(b"%PDF-")
 
-        # Even an exact copy of the summary in a different field cannot grant access.
-        host.values["new_checks"] = host.values["field_checks"]
         space.configure(opinion="new_opinion", checks="new_checks")
+        space.write_all()
+        assert not host.values.get("new_checks") and not host.values.get("new_opinion")
+        assert space.items(rid) == original
+        assert space.client.get(download, headers=space.supplier).content.startswith(b"%PDF-")
+
+        # Access to a copy in the new field cannot substitute for access to the original.
+        host.values["new_checks"] = host.values["field_checks"]
+        host.hidden[space.supplier_key] = {"field_checks"}
         restricted = space.items(rid)
         assert restricted["checks_state"] == "unavailable" and "check_groups" not in restricted and "checks" not in restricted
         assert space.client.get(download, headers=space.supplier).status_code == 403
@@ -2103,21 +2085,27 @@ def test_unrelated_output_change_preserves_read_access_but_a_new_check_destinati
         assert space.charged() == charged
 
 
-def test_explicit_redirect_reuses_the_current_result_and_only_removes_unedited_old_content(auth_store_factory, monkeypatch):
+def test_after_rebinding_a_replacement_withdraws_only_the_original_delivery(auth_store_factory, monkeypatch):
     with WrittenSpace(auth_store_factory, monkeypatch) as space:
         host = space.host
         host.definitions += [
             {"field_key": "new_checks", "field_type_key": "multi_text", "field_name": "评审人核对"},
             {"field_key": "new_opinion", "field_type_key": "multi_text", "field_name": "供应商反馈"},
         ]
-        round_id = space.written_round(ng=1, unable=1)
-        charged, before = space.charged(), dict(host.values)
+        space.written_round(ng=1, unable=1)
+        charged = space.charged()
         host.values["field_opinion"] = "人工意见，保留"
-        space.configure(checks="new_checks", opinion="new_opinion", confirm_delivery=True)
+        space.configure(checks="new_checks", opinion="new_opinion")
         space.write_all()
-        assert host.values["new_checks"] == before["field_checks"] and host.values["new_opinion"] == before["field_opinion"]
-        assert not host.values.get("field_checks") and host.values["field_opinion"] == "人工意见，保留"
-        assert space.items(round_id)["checks_state"] == "shown" and space.charged() == charged
+        host.files[0]["uid"] = "replacement"
+        assert space.client.post(EVENTS, json=materials_event("replacement")).status_code == 200
+        space.write_all()
+        assert not host.values.get("new_checks") and not host.values.get("new_opinion")
+        assert host.values["field_opinion"] == "人工意见，保留" and host.values["field_ppap"] is None
+        assert space.summary()["voided"] and space.charged() == charged
+        space.written_round(unable=1)
+        assert "第 2 轮" in host.values["new_checks"] and "第 2 轮" in host.values["new_opinion"]
+        assert host.values["field_opinion"] == "人工意见，保留"
 
 
 def test_native_feedback_follows_the_original_upload_and_is_cleared_on_resubmission(auth_store_factory, monkeypatch):

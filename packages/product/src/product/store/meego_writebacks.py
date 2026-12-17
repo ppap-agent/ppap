@@ -118,11 +118,11 @@ def materials_changed(store, plugin_id: str, event_key: str, space, work_item_id
     return _event_rounds(store, plugin_id, event_key, space, work_item_ids, affected, (field_keys, field_keys))
 
 
-def queue_settings_changed(conn, space, type_key: str, template_id: str, confirmation: dict | None = None, *, node_id: str | None = None) -> None:
+def queue_settings_changed(conn, space, type_key: str, template_id: str, *, node_id: str, outputs: dict | None) -> None:
     """Check the latest round of each affected work item in the settings save transaction."""
     rows = conn.execute(
-        """SELECT latest.round_id, latest.contract FROM (
-                SELECT DISTINCT ON (s.object_ref) s.round_id, s.contract, s.voided_at
+        """SELECT latest.round_id, latest.outputs FROM (
+                SELECT DISTINCT ON (s.object_ref) s.round_id, s.contract->'outputs' AS outputs, s.voided_at
                 FROM product.meego_submissions s
                 JOIN product.round_writeback_targets w ON w.round_id = s.round_id AND w.object_ref = s.object_ref AND w.display_number IS NOT NULL
                 WHERE s.tenant_id = %s AND s.plugin_id = %s AND s.meego_tenant_key = %s AND s.state = 'accepted'
@@ -132,28 +132,22 @@ def queue_settings_changed(conn, space, type_key: str, template_id: str, confirm
                 ORDER BY s.object_ref, w.display_number DESC
             ) latest
             WHERE latest.voided_at IS NULL""",
-        (*space.key, type_key, template_id, node_id or ""),
+        (*space.key, type_key, template_id, node_id),
     ).fetchall()
-    for round_id, contract in rows:
+    for round_id, original in rows:
         queue_void(conn, space.tenant_id, str(round_id))
-        # A restored binding can resume the frozen delivery, never the paid audit.
+        if outputs is None:
+            continue
+        # A restore can race the writer between its final field check and recording the pause.
         conn.execute(
-            """UPDATE engine.jobs SET status = 'queued', lease_until = NULL, attempt = 0, updated_at = now()
-               WHERE id = ANY(%s::uuid[]) AND status = 'failed' AND result->>'reason' = 'writeback_outputs_changed'""",
-            ([job_id(str(round_id), phase) for phase in (OPEN, RESULT)],),
+            """UPDATE engine.jobs SET status = CASE WHEN status = 'leased' THEN status ELSE 'queued' END,
+                      lease_until = CASE WHEN status = 'leased' THEN lease_until END,
+                      payload = CASE WHEN status = 'leased' THEN payload || '{"again":true}'::jsonb ELSE payload END,
+                      updated_at = now()
+               WHERE id = ANY(%s::uuid[]) AND COALESCE(payload #> '{delivery,outputs}', %s) = %s
+                 AND (status = 'leased' OR (status = 'failed' AND result->>'reason' = 'writeback_outputs_changed'))""",
+            ([job_id(str(round_id), phase) for phase in (OPEN, RESULT)], Jsonb(original), Jsonb(outputs)),
         )
-        if confirmation:
-            # An in-flight audit has no frozen sheet and cannot be redirected by a later save.
-            conn.execute(
-                """UPDATE engine.jobs SET
-                       status = CASE WHEN status = 'leased' THEN status ELSE 'queued' END,
-                       lease_until = CASE WHEN status = 'leased' THEN lease_until END,
-                       payload = payload || %s || CASE WHEN status = 'leased' THEN '{"again":true}'::jsonb ELSE '{}'::jsonb END,
-                       updated_at = now()
-                   WHERE id = %s AND kind = %s AND payload ? 'sheet'
-                     AND COALESCE(payload #> '{delivery,outputs}', %s) <> %s""",
-                (Jsonb({"pending_delivery": confirmation}), job_id(str(round_id), RESULT), KIND, Jsonb(contract["outputs"]), Jsonb(confirmation["outputs"])),
-            )
 
 
 def queue(conn, round_id: str) -> None:
@@ -198,7 +192,7 @@ def note(store, claimed: dict, patch: dict) -> None:
     with store._conn() as conn, conn.transaction():
         conclusion = patch.get("steps", {}).get("conclusion", {})
         if conclusion.get("state") in {"written", "unchanged"} and "delivered_at" not in conclusion:
-            # A confirmed redelivery can assign a field to an older round. Retrying a job must not renew this receipt.
+            # Retrying a job must not renew its claim to a field that another node has since written.
             conclusion["delivered_at"] = conn.execute("SELECT clock_timestamp()::text").fetchone()[0]
         conn.execute(
             f"UPDATE engine.jobs SET payload = payload || %s, updated_at = now() WHERE id = %s AND kind = '{KIND}' AND lease_owner = %s AND status = 'leased'",
@@ -268,7 +262,7 @@ def record_admin(store, space, user_id: str, user_key: str) -> None:
                   AND j.payload->>'round_id'=s.round_id::text AND j.payload->>'phase' IN ('{OPEN}', '{RESULT}', '{MATERIALS}')
                   AND s.tenant_id=%s AND s.plugin_id=%s AND s.meego_tenant_key=%s AND split_part(s.object_ref,'/',1)=%s
                   AND ((j.status='queued' AND j.result->>'state'='waiting_writer' AND j.lease_until IS NOT NULL)
-                    OR (j.status='failed' AND NOT {_superseded("j", "s")}))""",
+                    OR (j.status='failed' AND j.result->>'reason' IS DISTINCT FROM 'writeback_outputs_changed' AND NOT {_superseded("j", "s")}))""",
             space.key,
         )
 
@@ -323,7 +317,7 @@ def jobs_of(conn, round_id: str, *, phases: tuple[str, ...] = (RESULT,), with_sh
 
 
 def checks_receipt(payload: dict, accepted: dict | None, number: int) -> dict | None:
-    """A confirmed redelivery changes the destination; editing settings alone does not."""
+    """Only the recorded destination identifies the field a reader must see."""
     checks = payload.get("steps", {}).get("checks", {})
     if not accepted or payload.get("round_id") != accepted["round_id"] or payload.get("opinion", {}).get("number") != number:
         return None
@@ -396,9 +390,12 @@ def plan(store, tenant_id: str, round_id: str) -> dict | None:
 
 
 @contextmanager
-def delivery_lock(store, round_id: str):
-    """Serialize output rebinding with delivery. Different work items can still write in parallel."""
+def delivery_lock(store, round_id: str, object_ref: str):
+    """Serialize native writes per item and hold its binding stable during delivery."""
     with store._conn() as conn, conn.transaction():
+        if not conn.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))", ("meego-writeback:" + object_ref,)).fetchone()[0]:
+            yield None
+            return
         row = conn.execute(
             """SELECT s.voided_at IS NOT NULL, j.payload->'delivery', cfg.enabled FROM product.meego_submissions s
                LEFT JOIN engine.jobs j ON j.id = %s
@@ -429,17 +426,6 @@ def _last_conclusion(conn, round_id: str, key: str) -> tuple[str, str] | None:
            ORDER BY COALESCE((j.payload #>> '{steps,conclusion,delivered_at}')::timestamptz, s.created_at) DESC LIMIT 1""",
         (round_id, key),
     ).fetchone()
-
-
-def rebind_baseline(conn, round_id: str, key: str) -> str | None:
-    """A reassigned field may still hold another node's result while its withdrawal waits."""
-    prior = _last_conclusion(conn, round_id, key)
-    if not prior or prior[0] == round_id:
-        return None
-    withdrawal = jobs_of(conn, prior[0], phases=(MATERIALS,))[MATERIALS]
-    if withdrawal and ("cleared" in withdrawal["payload"] or "clear_conclusion" in withdrawal["payload"].get("steps", {})):
-        return None
-    return prior[1]
 
 
 def delivered(conn, round_id: str, outputs: dict) -> dict:

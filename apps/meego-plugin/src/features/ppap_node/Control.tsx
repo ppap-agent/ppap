@@ -6,8 +6,8 @@ import { onHost, request, supportsDownloads } from '../../hosted/client';
 import { lostAccess, PpapError, refused, say } from '../../shared/ppap';
 import { AuditDetails } from './Items';
 import { Frame, type Face, type Layout } from './Frame';
-import Submit, { type PendingSubmissions } from './Submit';
-import { moving, view, type Summary } from './status';
+import Submit from './Submit';
+import { moving, reconcile, view, type PendingSubmissions, type Summary } from './status';
 import './style.css';
 
 type Props = { layout: Layout; readerRound?: string; fullScreen: boolean };
@@ -32,6 +32,7 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
   const node = useRef<string>();
   // Switching nodes unmounts the form displaying the submission, but does not settle its receipt.
   const pending = useRef<PendingSubmissions>(new Map());
+  const [posting, setPosting] = useState(false);
   const [behind, setBehind] = useState<Face['behind']>(false);
   const shown = useRef(false);
   // Something of the work item was refused to this person: the refusal stays until the control is opened again.
@@ -54,10 +55,7 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
         return;
       }
       if (at === 'tab') node.current = summary.node_id ?? undefined;
-      const previous = pending.current.get(summary.node_id);
-      if (previous && (previous.expected_basis !== summary.submission_basis || previous.request_id === summary.submission?.request_id)) {
-        pending.current.delete(summary.node_id);
-      }
+      reconcile(pending.current, summary);
       shown.current = true;
       setBehind(false);
       // Reread native checks on explicit refresh and on changes to delivery or report visibility.
@@ -128,7 +126,7 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
 
   const nodes = ready?.summary.available_nodes ?? (screen.kind === 'loading' ? screen.nodes : undefined);
   const picker = at === 'tab' && nodes && nodes.length > 0 && (nodes.length > 1 || nodes[0].node_id !== node.current) &&
-    <RadioGroup className="ppap-nodes" aria-label="审核节点"
+    <RadioGroup className="ppap-nodes" aria-label="审核节点" disabled={posting}
     value={node.current} options={nodes.map(n => ({
       value: n.node_id, label: nodes.some(other => other !== n && other.name === n.name) ? n.name + ' · ' + n.node_id : n.name,
     }))}
@@ -166,5 +164,5 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
     </Frame>;
   }
   return <>{picker}<Submit key={summary.node_id} at={at} reports={reports} revision={revision} summary={summary} behind={behind} reload={load}
-    pending={pending.current} fullScreen={fullScreen} patch={patch} onRefused={refuse} /></>;
+    pending={pending.current} setPosting={setPosting} fullScreen={fullScreen} patch={patch} onRefused={refuse} /></>;
 }

@@ -8,7 +8,7 @@ export type Entry = 'control' | 'mobile' | 'tab' | 'reader' | 'configuration';
 export type Presentation = { entry: Entry; readerRound?: string; fullScreen: boolean; dark: boolean; downloads?: boolean };
 export type Configuration = {
   work_item_type_key?: string; scope?: Scope; operation: 'read' | 'save' | 'disable';
-  expected_revision?: number; settings?: Settings; confirm_delivery?: true;
+  expected_revision?: number; settings?: Settings;
 };
 type Receipt = { submission: Submission };
 type Actions = {

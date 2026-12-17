@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { duration, moving, groupRows, fileLinks, view } from '../src/features/ppap_node/status.ts';
+import { duration, moving, groupRows, fileLinks, reconcile, settle, view } from '../src/features/ppap_node/status.ts';
 
 const round = { id: 'r', number: 2, state: 'completed', outcome: 'complete', supplier_items: 3, missing_items: 0, settled: true };
 const submission = (state, extra = {}) => ({ request_id: 'q', state, reason: null, ...extra });
@@ -8,6 +8,33 @@ const summary = extra => ({
   materials: { count: 3 }, submission: null, round: null, submission_basis: 'selection',
   can_submit: true, block: null, ...extra,
 });
+
+test('a late answer settles only its original node and cannot dismiss another attempt', () => {
+  const first = { request_id: 'a', expected_basis: 'selection' };
+  const second = { request_id: 'b', expected_basis: 'other' };
+  const pending = new Map([['supplier', first], ['trial', second]]);
+  reconcile(pending, summary({ node_id: 'trial', submission_basis: 'other' }));
+  assert.equal(pending.get('supplier'), first);
+  assert.ok(settle(pending, 'supplier', first));
+  assert.equal(pending.has('supplier'), false);
+  assert.equal(pending.get('trial'), second);
+  const newer = { request_id: 'c', expected_basis: 'selection' };
+  pending.set('supplier', newer);
+  assert.equal(settle(pending, 'supplier', first), false);
+  assert.equal(pending.get('supplier'), newer);
+});
+
+test('retry uses the original request until a receipt is known or the quoted materials change', () => {
+  const command = { request_id: 'q', expected_basis: 'selection' };
+  for (const result of [{ submission: submission('blocked') }, { submission: submission('accepted') }, { submission_basis: 'changed' }]) {
+    const pending = new Map([['trial', command]]);
+    reconcile(pending, summary({ node_id: 'trial', submission: submission('accepted', { request_id: 'previous' }) }));
+    assert.deepEqual(pending.get('trial'), command);
+    reconcile(pending, summary({ node_id: 'trial', ...result }));
+    assert.equal(pending.has('trial'), false);
+  }
+});
+
 test('a submission shows the scope and maximum charge before submission', () => {
   const ready = summary({ materials: { count: 3, references: 1 }, audit_points: 1500 });
   assert.equal(view(ready).action.label, '发起审核');

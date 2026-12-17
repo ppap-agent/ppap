@@ -110,20 +110,23 @@ def _check_previous(conn, tenant_id: str, object_ref: str, scope: Mapping, expec
         raise ValueError("submission_changed")
 
 
-def check_preparing(conn, submitter: Principal, request_id: str, task_id: str, object_ref: str, predecessor_id: str | None) -> None:
-    """The preparing row owns this scope until acceptance or rejection."""
+def reserve_number(conn, space: Space, submitter: Principal, request_id: str, task_id: str, object_ref: str, predecessor_id: str | None) -> int:
+    """Validate the saved binding after all external reads. Hold only this scope and the number until commit."""
     row = conn.execute(
-        """SELECT contract->'scope' FROM product.meego_submissions
-           WHERE id = %s AND tenant_id = %s AND submitted_by = %s AND object_ref = %s AND draft_id = %s AND state = 'preparing'""",
+        """SELECT s.contract->'scope' FROM product.meego_submissions s
+           JOIN product.meego_space_settings cfg
+             ON cfg.tenant_id=s.tenant_id AND cfg.plugin_id=s.plugin_id AND cfg.meego_tenant_key=s.meego_tenant_key
+            AND cfg.project_key=split_part(s.object_ref, '/', 1) AND cfg.work_item_type_key=split_part(s.object_ref, '/', 2)
+            AND cfg.template_id=COALESCE(s.contract #>> '{scope,template_id}', '')
+            AND cfg.node_id=COALESCE(s.contract #>> '{scope,node_id}', '')
+           WHERE s.id=%s AND s.tenant_id=%s AND s.submitted_by=%s AND s.object_ref=%s AND s.draft_id=%s
+             AND s.state='preparing' AND cfg.enabled AND cfg.revision::text=s.contract->>'revision'
+           FOR SHARE OF cfg""",
         (request_id, submitter.tenant_id, submitter.user_id, object_ref, task_id),
     ).fetchone()
     if not row:
         raise ValueError("submission_changed")
     _check_previous(conn, submitter.tenant_id, object_ref, row[0], predecessor_id)
-
-
-def next_number(conn, tenant_id: str, object_ref: str, meego_tenant_key: str | None) -> int:
-    """Reserve the next work-item number until this acceptance commits, even across a payer change."""
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"meego-number:{object_ref}",))
     return conn.execute(
         """SELECT COALESCE(max(w.display_number), 0) + 1
@@ -131,7 +134,7 @@ def next_number(conn, tenant_id: str, object_ref: str, meego_tenant_key: str | N
            LEFT JOIN product.meego_submissions s ON s.round_id = w.round_id
            WHERE w.provider = 'meego' AND w.object_kind = 'work_item' AND w.object_ref = %s
              AND (r.tenant_id = %s OR s.meego_tenant_key = %s)""",
-        (object_ref, tenant_id, meego_tenant_key),
+        (object_ref, submitter.tenant_id, space.meego_tenant_key),
     ).fetchone()[0]
 
 
@@ -349,7 +352,6 @@ def save_space_settings(
     *,
     scope: dict,
     expected_revision: int,
-    confirm_delivery: bool = False,
 ) -> dict | None:
     """Serialize scope changes, revision checks and the delivery recheck in one transaction."""
     if principal.provider != PROVIDER_MEEGO or principal.tenant_id != space.tenant_id:
@@ -384,6 +386,19 @@ def save_space_settings(
         else:
             customer, rows, outputs = _checked_settings(settings, catalog, output_catalog)
             _check_siblings(forms, template, node, rows, outputs)
+            # Changing modes requires disabling the old bindings first. Submissions can outlive them.
+            if (
+                not forms
+                and conn.execute(
+                    """SELECT 1 FROM product.meego_submissions s LEFT JOIN product.audit_rounds r ON r.id = s.round_id
+                       WHERE s.tenant_id = %s AND s.plugin_id = %s AND s.meego_tenant_key = %s
+                         AND split_part(s.object_ref, '/', 1) = %s AND split_part(s.object_ref, '/', 2) = %s
+                         AND s.contract #>> '{scope,kind}' <> %s
+                         AND (s.state = 'preparing' OR (s.state = 'accepted' AND r.execution IN ('queued', 'running'))) LIMIT 1""",
+                    (*space.key, type_key, scope["kind"]),
+                ).fetchone()
+            ):
+                raise SettingsRefused("scope_conflict", "原范围有正在准备或审核的资料，请等审核结束后再切换表单范围。")
             conn.execute(
                 """INSERT INTO product.meego_space_settings AS cfg
                    (tenant_id, plugin_id, meego_tenant_key, project_key, work_item_type_key, template_id, node_id, customer, outputs, revision, enabled, updated_by)
@@ -401,12 +416,7 @@ def save_space_settings(
                     [(*key, row["field_key"], row["type_code"], row["reference"], principal.user_id) for row in rows],
                 )
         saved = _bindings(conn, space, type_key).get((template, node))
-        confirmation = None
-        if confirm_delivery:
-            if confirm_delivery is not True or not saved or not current or any(saved[key] != current[key] for key in ("scope", "customer", "type_fields")):
-                raise SettingsRefused("invalid_space_settings", "仅可为相同范围、标准和资料用途补写结果。")
-            confirmation = {"revision": saved["revision"], "outputs": saved["outputs"], "confirmed_by": str(principal.user_id)}
-        queue_settings_changed(conn, space, type_key, template, confirmation, node_id=node)
+        queue_settings_changed(conn, space, type_key, template, node_id=node, outputs=saved["outputs"] if saved else None)
         return saved
 
 
@@ -498,6 +508,8 @@ def submit(
     files: Sequence[Mapping],
     expected_round_id: str | None,
     visible: set[tuple[str, str]],
+    *,
+    expected_basis: str,
     node_name: str | None = None,
 ) -> tuple[dict, bool]:
     """Take one submission of a work item, or return the one this request already made."""
@@ -524,7 +536,7 @@ def submit(
                     object_ref,
                     settings["customer"],
                     Jsonb([{key: file[key] for key in MATERIAL_KEYS} for file in files]),
-                    Jsonb(settings),
+                    Jsonb({**settings, "expected_basis": expected_basis, "expected_round_id": expected_round_id}),
                     node_name,
                 ),
             )
@@ -534,9 +546,7 @@ def submit(
             known = _row(conn, request_id)
             if known is None:
                 raise ValueError("submission_preparing")
-            if not _matches(known, space, object_ref, scope):
-                raise ValueError("idempotency_conflict")
-            return _receipt(known, visible, submitter.user_id), False
+            return _replay(known, space, object_ref, scope, visible, submitter.user_id, expected_basis), False
         job_id = part_id(request_id, KIND)
         if conn.execute("SELECT 1 FROM engine.jobs WHERE id = %s OR id = %s", (request_id, job_id)).fetchone():
             raise ValueError("idempotency_conflict")
@@ -554,19 +564,21 @@ def _matches(row: dict, space: Space, object_ref: str, scope: Mapping | None) ->
     return scope is not None and (row["contract"] or {}).get("scope") == scope and (str(row["tenant_id"]), row["plugin_id"], row["meego_tenant_key"], row["object_ref"]) == (*space.key[:3], object_ref)
 
 
-def _receipt(row: dict, visible: set[tuple[str, str]], replay_by: str | None) -> dict:
-    if replay_by is not None and str(row["submitted_by"]) != replay_by:
+def _replay(row: dict, space: Space, object_ref: str, scope: Mapping | None, visible: set[tuple[str, str]], submitter_id: str, expected_basis: str) -> dict:
+    if not _matches(row, space, object_ref, scope) or str(row["submitted_by"]) != submitter_id or row["contract"].get("expected_basis") != expected_basis:
         raise ValueError("idempotency_conflict")
     return public(row, visible)
 
 
-def read(product, space: Space, object_ref: str, request_id: str, visible: set[tuple[str, str]], *, scope: Mapping | None, replay_by: str | None = None) -> dict | None:
-    """Viewers can read a submission in their scope. Only its submitter can replay it."""
+def read(product, space: Space, object_ref: str, request_id: str, visible: set[tuple[str, str]], *, scope: Mapping | None, replay: tuple[str, str] | None = None) -> dict | None:
+    """Viewers can read a receipt. Replaying a command requires its original submitter and basis."""
     with product._conn() as conn:
         row = _row(conn, request_id)
-        if row is None or not _matches(row, space, object_ref, scope):
+        if row is None:
             return None
-        return _receipt(row, visible, replay_by)
+        if replay is not None:
+            return _replay(row, space, object_ref, scope, visible, *replay)
+        return public(row, visible) if _matches(row, space, object_ref, scope) else None
 
 
 def latest(conn, space: Space, object_ref: str, visible: set[tuple[str, str]], *, scope: Mapping | None) -> dict | None:

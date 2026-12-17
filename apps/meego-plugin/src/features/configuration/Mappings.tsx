@@ -124,6 +124,7 @@ export function Destinations({ plan, draft, busy, readOnly, change }: Props) {
   const set = (values: Partial<Outputs>) => change({ ...draft, outputs: { ...outputs, ...values } });
   return <section className="configuration-destinations">
     <h2>审核结果写回</h2>
+    {!readOnly && plan.settings && <p>新字段从下一次审核起使用。更改字段会暂停本轮尚未完成的写回。</p>}
     {!readOnly && <p>审核结论写入单选字段，审核意见和核对项分别写入两个富文本字段。请在飞书项目的字段管理中补齐字段和选项，并限制核对项的可见范围。</p>}
     <div className="configuration-grid">
       <Choice {...shared} label="审核结论" selected={conclusion.field_key} options={selects.map(column)}

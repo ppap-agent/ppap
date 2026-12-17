@@ -5,12 +5,11 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from functools import partial
 from typing import Any, cast
 
 import psycopg
@@ -2339,7 +2338,7 @@ class AuthStore:
         usage_policy=None,
         expected_confirmation_basis_digest: str | None = None,
         require_confirmation_basis: bool = False,
-        check_meego_materials: Callable[[str, set[str]], None] | None = None,
+        meego_sources: frozenset[str] | None = None,
         meego_space: meego_submissions.Space | None = None,
     ) -> dict:
         """Confirm exactly the reviewed revision. Replays return the original receipt."""
@@ -2348,8 +2347,6 @@ class AuthStore:
             raise ValueError("invalid_task_confirmation")
         rejection = None
         with self._conn() as conn, conn.transaction():
-            if meego_space is not None:
-                meego_submissions.lock_space(conn, meego_space)
             # Lock an existing confirmation before its admission lock, matching
             # the card worker's order. A lost HTTP rejection is read from the
             # same receipt store; no new operation ledger is needed.
@@ -2381,7 +2378,7 @@ class AuthStore:
                         usage_policy=usage_policy,
                         expected_confirmation_basis_digest=expected_confirmation_basis_digest,
                         require_confirmation_basis=require_confirmation_basis,
-                        check_meego_materials=check_meego_materials,
+                        meego_sources=meego_sources,
                         meego_space=meego_space,
                     )
             except ValueError as error:
@@ -4625,7 +4622,7 @@ class AuthStore:
         usage_policy=None,
         expected_confirmation_basis_digest: str | None = None,
         require_confirmation_basis: bool = False,
-        check_meego_materials: Callable[[str, set[str]], None] | None = None,
+        meego_sources: frozenset[str] | None = None,
         meego_space: meego_submissions.Space | None = None,
     ) -> dict:
         # Serialize one tenant/key before reading existing acceptance, including
@@ -4716,20 +4713,12 @@ class AuthStore:
         if target is None and predecessor_id:
             # Other integrations retain their existing round-only inheritance.
             target = self._target_row(conn, "round_writeback_targets", "round_id", predecessor_id)
-        live_materials: Callable[[], None] | None = None
         if target and target["provider"] == "meego":
-            # The reviewed inputs and this check use the same locked task revision.
-            # Replays return above: a later vendor change cannot invalidate the receipt.
-            if check_meego_materials is None:
-                # Only a submission from the work item checks its attachments; nothing else accepts it.
+            if meego_sources is None:
                 raise ValueError("meego_submit_in_work_item")
-            source_refs = self.file_sources([item["file_version_id"] for item in prepared], "meego", snapshot=conn)
-            # Every frozen file must itself be a Meego attachment. file_sources
-            # omits a file with no Meego row, and that smaller set would still
-            # pass the live subset check below.
-            if any(item["file_version_id"] not in source_refs for item in prepared):
+            sources = self.file_sources([item["file_version_id"] for item in prepared], "meego", snapshot=conn)
+            if any(sources.get(item["file_version_id"]) not in meego_sources for item in prepared):
                 raise ValueError("meego_material_changed")
-            live_materials = partial(check_meego_materials, target["object_ref"], set(source_refs.values()))
         else:
             from product.precheck import duplicate_target_groups
 
@@ -4737,12 +4726,8 @@ class AuthStore:
                 raise ValueError("duplicate_target_name")
         target_count = sum(1 for item in prepared if item["role"] == "target")
         work_item = target["object_ref"] if target and target["provider"] == "meego" and target["object_kind"] == "work_item" else None
-        if principal.provider == PROVIDER_MEEGO and (meego_space is None or not work_item or not basis_ready):
+        if (principal.provider == PROVIDER_MEEGO or work_item) and (meego_space is None or not work_item or not basis_ready):
             raise ValueError("meego_submit_in_work_item")
-        if work_item and meego_space is not None:
-            meego_submissions.check_preparing(conn, principal, key, task_id, work_item, predecessor_id)
-        if live_materials is not None:
-            live_materials()
         round_id = str(uuid.uuid4())
         from product.store.suites import SuiteStore, freeze_round_execution
 
@@ -4757,6 +4742,9 @@ class AuthStore:
         if deep_mode:
             # Standard payloads stay byte-identical; only deep jobs name a mode.
             execution_payload["analysis_mode"] = "deep"
+        number = None
+        if work_item and meego_space is not None:
+            number = meego_submissions.reserve_number(conn, meego_space, principal, key, task_id, work_item, predecessor_id)
         remaining = self._check_usage_policy(conn, principal, usage_policy, audit_usage_points(target_count))
         # The task as confirmed, read before unmatched files left the audit.
         precheck = prechecks.ready_precheck(conn, self, principal, task)
@@ -4818,7 +4806,6 @@ class AuthStore:
         if exclusions:
             context["excluded_files"] = exclusions
         conn.execute("UPDATE product.audit_rounds SET case_context = %s WHERE id = %s", (Jsonb(context), round_id))
-        number = meego_submissions.next_number(conn, principal.tenant_id, work_item, meego_space.meego_tenant_key if meego_space else None) if work_item else None
         self.copy_writeback_to_round(conn, round_id, target, number)
         conn.execute(
             """

@@ -35,33 +35,21 @@ class _Ended(Exception):
     """The submission ended without being accepted; the reason is recorded."""
 
 
-def materials_unchanged(client: MeegoClient, user_key: str, materials: Sequence[Mapping], settings: Callable[[], dict]) -> Callable[[str, set[str]], None]:
-    """Re-read all source identities, types and roles under the submitting person's rights before charging."""
-
-    def check(target: str, source_refs: set[str]) -> None:
-        chosen = settings()
-        try:
-            item = WorkItemRef.parse(target)
-        except ValueError:
-            raise ValueError("meego_material_unavailable") from None
-        try:
-            listed = submissions.read_bound(client, user_key, item, chosen)
-        except MeegoError as exc:
-            if exc.unknown or exc.code not in NO_ACCESS:
-                raise
-            raise ValueError("meego_material_unavailable") from None
-        if listed["ended"]:
-            raise ValueError("work_item_ended")
-        if not listed["audit_fields_available"]:
-            raise ValueError("audit_fields_unavailable")
-        customer = find(chosen["customer"])
-        if not customer or listed.get("missing_reference") or unsupported_attachments(customer.key, listed["files"]):
-            raise ValueError("meego_material_changed")
-        held = {f"{target}/{file['uid']}" for file in listed["files"]}
-        if not source_refs <= held or material_selection(materials) != material_selection(listed["files"]):
-            raise ValueError("meego_material_changed")
-
-    return check
+def current_sources(client: MeegoClient, user_key: str, item: WorkItemRef, materials: Sequence[Mapping], settings: dict, customer_key: str) -> frozenset[str]:
+    """Read as the submitter before admission. The transaction verifies the draft against these sources."""
+    try:
+        listed = submissions.read_bound(client, user_key, item, settings)
+    except MeegoError as exc:
+        if exc.unknown or exc.code not in NO_ACCESS:
+            raise
+        raise ValueError("meego_material_unavailable") from None
+    if listed["ended"]:
+        raise ValueError("work_item_ended")
+    if not listed["audit_fields_available"]:
+        raise ValueError("audit_fields_unavailable")
+    if listed.get("missing_reference") or unsupported_attachments(customer_key, listed["files"]) or material_selection(materials) != material_selection(listed["files"]):
+        raise ValueError("meego_material_changed")
+    return frozenset(f"{item.object_ref()}/{file['uid']}" for file in listed["files"])
 
 
 def precheck_reason(holds: list[str]) -> str:
@@ -78,12 +66,12 @@ def in_field(file: Mapping) -> str:
 
 
 def unsupported_attachments(customer_key: str, files: Sequence[Mapping]) -> str:
-    """Only visible targets block the submission. A supported name still needs byte validation."""
+    """Targets and required references must have a supported name before byte validation."""
     problems: dict[str, list[str]] = {}
     for file in files:
-        if file["reference"]:
+        if optional_reference(file):
             continue
-        photo = "preset_key" in declared_validation_scope(customer_key, file["type_code"], reference=False)
+        photo = "preset_key" in declared_validation_scope(customer_key, file["type_code"], reference=file["reference"])
         if supports_filename(file["name"], photo=photo):
             continue
         if archive_filename(file["name"]):
@@ -181,22 +169,20 @@ class SubmissionPreparer:
         if not client.registered_for(item, row["meego_tenant_key"], who.tenant_key, row["created_at"]):
             self._end(sid, "meego_access_denied")
         space = submissions.Space(who.tenant_id, row["plugin_id"], row["meego_tenant_key"], item.project_key)
-
-        def current_settings() -> dict:
-            contract = row["contract"]
-            if not contract or submissions.space_settings(self.store, space, item.work_item_type_key, contract["scope"].get("template_id", ""), contract["scope"].get("node_id")) != contract:
-                raise ValueError("submission_changed")
-            return contract
+        contract = dict(row["contract"] or {})
+        if not contract.pop("expected_basis", None) or "expected_round_id" not in contract:
+            self._end(sid, "submission_changed")
+        previous = contract.pop("expected_round_id")
 
         customer = find(str(row["customer"] or ""))
         if customer is None:
             self._end(sid, "meego_space_not_configured")
         # A queued step may outlive the submitter's rights, scope or attachments.
         # Reuse the import and validation receipts, never an old permission check.
-        try:
-            chosen = current_settings()
-        except ValueError as exc:
-            self._end(sid, str(exc))
+        scope = contract["scope"]
+        chosen = submissions.space_settings(self.store, space, item.work_item_type_key, scope.get("template_id", ""), scope.get("node_id"))
+        if not chosen or chosen != contract:
+            self._end(sid, "submission_changed")
         listed = submissions.read_bound(client, user_key, item, chosen)
         if listed["ended"]:
             self._end(sid, "work_item_ended")
@@ -313,11 +299,9 @@ class SubmissionPreparer:
             self._end(sid, "no_auditable_files")
 
         task_id = submissions.part_id(sid, "task")
-        with self.store._conn() as conn, conn.transaction():
-            previous = submissions.latest_round(conn, who.tenant_id, object_ref, scope=chosen["scope"])
         body = {"request_id": task_id, "customer_preference": customer.key, "files": rows}
         if previous:
-            body["predecessor_id"] = str(previous["id"])
+            body["predecessor_id"] = previous
         try:
             task = self.store.create_audit_task(who, body, meego_work_item=object_ref, declared_types=declared)
         except KeyError:
@@ -355,7 +339,7 @@ class SubmissionPreparer:
                 task["input_revision"],
                 expected_confirmation_basis_digest=task["confirmation_basis_digest"],
                 require_confirmation_basis=True,
-                check_meego_materials=materials_unchanged(client, user_key, files, current_settings),
+                meego_sources=current_sources(client, user_key, item, files, chosen, customer.key),
                 meego_space=space,
             )
         except KeyError:

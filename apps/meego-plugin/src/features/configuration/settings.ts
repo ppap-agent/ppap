@@ -43,17 +43,13 @@ export function edit({ customer, type_fields, outputs }: Settings): Settings {
   return { customer, type_fields, outputs };
 }
 
-export function sameInputs(a: Settings, b: Settings) {
-  const rows = (s: Settings) => s.type_fields.map(f => JSON.stringify([f.field_key, f.type_code, f.reference])).sort();
-  return a.customer === b.customer && JSON.stringify(rows(a)) === JSON.stringify(rows(b));
-}
-
 export function same(a: Settings, b: Settings) {
-  function values({ checks, opinion, feedback, conclusion }: Outputs) {
+  function values({ customer, type_fields, outputs: { checks, opinion, feedback, conclusion } }: Settings) {
+    const rows = type_fields.map(f => JSON.stringify([f.field_key, f.type_code, f.reference])).sort();
     const { PASS, NG, UNKNOWN } = conclusion.options;
-    return JSON.stringify([checks, opinion, conclusion.field_key, PASS, NG, UNKNOWN, Object.entries(feedback).sort()]);
+    return JSON.stringify([customer, rows, checks, opinion, conclusion.field_key, PASS, NG, UNKNOWN, Object.entries(feedback).sort()]);
   }
-  return sameInputs(a, b) && values(a.outputs) === values(b.outputs);
+  return values(a) === values(b);
 }
 
 export function problem(plan: Plan, draft: Settings): string {

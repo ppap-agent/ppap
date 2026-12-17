@@ -40,7 +40,6 @@ _REFUSED = (
 # What each step writes to, as people know it.
 _TARGETS = {
     "materials": "读取工作项里的文件",
-    "retire": "撤回原字段中的本轮结果",
     "clear": "清空「PPAP 审核结论」",
     "conclusion": "写入「PPAP 审核结论」",
     "clear_conclusion": "清空「PPAP 审核结论」",
@@ -362,46 +361,6 @@ class Steps:
                 lambda: self.client.field_option(user_key, self.item, key) is None,
             )
         }
-
-    def rebind_receipts(self, receipts: Mapping, target: Mapping) -> dict:
-        keep = {"materials": {**receipts["materials"], "paused": False}}
-        for role in ("opinion", "checks", "conclusion"):
-            if role == "opinion" and self.outputs["feedback"] != target["feedback"]:
-                continue
-            if role in receipts and self.outputs[role] == target[role]:
-                keep[role] = receipts[role]
-        return keep
-
-    def retire(self, user_key: str, delivered: Mapping, confirmation: Mapping) -> dict:
-        """Only withdraw exact receipts from fields no longer used for the same purpose."""
-        target = confirmation["outputs"]
-        revision = str(confirmation["revision"])
-        if self.outputs["conclusion"] != target["conclusion"] and delivered.get("conclusion"):
-            key = self.outputs["conclusion"]["field_key"]
-            if self.client.field_option(user_key, self.item, key) == delivered["conclusion"]:
-                result = self.clear_conclusion(user_key, revision, delivered["conclusion"])
-                if result["state"] == "unknown":
-                    return result
-        obsolete = {}
-        for role in ("opinion", "checks"):
-            if self.outputs[role] != target[role] and (digest := delivered.get(role, {}).get("digest")):
-                obsolete[self.outputs[role]] = digest
-        feedback = delivered.get("opinion", {}).get("feedback", {})
-        for source, key in self.outputs["feedback"].items():
-            if key != target["feedback"].get(source) and key in feedback:
-                obsolete[key] = feedback[key]
-        if not obsolete:
-            return {"state": "unchanged"}
-        held = self.client.field_values(user_key, self.item, list(obsolete))
-        remove = {key: "" for key, digest in obsolete.items() if text_digest(_plain(held.get(key))) == digest}
-        if not remove:
-            return {"state": "kept"}
-        detail = revision + ":" + ",".join(sorted(remove))
-        state = _settle(
-            lambda: self.client.set_rich_fields(user_key, self.item, remove, self._key(user_key, "retire", detail)),
-            lambda: not any(_plain(value) for value in self.client.field_values(user_key, self.item, list(remove)).values()),
-        )
-        return {"state": state}
 
     def notice(
         self,

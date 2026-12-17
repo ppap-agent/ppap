@@ -32,7 +32,7 @@ class SplitSpace(WrittenSpace):
             inputs = [{"field_key": target, "type_code": CONTROL_PLAN, "reference": False}, {"field_key": "drawing", "type_code": "图纸", "reference": True}]
             self.save(node, {"customer": "uaes", "type_fields": inputs, "outputs": outputs})
 
-    def save(self, node, settings, *, confirm=False):
+    def save(self, node, settings):
         self.acting(self.admin_key)
         scope = {"kind": "node", "template_id": "10", "node_id": node}
         body = {"operation": "save", "code": "good-code", "plugin_id": CUSTOMER_PLUGIN, "project_key": "A", "work_item_type_key": "story", "scope": scope}
@@ -41,7 +41,7 @@ class SplitSpace(WrittenSpace):
         if settings is None:
             body["operation"] = "disable"
         else:
-            body.update(settings=settings, confirm_delivery=confirm)
+            body["settings"] = settings
         saved = self.client.post("/integrations/meego/configuration", json=body)
         assert saved.status_code == 200, saved.text
         self.settings[node] = saved.json()["settings"]
@@ -166,39 +166,77 @@ def test_node_results_survive_another_nodes_retry_and_withdraw_only_for_changed_
         assert space.charged() == before
 
 
-@pytest.mark.parametrize(("ng", "manual", "expected", "late"), [(0, None, "701", True), (1, None, "702", True), (1, "703", "703", True), (1, "701", "701", False)])
-def test_reassigning_a_conclusion_respects_its_last_delivery_and_manual_edits(auth_store_factory, monkeypatch, ng, manual, expected, late):
+def test_a_late_withdrawal_cannot_clear_a_different_nodes_new_delivery(auth_store_factory, monkeypatch):
     with SplitSpace(auth_store_factory, monkeypatch) as space:
-        # The older round will receive the field last. Acceptance order cannot identify its current owner.
-        retained = space.audit("check", ng=ng)
-        space.write_all()
         retired = space.audit("submit")
         space.write_all()
-        before = space.charged()
         space.save("submit", None)
         withdrawal = meego_writebacks.claim(space.api, "withdraw")
         assert withdrawal and withdrawal["round_id"] == retired and withdrawal["phase"] == meego_writebacks.MATERIALS
-        if not late:
-            # A person can put back the same option after PPAP has withdrawn it.
-            meego_writebacks.finish(space.api, withdrawal, space.client.app.state.write_meego_round(withdrawal))
-            assert space.host.values["field_ppap"] is None
-
-        # A conflicting option may still belong to the node whose withdrawal is pending.
-        if manual:
-            space.host.values["field_ppap"] = manual
         check = space.settings["check"]
         outputs = {**check["outputs"], "conclusion": output_bindings()["conclusion"]}
-        space.save("check", {"customer": check["customer"], "type_fields": check["type_fields"], "outputs": outputs}, confirm=True)
+        space.save("check", {"customer": check["customer"], "type_fields": check["type_fields"], "outputs": outputs})
+        # Both rounds wrote the same option. The value alone cannot identify its owner.
+        retained = space.audit("check")
         space.write_all()
-        assert space.host.values["field_ppap_2"] is None and space.host.values["field_ppap"] == expected
-        if late:
-            meego_writebacks.finish(space.api, withdrawal, space.client.app.state.write_meego_round(withdrawal))
-            assert space.host.values["field_ppap"] == expected
+        meego_writebacks.finish(space.api, withdrawal, space.client.app.state.write_meego_round(withdrawal))
+        assert space.host.values["field_ppap"] == "701"
         shown = space.read("check")
-        assert shown["items_round"] == retained
-        if not manual:
-            assert shown["writeback"] == "done"
-        assert space.charged() == before
+        assert shown["items_round"] == retained and shown["writeback"] == "done"
+
+
+def test_disabling_the_last_node_cannot_open_an_overlapping_whole_item_audit(auth_store_factory, monkeypatch):
+    with SplitSpace(auth_store_factory, monkeypatch) as space:
+        space.start("submit")
+        space.prepare()
+        original = space.settings["submit"]
+        space.save("check", None)
+        space.save("submit", None)
+        whole = {
+            "operation": "save",
+            "code": "good-code",
+            "plugin_id": CUSTOMER_PLUGIN,
+            "project_key": "A",
+            "work_item_type_key": "story",
+            "scope": {"kind": "work_item"},
+            "expected_revision": 0,
+            "settings": {key: original[key] for key in ("customer", "type_fields", "outputs")},
+        }
+        route = "/integrations/meego/configuration"
+        denied = space.client.post(route, json=whole)
+        assert denied.status_code == 409 and denied.json()["error"] == "scope_conflict"
+        space.finish_round(passed=True)
+        assert space.client.post(route, json=whole).status_code == 200
+
+
+def test_another_nodes_native_write_does_not_block_download_or_submission(auth_store_factory, monkeypatch):
+    from product.meego import MeegoClient
+
+    with SplitSpace(auth_store_factory, monkeypatch) as space:
+        supplier = space.audit("submit", reports=True)
+        space.write_all()
+        space.audit("check")
+        writing, resume = Event(), Event()
+        write = MeegoClient.set_markdown
+
+        def slow_write(*args, **kwargs):
+            writing.set()
+            assert resume.wait(20)
+            return write(*args, **kwargs)
+
+        monkeypatch.setattr(MeegoClient, "set_markdown", slow_write)
+        with ThreadPoolExecutor(1) as pool:
+            other = pool.submit(space.write_all)
+            try:
+                assert writing.wait(12)
+                doc = space.client.get(ITEM + "/report", params={"node_id": "submit", "round_id": supplier}, headers=space.supplier)
+                assert doc.status_code == 200 and doc.content.startswith(b"%PDF")
+                # Add a new target without removing access to the first report's evidence.
+                space.host.files.append({**space.host.files[0], "uid": "additional", "name": "补充控制计划.xlsx"})
+                space.start("submit")
+            finally:
+                resume.set()
+            other.result()
 
 
 def test_slow_attachment_read_does_not_block_another_nodes_submission(auth_store_factory, monkeypatch):
@@ -214,7 +252,6 @@ def test_slow_attachment_read_does_not_block_another_nodes_submission(auth_store
             return fields(markdown)
 
         monkeypatch.setattr(space.host, "item_fields", slow_read)
-        monkeypatch.setattr("api.meego_routes.CLICK_WAIT_SECONDS", 0.0)
         with ThreadPoolExecutor(1) as pool:
             first = pool.submit(space.client.post, ITEM + "/submissions", params={"node_id": "check"}, json=command, headers=space.supplier)
             try:
@@ -246,6 +283,14 @@ def test_receipt_requires_a_visible_node_and_replay_requires_its_original_submit
         space.host.hidden.clear()
         replay = space.client.post(ITEM + "/submissions", params=node, json=command, headers=space.supplier)
         assert replay.status_code == 200 and replay.json()["submission"]["request_id"] == request
+        # A new command cannot reuse this ID for another scope or a replacement attachment.
+        for other in ("submit", "check"):
+            if other == "check":
+                space.host.attachments["field_check_plan"][0]["uid"] = "replacement"
+            different = {**command, "expected_basis": space.read(other)["submission_basis"]}
+            conflict = space.client.post(ITEM + "/submissions", params={"node_id": other}, json=different, headers=space.supplier)
+            assert (conflict.status_code, conflict.json()["error"]) == (409, "idempotency_conflict")
+        assert space.charged() == (0, [])
 
 
 def test_second_node_can_finish_first_without_receiving_the_first_nodes_receipt_or_number(auth_store_factory, monkeypatch):
