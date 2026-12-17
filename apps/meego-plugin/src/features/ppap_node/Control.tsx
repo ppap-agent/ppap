@@ -138,17 +138,17 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
     }} />;
   if (screen.kind !== 'ready') {
     const retry = screen.kind === 'error' && (screen.retry || !!node.current) &&
-      <Button type="tertiary" block={at === 'mobile'} onClick={() => {
+      <Button type="tertiary" onClick={() => {
         if (denied.current || !screen.retry) return reopen();
         setScreen({ kind: 'loading' });
         void load();
       }}>刷新</Button>;
-    return <>{picker}<Frame at={at} action={at === 'mobile' && retry}>
-      <div className="ppap-submit">
+    return <>{picker}<Frame at={at}>
+      <div className="ppap-retry">
+        {retry}
         {screen.kind === 'loading' ? <div className="ppap-status" role="status" aria-label="正在读取"><Spin />正在读取审核信息…</div>
           : screen.kind === 'new' ? <div className="ppap-status"><IconInfoCircle className="ppap-symbol" />工作项创建后才能发起审核。</div>
           : <div className="ppap-status" role="alert"><IconAlertCircle className="ppap-symbol ppap-red" />{screen.text}</div>}
-        {at !== 'mobile' && retry}
       </div>
     </Frame></>;
   }

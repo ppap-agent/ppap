@@ -102,12 +102,13 @@ export default function Submit({ at, reports, pending, setPosting, fullScreen, r
   }
 
   const action = behind === 'changing' || (behind && !doubt) ? null : shown.action;
-  const refresh = !action && behind === 'failed';
   const chargeId = useId();
-  const button = action ? <Button theme={action.primary ? 'solid' : 'light'} type={action.primary ? 'primary' : 'tertiary'}
+  // Keep read recovery separate from submission so repeated input cannot start a paid audit.
+  const refresh = (action?.reload || (behind === 'failed' && !action)) &&
+    <Button type="tertiary" disabled={busy} onClick={() => void reload()}>{REFRESH}</Button>;
+  const button = action && !action.reload && <Button key={action.label} theme={action.primary ? 'solid' : 'light'} type={action.primary ? 'primary' : 'tertiary'}
     aria-describedby={shown.charge ? chargeId : undefined} block={at === 'mobile'} disabled={busy} loading={busy}
-    onClick={() => void (action.reload ? reload() : submit())}>{action.label}</Button>
-    : refresh ? <Button type="tertiary" block={at === 'mobile'} onClick={() => void reload()}>{REFRESH}</Button> : null;
+    onClick={() => void submit()}>{action.label}</Button>;
   const mobile = at === 'mobile';
   const current = shown.tag && !summary.evidence_limited && !summary.checking_materials ? summary.round : null;
   const report = reports !== 'none' && !behind && current ? {
@@ -126,7 +127,7 @@ export default function Submit({ at, reports, pending, setPosting, fullScreen, r
   return <Frame at={at} action={mobile && command} refreshing={behind === 'changing'}>
     {at === 'tab' && summary.available_nodes?.length === 1 && summary.node_id === summary.available_nodes[0].node_id && <strong>{summary.available_nodes[0].name}</strong>}
     <AuditDetails at={at} revision={revision} summary={summary} shown={shown} behind={behind} onRefused={onRefused}
-      files={files}>
+      files={files} refresh={refresh}>
       {read && <ReadButton disabled={!!behind} key={'read/' + read} round={read} />}
       {report?.packageAvailable && <Report key={report.round.id} {...report} />}
       {reports === 'all' && report && summary.bundle_available && <Report key={'bundle/' + report.round.id} {...report} reportId="bundle" />}

@@ -107,7 +107,7 @@ function ItemList({ groups, round, directory, showSource }: {
 }
 
 type Details = Pick<Face, 'at' | 'revision' | 'summary' | 'behind' | 'onRefused'> & {
-  shown: View; children?: ReactNode; files?: Files;
+  shown: View; children?: ReactNode; files?: Files; refresh?: ReactNode;
 };
 type Read = 'reading' | 'failed' | { items: RoundItems; checksRevision: number };
 
@@ -151,7 +151,7 @@ function useReadingPosition(refreshing: boolean, read: Read) {
   } };
 }
 
-function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, children, files }: Details & { round?: string | null }) {
+function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, children, files, refresh }: Details & { round?: string | null }) {
   const [read, setRead] = useState<Read>('reading');
   const [page, setPage] = useState<FilePage>(1);
   const [retries, setRetries] = useState(0);
@@ -162,6 +162,11 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
 
   useEffect(() => {
     if (!round) return;
+    // A refresh must establish the current round before retrying its details, even for the same round.
+    if (behind) {
+      if (behind === 'failed') setRead('reading');
+      return;
+    }
     let live = true;
     setRead(previous => typeof previous === 'string' ? 'reading' : previous);
     request('items', round).then(items => {
@@ -179,7 +184,7 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
       else setRead('failed');
     });
     return () => { live = false; };
-  }, [round, retries, onRefused, hasFixes, checksRevision]);
+  }, [round, behind, retries, onRefused, hasFixes, checksRevision]);
 
   const outside = behind ? undefined : summary.unaudited_fields;
   const data = typeof read === 'string' ? null : read;
@@ -199,7 +204,7 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
   const back = (long || (hasChecks && hasOpinions)) &&
     <a href="#ppap-summary">返回摘要</a>;
   const content = <>
-    <Head shown={task ? { ...shown, ratings: undefined } : shown} standard={summary.standard} behind={behind} targets={destinations(groups, structured, hasChecks)}>
+    <Head shown={task ? { ...shown, ratings: undefined } : shown} standard={summary.standard} behind={behind} refresh={refresh} targets={destinations(groups, structured, hasChecks)}>
       {children}
     </Head>
     {files && <SavedFiles {...files} links={links} page={page} setPage={setPage} />}
@@ -212,8 +217,8 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
           </ul>
           <span>{summary.block?.code === 'audit_fields_unavailable' ? '这些附件不影响送审。' : '不影响送审，无需删除。'}</span>
         </section>}
-        {round && read === 'reading' && <div role="status" aria-label="读取审核明细"><Spin size="small" /></div>}
-        {read === 'failed' && <div className="ppap-items-failed" role="alert">
+        {!behind && round && read === 'reading' && <div role="status" aria-label="读取审核明细"><Spin size="small" /></div>}
+        {!behind && read === 'failed' && <div className="ppap-retry" role="alert">
           <Text type="secondary">暂时无法读取审核明细。</Text>
           <Button type="tertiary" size="small" onClick={() => setRetries(value => value + 1)}>重试</Button>
         </div>}

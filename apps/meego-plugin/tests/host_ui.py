@@ -1284,6 +1284,96 @@ def test_items_not_readable_now_say_so_and_are_read_again_on_request(browser, di
         page.close()
 
 
+@pytest.mark.parametrize("scenario", ["summary-only", "both", "new-round", "summary-down", "items-down", "double-click", "held-enter"])
+def test_supplier_refresh_recovers_current_items_after_summary_failure(browser, dist, scenario):
+    page = host_page(browser, 960)
+    try:
+        case = Host(page, dist, context="{ spaceId: 'space', workObjectId: 'story', workItemId: 17, nodeId: 'supplier' }")
+        case.summary.update(node_id="supplier", round=completed_round(outcome="incomplete", missing_items=1), audit_conclusion=None, block=None, can_submit=True, audit_points=1500)
+        failing = set() if scenario == "summary-only" else {ITEM + "/items"}
+        case.handlers.append(lambda method, path, body: (500, {"error": "internal"}) if path in failing else None)
+        case.open()
+        card = control(page)
+        summary = audit_summary(card)
+        failure = card.get_by_text("暂时无法读取审核明细")
+        stale = summary.get_by_text("上次")
+        retry = card.get_by_role("button", name="重试", exact=True)
+        refresh = card.get_by_role("button", name="刷新", exact=True)
+        expect(summary).to_contain_text("第 2 轮未审完")
+        expect(failure if failing else items_box(card)).to_be_visible()
+        failing.add(ITEM + "/summary")
+        page.evaluate("window.contextListeners.forEach(cb=>cb({colorScheme:'light'}))")
+        expect(stale).to_be_visible()
+        expect(items_box(card)).to_be_hidden()
+        expect(retry).to_be_hidden()
+        expect(submit_button(card)).to_be_hidden()
+
+        number = 3 if scenario == "new-round" else 2
+        if number == 3:
+            case.summary["round"].update(id="round-3", number=3)
+            case.summary["items_round"] = "round-3"
+            case.items = items_of("round-3", 3)
+        failing.clear()
+        if scenario in ("summary-down", "items-down"):
+            failing.add(f"{ITEM}/{scenario.removesuffix('-down')}")
+            with page.expect_response(lambda response: response.status == 500):
+                refresh.click()
+            failing.clear()
+            expect(items_box(card)).to_be_hidden()
+            if scenario == "summary-down":
+                expect(stale).to_be_visible()
+                expect(retry).to_be_hidden()
+                refresh.click()
+            else:
+                expect(stale).to_be_hidden()
+                expect(failure).to_be_visible()
+                retry.click()
+        elif scenario == "double-click":
+            refresh.dblclick(delay=100)
+        elif scenario == "held-enter":
+            refresh.focus()
+            page.keyboard.down("Enter")
+            expect(submit_button(card)).to_be_visible()
+            page.keyboard.down("Enter")
+            page.keyboard.up("Enter")
+        else:
+            refresh.click()
+
+        expect(items_box(card, number).get_by_text(f"{number}-1", exact=True)).to_be_visible()
+        expect(summary).to_contain_text(f"第 {number} 轮未审完")
+        expect(stale).to_be_hidden()
+        expect(submit_button(card)).to_be_enabled()
+        expect(failure).to_be_hidden()
+        if number == 3:
+            expect(items_box(card, 2)).to_be_hidden()
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("unavailable", ["items", "fields"])
+def test_repeated_refresh_cannot_submit_when_materials_become_readable(browser, dist, unavailable):
+    page = host_page(browser, 960)
+    try:
+        case = Host(page, dist)
+        if unavailable == "items":
+            case.items = {"state": "unavailable"}
+        else:
+            case.summary.update(block={"code": "audit_fields_unavailable"})
+        case.open()
+        card = control(page)
+        refresh = card.get_by_role("button", name="刷新", exact=True)
+        expect(refresh).to_be_visible()
+        case.fresh_audit(audit_points=1500)
+        refresh.dblclick(delay=100)
+        expect(submit_button(card)).to_be_enabled()
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
 def test_items_of_another_round_than_the_summary_names_are_not_drawn(browser, dist):
     page = host_page(browser, 1280)
     try:

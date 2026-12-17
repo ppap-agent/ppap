@@ -26,7 +26,7 @@ body[theme-mode="dark"]:has(.ppap-node) { background-color: var(--semi-color-bg-
 .ppap-mobile { padding: 16px; gap: 16px; }
 .ppap-mobile:has(.ppap-full-action) { padding-bottom: 0; }
 
-.ppap-submit, .ppap-items-failed, .ppap-status, .ppap-message, .ppap-actions {
+.ppap-submit, .ppap-retry, .ppap-status, .ppap-message, .ppap-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -34,6 +34,7 @@ body[theme-mode="dark"]:has(.ppap-node) { background-color: var(--semi-color-bg-
   min-width: 0;
 }
 .ppap-submit { justify-content: space-between; gap: 12px 20px; }
+.ppap-submit > .semi-button, .ppap-retry > .semi-button:first-child { align-self: flex-start; }
 .ppap-status { flex: 1 1 16em; flex-wrap: nowrap; gap: 12px; }
 .ppap-status > .semi-spin { flex: none; }
 .ppap-message { align-items: baseline; gap: 4px 14px; }

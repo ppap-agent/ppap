@@ -53,17 +53,18 @@ function StatusIcon({ shown, behind }: { shown: View; behind: boolean }) {
   return <IconInfoCircle className="ppap-symbol" />;
 }
 
-export function Head({ shown, standard, behind, targets, children }: {
+export function Head({ shown, standard, behind, targets, children, refresh }: {
   targets: Partial<Record<Destination, string>>;
-  shown: View; standard: string | null; behind: Face['behind']; children?: ReactNode;
+  shown: View; standard: string | null; behind: Face['behind']; children?: ReactNode; refresh?: ReactNode;
 }) {
   const { tag, phrases, tone } = shown;
   return <div className="ppap-submit" id="ppap-summary" tabIndex={-1}>
+    {refresh}
     <div className="ppap-status" role="status" aria-label="审核摘要">
       {behind === 'changing' ? <><Spin size="small" /><span className="ppap-note">正在更新资料…</span></> : <>
         <StatusIcon shown={shown} behind={!!behind} />
         <div className="ppap-message">
-          {behind === 'failed' && <span className="ppap-warning">暂未刷新，显示的是上次读取的内容。</span>}
+          {behind === 'failed' && <span className="ppap-warning">摘要刷新失败，当前显示上次摘要。</span>}
           {tag && <h2>{tag.text}</h2>}
           {phrases?.map(({ text, emphasis, target }, index) =>
             emphasis === 'title' ? <h2 key={index}>{text}</h2> :
