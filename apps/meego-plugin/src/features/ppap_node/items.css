@@ -3,6 +3,8 @@
   grid-template-columns: minmax(0, 1fr);
   gap: 8px;
 }
+/* The embedded host sizes its frame to the content. Keep very long records in one reading pane. */
+.ppap-scroll { max-block-size: 38rem; overflow: auto; overflow-anchor: none; }
 .ppap-items-area { gap: 20px; }
 .ppap-items-area h3 { font-size: 16px; line-height: 24px; font-weight: 600; margin: 0; }
 .ppap-control .ppap-items-area h3 { font-size: 14px; line-height: 22px; }
@@ -47,7 +49,7 @@
   margin: 0;
 }
 .ppap-opinion dd { margin: 0; }
-.ppap-fix { font-weight: 500; }
+.ppap-fix { font-weight: 600; }
 .ppap-check-text, .ppap-native-note { white-space: pre-wrap; line-height: 1.7; text-wrap: pretty; }
 .ppap-items-area .ppap-excluded {
   display: flex;
@@ -76,19 +78,19 @@ body:has(.ppap-reading) { overflow: visible; }
 .ppap-reading .ppap-node { margin-inline: auto; max-inline-size: 68em; padding: 24px 0; }
 .ppap-reading .ppap-submit { padding-inline-end: 36px; }
 .ppap-reading .ppap-item-list, .ppap-reading .ppap-native-note { font-size: 15px; line-height: 1.75; }
-.ppap-reading .ppap-file-group h4 {
+:is(.ppap-reading, .ppap-scroll, .ppap-mobile) .ppap-file-group h4 {
   position: sticky;
   top: 0;
   z-index: 1;
-  padding-inline-end: 44px;
   background: var(--semi-color-bg-1);
   border-block: 1px solid var(--semi-color-border);
   border-radius: 0;
 }
+.ppap-reading .ppap-file-group h4 { padding-inline-end: 44px; }
 .ppap-reading .ppap-location, .ppap-reading .ppap-opinion dt, .ppap-reading .ppap-basis { font-size: 14px; }
 .ppap-reading .ppap-item { padding-block: 18px; }
 .ppap-reading .ppap-opinion { column-gap: 24px; }
-.ppap-reading .ppap-file-group h4 a {
+.ppap-file-group h4 a {
   display: inline-grid;
   place-items: center;
   padding: 10px;
@@ -96,28 +98,33 @@ body:has(.ppap-reading) { overflow: visible; }
   border-radius: var(--semi-border-radius-medium, 6px);
   color: var(--semi-color-text-1);
 }
-.ppap-reading .ppap-file-group h4 a:hover { background: var(--semi-color-fill-0); }
+.ppap-file-group h4 a:hover { background: var(--semi-color-fill-0); }
 #ppap-contents { border-block: 1px solid var(--semi-color-border); padding-block: 12px; }
 #ppap-contents > div { display: flex; align-items: baseline; gap: 12px; }
 #ppap-contents strong { flex: 0 0 4em; font-weight: 500; }
-#ppap-contents ul { flex: 1; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13em), 1fr)); column-gap: 12px; }
+#ppap-contents ul { min-width: 0; flex: 1; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 13em), 1fr)); column-gap: 12px; }
 #ppap-contents a { display: inline-block; padding-block: 5px; color: var(--semi-color-primary-active); text-decoration: none; }
 #ppap-contents a:hover { text-decoration: underline; }
-@media (max-height: 32rem), (max-width: 32rem) {
-  .ppap-reading .ppap-file-group h4 { position: static; padding-inline-end: 12px; }
+@media (max-height: 32rem) {
+  :is(.ppap-reading, .ppap-scroll, .ppap-mobile) .ppap-file-group h4 { position: static; padding-inline-end: 12px; }
 }
 @media (max-width: 32rem) {
-  #ppap-contents ul { grid-template-columns: repeat(auto-fit, minmax(min(100%, 8em), 1fr)); }
+  #ppap-contents ul { grid-template-columns: repeat(auto-fill, minmax(min(100%, 8em), 1fr)); }
   #ppap-contents a { padding-block: 10px; }
 }
 
+.ppap-index-count { color: var(--semi-color-text-1); white-space: nowrap; }
+.ppap-section-end { display: flex; gap: 18px; justify-content: flex-end; }
 .ppap-section-title { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .ppap-section-title a, .ppap-location a { font-size: 13px; flex: none; }
 .ppap-node a { color: var(--semi-color-primary-active); text-underline-offset: 3px; }
 .ppap-node a:hover { text-decoration-thickness: 2px; }
-.ppap-node :is(.ppap-number, .ppap-related a, h3, #ppap-summary) { scroll-margin-block-start: 12px; }
-.ppap-reading :is(.ppap-number, .ppap-related a) { scroll-margin-block-start: 6em; }
+#ppap-summary, .ppap-node :where(.ppap-number, .ppap-related a, h3) { scroll-margin-block-start: 12px; }
+.ppap-file-group h4.ppap-tall { position: static; }
+:is(.ppap-reading, .ppap-scroll, .ppap-mobile) .ppap-items-area :is(.ppap-number, .ppap-related a) {
+  scroll-margin-block-start: calc(var(--ppap-heading-height, 0px) + 12px);
+}
 .ppap-item:has(.ppap-number:target), .ppap-related a:target { background: var(--semi-color-primary-light-default); }
-.ppap-item:has(.ppap-number:target) { box-shadow: -3px 0 var(--semi-color-primary); }
+.ppap-item:has(.ppap-number:target) { margin-inline: -10px; padding-inline: 10px; box-shadow: -2px 0 var(--semi-color-primary); }
 .ppap-location { flex-wrap: wrap; }
 .ppap-location a { margin-inline-start: auto; }

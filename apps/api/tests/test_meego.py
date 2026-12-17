@@ -1364,7 +1364,7 @@ def test_a_round_is_written_to_its_work_item_as_it_is_accepted_and_as_it_ends_by
         space.acting(space.supplier_key)
         assert client.get(ITEM + "/summary", headers=supplier).json().get("audit_conclusion") is None
 
-        # The fields carry the complete result before report generation finishes.
+        # The native summary and conclusion do not require a ready PDF.
         first = finish_round()
         assert writeback() and not writeback()
         with space.seed._conn() as conn:
@@ -1372,7 +1372,8 @@ def test_a_round_is_written_to_its_work_item_as_it_is_accepted_and_as_it_ends_by
         label = {"PASS": "符合", "NG": "不符合", "UNKNOWN": "待审核"}[stored["conclusion"]]
         assert stored["number"] == 1
         assert host.values["field_ppap"] == next(option["value"] for option in options if option["label"] == label)
-        assert host.values["field_opinion"].startswith(f"**{stored['summary']}**") and stored["summary"].startswith("PPAP 第 1 轮意见")
+        assert host.values["field_opinion"].startswith("**PPAP 第 1 轮意见")
+        assert "送审 1 份" in host.values["field_opinion"]
         shown = client.get(ITEM + "/summary", headers=supplier).json()
         assert (shown["round"]["outcome"], shown["writeback"], shown.get("audit_conclusion")) == ("complete", "done", label)
 
@@ -1780,7 +1781,7 @@ def test_files_found_changed_by_a_read_are_checked_by_the_server_which_voids_the
         assert host.values["field_ppap"] is None
 
 
-def test_same_named_attachments_in_one_field_are_distinguishable_in_both_records_and_the_control(auth_store_factory, monkeypatch):
+def test_same_named_attachments_in_one_field_are_distinguishable_in_the_file_list_fixes_and_checks(auth_store_factory, monkeypatch):
     with WrittenSpace(auth_store_factory, monkeypatch) as space:
         original = space.host.files[0]
         space.host.files.append({**original, "uid": "second"})
@@ -1789,10 +1790,8 @@ def test_same_named_attachments_in_one_field_are_distinguishable_in_both_records
         details = space.items()
         labels = {group["file"] for group in details["groups"]}
         assert len(labels) == 2
-        checks = {g["file"] for g in details["check_groups"]}
-        for label in labels:
-            assert original["name"] in label and label in space.host.values["field_opinion"]
-            assert label in space.host.values["field_checks"] and label in checks
+        assert all(original["name"] in label for label in labels)
+        assert labels == {g["file"] for g in details["check_groups"]} == {entry["display_name"] for entry in space.summary()["materials"]["entries"]}
 
 
 def test_same_named_target_and_reference_point_to_the_audited_original_only_while_both_are_visible(auth_store_factory, monkeypatch):
@@ -1804,7 +1803,8 @@ def test_same_named_target_and_reference_point_to_the_audited_original_only_whil
         [group] = [group for group in details["groups"] if filename in (group["file"] or "")]
         label = group["file"]
         assert label != filename and group["field_name"] == "控制计划"
-        assert label in space.host.values["field_opinion"] and label in space.host.values["field_checks"]
+        [audited] = [entry for entry in space.summary()["materials"]["entries"] if entry["name"] == filename and not entry["reference"]]
+        assert label == audited["display_name"]
         assert label in {g["file"] for g in details["check_groups"]}
         space.host.hidden[space.supplier_key] = {"field_drawing"}
         assert space.summary()["items_round"] is None
@@ -2053,8 +2053,63 @@ def test_native_feedback_follows_the_original_upload_and_is_cleared_on_resubmiss
         assert not host.values["feedback"]
 
 
+@pytest.mark.parametrize("copied_round", [1, 2])
+@pytest.mark.parametrize("write_progress", [True, False])
+def test_copied_result_fields_do_not_prevent_the_first_audit_of_a_new_work_item(auth_store_factory, monkeypatch, copied_round, write_progress):
+    with WrittenSpace(auth_store_factory, monkeypatch) as space:
+        # Copying a work item in Feishu copies its field text, but no submitted round belongs to this item yet.
+        values = space.host.values
+        values["field_opinion"] = f"**PPAP 第 {copied_round} 轮意见 · 送审 17 份**\n\n来源工作项的整改意见"
+        values["field_checks"] = f"第 {copied_round} 轮有 620 项待判断。\n\n来源工作项的核对项"
+        assert space.summary()["round"] is None
+        space.submit_round()
+        if write_progress:
+            space.write_all()
+            assert all("第 1 轮审核中" in values[key] for key in ("field_opinion", "field_checks"))
+        rid = space.finish_round(ng=1, unable=1)
+        charged = space.charged()
+        space.write_all()
+        summary = space.summary()
+        assert summary["writeback"] == "done" and summary["items_round"] == rid
+        assert summary["round"]["number"] == 1 and summary["audited_count"] == 1
+        assert values["field_ppap"] == "702" and summary["audit_conclusion"] == "不符合"
+        assert "第 1 轮意见" in values["field_opinion"] and "送审 1 份" in values["field_opinion"]
+        assert "第 1 轮" in values["field_checks"] and "待客户裁决 1 项" in values["field_checks"]
+        assert "来源工作项" not in values["field_opinion"] + values["field_checks"]
+        details = space.items(rid)
+        assert details["round"] == {"id": rid, "number": 1}
+        assert [row["number"] for group in details["check_groups"] for row in group["rows"]] == ["1-S1"]
+        assert space.charged() == charged
+
+
+def test_replayed_older_result_cannot_overwrite_a_new_round_in_progress(auth_store_factory, monkeypatch):
+    from product.store import meego_writebacks
+
+    with WrittenSpace(auth_store_factory, monkeypatch) as space:
+        first = space.written_round(ng=1, unable=1)
+        space.host.files[0]["uid"] = "replacement"
+        space.summary()
+        space.write_all()
+        space.submit_round()
+        space.write_all()
+        progress = dict(space.host.values)
+        assert all("第 2 轮审核中" in progress[key] for key in ("field_opinion", "field_checks"))
+        writes, charged = list(space.host.item_writes), space.charged()
+
+        # Replay the first result without its receipts, so a no-op cannot be explained by completed steps.
+        with space.seed._conn() as conn:
+            conn.execute(
+                "UPDATE engine.jobs SET status = 'queued', payload = payload - 'steps', lease_until = NULL WHERE id = %s",
+                (meego_writebacks.job_id(first, meego_writebacks.RESULT),),
+            )
+        assert space.writeback()
+        assert space.job(first, meego_writebacks.RESULT)[2]["reason"] == "writeback_older_round"
+        assert space.host.item_writes == writes and space.host.values == progress
+        assert space.charged() == charged
+
+
 def test_the_control_lists_the_items_of_the_latest_round_as_its_records_were_written_from_them(auth_store_factory, monkeypatch):
-    from product.opinion_sheet import render, render_checks, sheet_from_json
+    from product.opinion_sheet import sheet_from_json
     from product.store import meego_writebacks
 
     with WrittenSpace(auth_store_factory, monkeypatch) as space:
@@ -2089,18 +2144,24 @@ def test_the_control_lists_the_items_of_the_latest_round_as_its_records_were_wri
         attachment_field["field_name"] = "7. 控制计划"
         assert space.items()["groups"][0] == {**listed["groups"][0], "field_name": "7. 控制计划"}
         attachment_field["field_name"] = "控制计划"
-        # The control and both records come from the same kept items: same numbers, same counts.
-        assert host.values["field_opinion"] == render(sheet, payload["opinion"]["summary"]) and host.values["field_checks"] == render_checks(1, sheet)
+        # The native fields summarize the round. The authorized view carries the full, frozen details.
+        opinion, checks = host.values["field_opinion"], host.values["field_checks"]
+        shown = space.summary()
+        [file] = shown["materials"]["entries"]
+        assert all(part in opinion for part in ("第 1 轮", "送审 1 份", f"{file['result']['rating']} 1 份", "1 处", "PPAP 审核"))
+        assert all(part in checks for part in ("第 1 轮", "待客户裁决 2 项", "PPAP 审核"))
+        assert "没有写检验频次" not in opinion + checks and "需要核对签字是否齐全" not in opinion + checks
+        delivered = [row for group in listed["check_groups"] for row in group["rows"]]
+        assert [(row["number"], row["location"], row["check"], row["category"]) for row in delivered] == [(check.number, check.location, check.check, "customer") for check in sheet.checks]
         # Only the submitted file contributes items.
         [group] = listed["groups"]
         assert (group["kind"], group["document"], group["file"], group["count"]) == ("file", "控制计划", "控制计划.xlsx", 1)
         assert {key: group["rows"][0][key] for key in ("kind", "number", "problem")} == {"kind": "item", "number": "1-1", "problem": "没有写检验频次"}
         # The control shows neither a level nor the clauses an item fixes.
         assert not any({"level", "findings"} & set(row) for group in listed["groups"] for row in group["rows"])
-        assert "1-1）" in host.values["field_opinion"] and "没有写检验频次 →" in host.values["field_opinion"]
+        assert group["rows"] == payload["sheet"]["groups"][0]["rows"]
         assert "本次没有提交" not in json.dumps(listed, ensure_ascii=False)
         counts = payload["opinion"]["counts"]
-        shown = space.summary()
         assert (shown["items_round"], shown["pending"]) == (round_id, counts["customer"] + counts["technical"])
         # Nothing to fetch a file by, and nothing polled reads the items.
         assert not re.search(r'"(uid|url|file_version_id)"', json.dumps(listed)) and host.files[0]["uid"] not in json.dumps(listed)
@@ -2258,7 +2319,8 @@ def test_enterprise_answer_before_delivery_does_not_change_frozen_checks_or_pack
         (check,) = original["checks"]
         (delivered,) = [row for group in space.items(round_id)["check_groups"] for row in group["rows"]]
         assert all(delivered[key] == check[key] for key in ("number", "check", "location"))
-        assert check["number"] in space.host.values["field_checks"]
+        assert delivered["category"] == "customer"
+        assert check["check"] not in space.host.values["field_checks"]
         assert package() == original and space.charged() == charges
 
         # A package produced on demand after the reply must still agree with the original.

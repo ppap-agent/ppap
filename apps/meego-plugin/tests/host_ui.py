@@ -91,7 +91,7 @@ def host_page(browser, width):
 
 
 def completed_round(**extra):
-    return {"id": "round-2", "number": 2, "state": "completed", "outcome": "complete", "supplier_items": 3, "settled": True} | extra
+    return {"id": "round-2", "number": 2, "state": "completed", "outcome": "complete", "supplier_items": 3, "missing_items": 0, "settled": True} | extra
 
 
 def running_round(number):
@@ -123,7 +123,7 @@ class Host:
             "watch_field_keys": ["field_trace"],
             "standard": None,
             "submission": None,
-            "round": completed_round(),
+            "round": completed_round(missing_items=1),
             "audit_conclusion": "不符合",
             "audited_count": 3,
             "reference_count": 0,
@@ -228,7 +228,7 @@ class Host:
 # --- The submit control ---------------------------------------------------------------------------------
 
 WORKING = "正在审核 3 份文件。"
-NOT_MET = re.compile(r"(?=.*第 2 轮)(?=.*3 份文件)(?=.*需修改 3 处)")
+NOT_MET = re.compile(r"(?=.*第 2 轮)(?=.*3 份文件)(?=.*需修改 2 处)(?=.*需补交 1 份)")
 # The group's own file is not named again; another file's places follow its name.
 LONG_PLACE = "工作表「控制计划」" + "、".join(f"C{row}" for row in range(12, 90, 2)) + "；PFMEA-A100.xlsx 工作表「PFMEA」F8"
 
@@ -699,7 +699,7 @@ def test_polling_follows_audit_progress_and_confirms_writeback(browser, dist):
         case.items.update(checks_state="native", checks="核对控制计划")
         page.clock.run_for(5000)
         expect(status).to_contain_text("第 1 轮")
-        expect(status).to_contain_text("1 项需人工判断")
+        expect(status).to_contain_text("核对项 1 项")
         expect(card.get_by_role("region", name="PPAP 核对项")).to_contain_text("核对控制计划")
         reads = case.count("GET", ITEM + "/summary")
         page.clock.run_for(20000)
@@ -947,7 +947,7 @@ def test_long_checks_start_at_the_first_item_and_keep_the_reading_position_when_
         case.items = dict(large_items(), checks_state="shown", check_groups=checks)
         case.open(entry)
         card = control(page)
-        audit_summary(card).get_by_role("link", name="24 项需人工判断").click()
+        audit_summary(card).get_by_role("link", name="核对项 24 项").click()
         region = card.get_by_role("region", name="PPAP 核对项")
         expect(region.get_by_text("2-S1", exact=True)).to_be_in_viewport()
         marker = region.get_by_text("2-S17", exact=True)
@@ -978,7 +978,7 @@ def test_same_round_refresh_rechecks_native_text_without_losing_the_current_fixe
         box = items_box(card)
         checks = card.get_by_role("region", name="PPAP 核对项")
         expect(checks).to_contain_text("请核对原件日期。")
-        audit_summary(card).get_by_role("link", name="1 项需人工判断").press("Enter")
+        audit_summary(card).get_by_role("link", name="核对项 1 项").press("Enter")
         expect(checks).to_be_in_viewport()
         expect(checks.get_by_role("heading", name="核对项")).to_be_focused()
         checks.get_by_role("link", name="返回摘要").click()
@@ -996,7 +996,7 @@ def test_same_round_refresh_rechecks_native_text_without_losing_the_current_fixe
         change_field(page, "field_trace")
         expect(checks).to_contain_text("当前无法查看核对项")
         expect(checks).not_to_contain_text("请核对签章。")
-        expect(audit_summary(card).get_by_role("link", name="1 项需人工判断")).to_have_count(0)
+        expect(audit_summary(card).get_by_role("link", name="核对项 1 项")).to_have_count(0)
         assert not case.posts
         case.checked()
     finally:
@@ -1026,7 +1026,7 @@ def test_long_round_reaches_the_last_item_and_returns_to_its_summary(browser, di
         page.set_viewport_size({"width": width, "height": 690})
         case.open()
         card = control(page)
-        expect(audit_summary(card)).to_contain_text(re.compile(r"1 项.*判断"))
+        expect(audit_summary(card)).to_contain_text("核对项 1 项")
         box = items_box(card)
         expect(box.get_by_text("2-20", exact=True)).to_be_attached()
         box.get_by_text("补上。", exact=True).last.scroll_into_view_if_needed()
@@ -1313,7 +1313,7 @@ def test_the_phone_page_lists_the_items_by_file_and_submits_at_the_bottom(browse
         case.items["groups"].insert(2, {"key": "g2b", "kind": "file", "document": "测量系统分析", "file": "MSA-A100.xlsx", "count": len(rows), "rows": rows})
         case.open()
         card = control(page)
-        expect(audit_summary(card)).to_contain_text(re.compile(r"1 项.*判断"))
+        expect(audit_summary(card)).to_contain_text("核对项 1 项")
 
         box = items_box(card)
         for text in ("PFD-A100.pdf", "CP-A100.xlsx", "附件栏「7. 控制计划」"):
@@ -2081,6 +2081,67 @@ def test_incomplete_round_keeps_partial_results_and_quote_but_no_reports(browser
         expect(items_box(card)).to_be_visible()
         case.fits()
         assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("entry,width", [("tab", 875), ("mobile", 375)])
+def test_categorized_checks_on_an_incomplete_round_remain_readable_without_downloading_or_resubmitting(browser, dist, entry, width):
+    page = host_page(browser, width)
+    try:
+        case = Host(page, dist)
+        case.summary.update(
+            round=completed_round(outcome="incomplete", missing_items=1),
+            audit_conclusion=None,
+            block=None,
+            can_submit=True,
+            audit_points=1500,
+            pending=620,
+            customer_pending=619,
+            technical_pending=1,
+        )
+        rows = [{"kind": "check", "number": f"2-S{i}", "category": "technical" if i == 619 else "customer", "location": f"第 {i} 页", "check": f"审核记录 {i}"} for i in range(1, 621)]
+        checks = {
+            "key": "c1",
+            "kind": "check",
+            "document": "控制计划",
+            "file": "控制计划零部件_供应商控制计划_初期量产过程和出厂检验计划_客户确认版.xlsx",
+            "field_name": "过程控制计划（含流程图、检查工艺表及其他工艺相关资料）",
+            "count": len(rows),
+            "rows": rows,
+        }
+        case.items.update(checks_state="shown", check_groups=[checks])
+        case.open(entry)
+        card = control(page)
+        status = audit_summary(card)
+        status.get_by_role("link", name=re.compile("补交.*1 份")).click()
+        expect(items_box(card).get_by_text("缺少的文件", exact=True)).to_be_in_viewport()
+        status.get_by_role("link", name=re.compile("客户.*619 项")).click()
+        region = card.get_by_role("region", name="PPAP 核对项")
+        expect(region.get_by_text("2-S1", exact=True)).to_be_in_viewport()
+        status.get_by_role("link", name=re.compile("技术.*1 项")).press("Enter")
+        row = region.get_by_role("listitem").filter(has_text="2-S619")
+        for value in ("2-S619", "技术原因", "第 619 页", "审核记录 619"):
+            text = row.get_by_text(value)
+            expect(text).to_be_in_viewport()
+            assert text.evaluate("el => { const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)) }")
+        expect(region.get_by_role("listitem")).to_have_count(len(rows))
+        with page.expect_response("**/items?*"):
+            page.evaluate("window.contextListeners.forEach(cb=>cb({colorScheme:'light'}))")
+        marker = row.get_by_text("2-S619", exact=True)
+        expect(marker).to_be_focused()
+        expect(marker).to_be_in_viewport()
+        if entry == "tab":
+            page.set_viewport_size({"width": 375, "height": 720})
+            expect(marker).to_be_in_viewport()
+            card.get_by_role("button", name="全屏阅读").click()
+            reader = control(page.frame_locator('iframe[title="AuditReader"]'))
+            expect(reader.get_by_text("2-S620", exact=True)).to_be_visible()
+            expect(reader.get_by_role("button", name=re.compile("下载|发起审核"))).to_have_count(0)
+            expect(reader).not_to_contain_text("扣除")
+        assert not case.posts
+        case.fits()
         case.checked()
     finally:
         page.close()

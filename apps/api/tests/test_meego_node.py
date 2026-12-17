@@ -198,7 +198,14 @@ def test_incomplete_round_keeps_verified_file_results_but_offers_no_download(aut
         rid = space.written_round(passed=True, reports=True)
         shown = space.summary()
         assert shown["round"]["outcome"] == "incomplete" and not shown.get("audit_conclusion")
-        assert shown["can_submit"] and shown["items_round"] == rid and shown["technical_pending"] == 1
+        assert shown["can_submit"] and shown["items_round"] == rid
+        assert (shown["customer_pending"], shown["technical_pending"]) == (0, 1)
+        assert not space.host.values.get("field_ppap")
+        opinion, checks = space.host.values["field_opinion"], space.host.values["field_checks"]
+        assert all(part in opinion for part in ("第 1 轮", "送审 2 份", "未取得完整结果 1 份", "PPAP 审核"))
+        assert "技术原因未完成 1 项" in checks and "1 项待判断" not in checks
+        [row] = [row for group in space.items(rid)["check_groups"] for row in group["rows"]]
+        assert row["category"] == "technical" and row["check"] not in checks
         assert shown["file_counts"] == {"passed": 1, "failed": 0, "conditional": 0, "pending": 0, "incomplete": 1}
         assert {entry["result"]["conclusion"] for entry in shown["materials"]["entries"]} == {"PASS", "未取得完整结果"}
         assert not shown["report_available"] and not shown["bundle_available"] and not shown["report_pending"]

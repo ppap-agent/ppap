@@ -1,10 +1,10 @@
 import { IconArrowUp } from '@douyinfe/semi-icons';
 import { Button, Spin, Typography } from '@douyinfe/semi-ui';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { request } from '../../hosted/client';
 import { evidenceUnavailable, lostAccess, PpapError, say } from '../../shared/ppap';
 import { Head, useReadingHeight, type Face } from './Frame';
-import { groupRows, type ItemGroup, type RoundItems, type Opinion, type View } from './status';
+import { groupRows, type Destination, type ItemGroup, type RoundItems, type Opinion, type View } from './status';
 import './items.css';
 
 const { Text } = Typography;
@@ -13,8 +13,28 @@ const large = (groups: ItemGroup[]) => groups.length > 5 || groups.reduce((sum, 
 const fileTitle = (group: ItemGroup) => group.kind === 'missing' ? '缺少的文件' : group.file || group.document;
 const groupId = (group: ItemGroup, index: number) => (group.kind === 'check' ? 'checks-' : 'fixes-') + index;
 
+function destinations(groups: ItemGroup[], checks: ItemGroup[], hasChecks: boolean) {
+  const anchors: Partial<Record<Destination, string>> = {};
+  if (groups.length) anchors.fixes = 'ppap-fixes';
+  const missing = groups.findIndex(group => group.kind === 'missing');
+  if (missing !== -1) anchors.missing = groupId(groups[missing], missing);
+  if (hasChecks) {
+    // Older sheets and handwritten notes have no per-row classification.
+    anchors.checks = 'ppap-checks';
+    checks.forEach((group, index) => {
+      group.rows.forEach((row, i) => {
+        if (row.kind === 'check' && row.category) anchors[row.category] ??= `${groupId(group, index)}-row-${i}`;
+      });
+    });
+    anchors.customer ??= anchors.checks;
+    anchors.technical ??= anchors.checks;
+  }
+  return anchors;
+}
+
+const amount = (group: ItemGroup) => `${group.count} ${group.kind === 'missing' ? '份' : group.kind === 'check' ? '项' : '处'}`;
+
 function Heading({ group }: { group: ItemGroup }) {
-  const unit = group.kind === 'missing' ? '份' : group.kind === 'check' ? '项' : '处';
   const title = fileTitle(group);
   const category = group.document;
   const showCategory = category && category !== group.field_name && title !== category && !title.startsWith(`${category}.`);
@@ -24,7 +44,7 @@ function Heading({ group }: { group: ItemGroup }) {
       {showCategory && <span className="ppap-file-meta">{category}</span>}
       {group.field_name && <span className="ppap-file-meta">附件栏「{group.field_name}」</span>}
     </span>
-    {group.count > 0 && <span className="ppap-count">{group.count} {unit}</span>}
+    {group.count > 0 && <span className="ppap-count">{amount(group)}</span>}
   </span>;
 }
 
@@ -32,14 +52,19 @@ function Entry({ row, id, origin }: { row: Opinion; id: string; origin?: string 
   return <li className="ppap-item">
     <div className="ppap-location">
       <span className="ppap-number" id={id} tabIndex={-1}>{row.number}</span>
-      {row.location && <span>{row.location}</span>}
+      {row.kind === 'check' && row.category && <strong className={row.category === 'technical' ? 'ppap-technical' : undefined}>
+        {row.category === 'technical' ? '技术原因未完成' : '待客户裁决'}
+      </strong>}
       {origin && <a href={`#${origin}`}>返回引用处</a>}
     </div>
-    {row.kind === 'check' ? <div className="ppap-check-text">{row.check}</div> : <dl className="ppap-opinion">
-      {row.problem && <><dt>问题</dt><dd>{row.problem}</dd></>}
-      {row.fix && <><dt>整改要求</dt><dd className="ppap-fix">{row.fix}</dd></>}
-      {row.basis && <><dt>依据</dt><dd className="ppap-basis">{row.basis}</dd></>}
-    </dl>}
+    <dl className="ppap-opinion">
+      {row.kind === 'check' ? <><dt>核对内容</dt><dd className="ppap-check-text">{row.check}</dd></> : <>
+        {row.fix && <><dt>整改要求</dt><dd className="ppap-fix">{row.fix}</dd></>}
+        {row.problem && <><dt>问题</dt><dd>{row.problem}</dd></>}
+      </>}
+      {row.location && <><dt>位置</dt><dd className="ppap-basis">{row.location}</dd></>}
+      {row.kind === 'item' && row.basis && <><dt>依据</dt><dd className="ppap-basis">{row.basis}</dd></>}
+    </dl>
   </li>;
 }
 
@@ -79,6 +104,47 @@ type Details = Pick<Face, 'at' | 'revision' | 'summary' | 'behind' | 'onRefused'
 };
 type Read = 'reading' | 'failed' | { items: RoundItems; checksRevision: number };
 
+// A reread hides the previous sheet. Keep the keyboard position only for the same
+// numbered opinion in this round and only while the reader has not moved on.
+function useReadingPosition(refreshing: boolean, read: Read) {
+  const { ref, minHeight } = useReadingHeight<HTMLDivElement>(refreshing);
+  const mark = useRef<{ id: string; label: string | null }>();
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    const cancel = () => { mark.current = undefined; };
+    const events = ['keydown', 'pointerdown', 'wheel', 'touchstart'];
+    events.forEach(event => document.addEventListener(event, cancel, { passive: true }));
+    const stop = () => events.forEach(event => document.removeEventListener(event, cancel));
+    if (refreshing) return stop;
+    const measure = (heading: Element) => {
+      const height = Math.ceil(heading.getBoundingClientRect().height);
+      heading.classList.toggle('ppap-tall', height > 176);
+      heading.parentElement?.style.setProperty('--ppap-heading-height', height > 176 ? '0px' : height + 'px');
+    };
+    const observer = new ResizeObserver(entries => entries.forEach(({ target }) => measure(target)));
+    const realign = () => {
+      const active = document.activeElement;
+      if (active && node.contains(active) && active.id === mark.current?.id) active.scrollIntoView();
+    };
+    window.addEventListener('resize', realign);
+    node.querySelectorAll('h4').forEach(heading => {
+      measure(heading);
+      observer.observe(heading);
+    });
+    const saved = mark.current;
+    const target = saved && document.getElementById(saved.id);
+    if (target && node.contains(target) && target.textContent === saved.label && document.activeElement === document.body && document.hasFocus()) {
+      target.focus({ preventScroll: true });
+      target.scrollIntoView();
+    }
+    return () => { stop(); observer.disconnect(); window.removeEventListener('resize', realign); };
+  }, [ref, refreshing, read]);
+  return { ref, minHeight, remember: (target: HTMLElement) => {
+    mark.current = target.matches('.ppap-number, .ppap-related a') ? { id: target.id, label: target.textContent } : undefined;
+  } };
+}
+
 function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, children, files }: Details & { round?: string | null }) {
   const [read, setRead] = useState<Read>('reading');
   const [retries, setRetries] = useState(0);
@@ -115,60 +181,61 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
   const native = checks_state === 'native' && checks;
   const hasChecks = !!(structured.length || native);
   const hasOpinions = groups.length > 0;
-  const { ref: area, minHeight } = useReadingHeight<HTMLDivElement>(refreshing, round);
-  const reader = at === 'reader';
-  const indexed = reader && groups.length + structured.length > 1 && large(groups.concat(structured));
-  const titles = new Map<string, number>();
-  if (indexed) {
-    for (const group of [...groups, ...structured]) {
-      const title = fileTitle(group);
-      titles.set(title, (titles.get(title) ?? 0) + 1);
-    }
-  }
+  const { ref: area, minHeight, remember } = useReadingPosition(refreshing, read);
+  const long = large(groups.concat(structured));
+  const embedded = (at === 'control' || at === 'tab') && (summary.pending ?? 0) + (summary.round?.supplier_items ?? 0) > 30;
+  const indexed = long && groups.length + structured.length > 1;
   const list = (files: ItemGroup[]) => data?.items.round && <ItemList groups={files} round={data.items.round.number} indexed={indexed} />;
-  const back = (indexed || (hasChecks && hasOpinions) || large([...groups, ...structured])) &&
+  const back = (long || (hasChecks && hasOpinions)) &&
     <a href="#ppap-summary">返回摘要</a>;
   return <>
-    <Head shown={shown} standard={summary.standard} behind={behind} targets={{ fixes: hasOpinions, checks: hasChecks }}>
+    <Head shown={shown} standard={summary.standard} behind={behind} targets={destinations(groups, structured, hasChecks)}>
       {children}
     </Head>
     {files}
-    {(round || !!outside?.length) && <div className="ppap-items-area" ref={area}
-      style={refreshing ? { minHeight, alignContent: 'start' } : undefined}>
-      {!!outside?.length && <section className="ppap-excluded" aria-label="未纳入审核的附件">
-        <h3>未纳入审核的附件</h3>
-        <ul className="ppap-outside">
-          {outside.map(({ name, count }, index) => <li key={index}><span>{name}</span><span className="ppap-count">{count} 份</span></li>)}
-        </ul>
-        <span>{summary.block?.code === 'audit_fields_unavailable' ? '这些附件不影响送审。' : '不影响送审，无需删除。'}</span>
-      </section>}
-      {round && read === 'reading' && <div role="status" aria-label="读取审核明细"><Spin size="small" /></div>}
-      {read === 'failed' && <div className="ppap-items-failed" role="alert">
-        <Text type="secondary">暂时无法读取审核明细。</Text>
-        <Button type="tertiary" size="small" onClick={() => setRetries(value => value + 1)}>重试</Button>
-      </div>}
-      {indexed && <nav id="ppap-contents" aria-label="文件目录" tabIndex={-1}>
-        {[groups, structured].map((files, kind) => files.length > 0 && <div key={kind}>
-          <strong>{!groups.length || !structured.length ? '文件目录' : kind === 0 ? '整改意见' : '核对项'}</strong>
-          <ul>{files.map((group, index) => <li key={group.key}>
-            <a href={`#${groupId(group, index)}`}>
-              {fileTitle(group)}
-              {(titles.get(fileTitle(group)) ?? 0) > 1 && <span> · {group.field_name || group.document}（第 {index + 1} 组）</span>}
-            </a>
-          </li>)}</ul>
-        </div>)}
-      </nav>}
-      {hasOpinions && <section aria-label="整改意见">
-        <div className="ppap-section-title"><h3 id="ppap-fixes" tabIndex={-1}>整改意见</h3>{back}</div>
-        {list(groups)}
-      </section>}
-      {(hasChecks || (refreshing && !!summary.pending) || (!waiting && checks_state === 'unavailable')) &&
-        <section aria-label="PPAP 核对项">
-        <div className="ppap-section-title"><h3 id="ppap-checks" tabIndex={-1}>核对项</h3>{back}</div>
-        {refreshing ? <div role="status" aria-label="读取核对项"><Spin size="small" /></div>
-          : structured.length ? list(structured) : native ? <div className="ppap-native-note">{native}</div>
-          : <Text type="secondary">当前无法查看核对项。</Text>}
-      </section>}
+    {(round || !!outside?.length) && <div className={embedded ? 'ppap-scroll' : undefined}>
+      <div className="ppap-items-area" ref={area} onFocus={event => remember(event.target)}
+        style={refreshing ? { minHeight, alignContent: 'start' } : undefined}>
+        {!!outside?.length && <section className="ppap-excluded" aria-label="未纳入审核的附件">
+          <h3>未纳入审核的附件</h3>
+          <ul className="ppap-outside">
+            {outside.map(({ name, count }, index) => <li key={index}><span>{name}</span><span className="ppap-count">{count} 份</span></li>)}
+          </ul>
+          <span>{summary.block?.code === 'audit_fields_unavailable' ? '这些附件不影响送审。' : '不影响送审，无需删除。'}</span>
+        </section>}
+        {round && read === 'reading' && <div role="status" aria-label="读取审核明细"><Spin size="small" /></div>}
+        {read === 'failed' && <div className="ppap-items-failed" role="alert">
+          <Text type="secondary">暂时无法读取审核明细。</Text>
+          <Button type="tertiary" size="small" onClick={() => setRetries(value => value + 1)}>重试</Button>
+        </div>}
+        {indexed && <nav id="ppap-contents" aria-label="文件目录" tabIndex={-1}>
+          {[groups, structured].map((files, kind) => files.length > 0 && <div key={kind}>
+            <strong>{!groups.length || !structured.length ? '文件目录' : kind === 0 ? '整改意见' : '核对项'}</strong>
+            <ul>{files.map((group, index) => <li key={group.key}>
+              <a href={`#${groupId(group, index)}`}>
+                {fileTitle(group)}
+                {files.some(other => other !== group && fileTitle(other) === fileTitle(group)) && <span> · {group.field_name || group.document}（第 {index + 1} 组）</span>}
+                {group.count > 0 && <span className="ppap-index-count"> · {amount(group)}</span>}
+              </a>
+            </li>)}</ul>
+          </div>)}
+        </nav>}
+        {hasOpinions && <section aria-label="整改意见">
+          <div className="ppap-section-title"><h3 id="ppap-fixes" tabIndex={-1}>整改意见</h3>{back}</div>
+          {list(groups)}
+        </section>}
+        {(hasChecks || (refreshing && !!summary.pending) || (!waiting && checks_state === 'unavailable')) &&
+          <section aria-label="PPAP 核对项">
+          <div className="ppap-section-title"><h3 id="ppap-checks" tabIndex={-1}>核对项</h3>{back}</div>
+          {refreshing ? <div role="status" aria-label="读取核对项"><Spin size="small" /></div>
+            : structured.length ? list(structured) : native ? <div className="ppap-native-note">{native}</div>
+            : <Text type="secondary">当前无法查看核对项。</Text>}
+        </section>}
+        {long && <div className="ppap-section-end">
+          {indexed && <a href="#ppap-contents">返回文件目录</a>}
+          {back}
+        </div>}
+      </div>
     </div>}
   </>;
 }

@@ -34,7 +34,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 from audit.fact_questions import shares_batch_answer
 from documents.diagnostic_actions import diagnostic_is_complete, reviewer_actions
@@ -93,7 +93,7 @@ class Group:
 
 @dataclass(frozen=True)
 class Check:
-    """One item requiring human judgment; ``document`` and ``file`` are None when it concerns no one file."""
+    """A customer decision or a technical interruption; ``document`` and ``file`` are None when it concerns no one file."""
 
     number: str
     document: str | None
@@ -101,6 +101,7 @@ class Check:
     location: str
     check: str
     file_version_id: str | None
+    category: str | None = None
 
 
 @dataclass(frozen=True)
@@ -706,7 +707,7 @@ def _file_order(round: _Round) -> dict[str, tuple[int, int]]:
     return {fid: (first[round.codes.get(fid) or fid], round.index[fid]) for fid, _audit in round.audits}
 
 
-def _sheet(round: _Round, number: int, supplier: list[_Item], checks: list[_Item]) -> tuple[Sheet, dict[str, tuple[tuple[str, str], ...]], dict[tuple[str, str], str]]:
+def _sheet(round: _Round, number: int, supplier: list[_Item], customer: list[_Item], technical: list[_Item]) -> tuple[Sheet, dict[str, tuple[tuple[str, str], ...]], dict[tuple[str, str], str]]:
     """Group, order and number the items once, for every record and view of the round; and, by number, the findings
     each item stands for and where it is read from every file it fixes (``Projection``)."""
     end = len(round.index)
@@ -764,7 +765,8 @@ def _sheet(round: _Round, number: int, supplier: list[_Item], checks: list[_Item
         return (0, rank.get(fid, last)) if fid else (1, (0, 0))
 
     by_file: dict[str | None, list[_Item]] = {}
-    for item in checks:
+    technical_ids = {id(item) for item in technical}
+    for item in (*customer, *technical):
         # A check of several files is listed under the first, as a supplier item is numbered there; a file the check
         # has a place in leads one it only names.
         item.fids.sort(key=lambda fid: (not any(file == fid for file, _locator in item.sites), rank.get(fid, last)))
@@ -790,6 +792,7 @@ def _sheet(round: _Round, number: int, supplier: list[_Item], checks: list[_Item
             check_location(item),
             _prose(_clean(_join(item.actions) or SQE_CHECKS)),
             item.fids[0] if item.fids else None,
+            "technical" if id(item) in technical_ids else "customer",
         )
         for index, item in enumerate(sorted_checks, 1)
     )
@@ -818,10 +821,7 @@ def sheet_json(sheet: Sheet) -> dict:
             }
             for group in sheet.groups
         ],
-        "checks": [
-            {"number": check.number, "document": check.document, "file": check.file, "file_version_id": check.file_version_id, "location": check.location, "check": check.check}
-            for check in sheet.checks
-        ],
+        "checks": [asdict(check) for check in sheet.checks],
     }
 
 
@@ -834,7 +834,7 @@ def sheet_from_json(data: Mapping) -> Sheet:
     groups = tuple(
         Group(group["key"], group["kind"], group["document"], group["file"], tuple(row(value) for value in group["rows"]), group["count"], group["file_version_id"]) for group in data["groups"]
     )
-    return Sheet(groups, tuple(Check(check["number"], check["document"], check["file"], check["location"], check["check"], check["file_version_id"]) for check in data["checks"]))
+    return Sheet(groups, tuple(Check(**check) for check in data["checks"]))
 
 
 def _supplier_line(row: Row) -> str:
@@ -965,7 +965,7 @@ def project_round(
     if execution == "failed":
         unfinished = list(dict.fromkeys(fid for item in technical for fid in item.fids)) or round.targets
         return Projection("INCOMPLETE", Sheet((), ()), counts, tuple(round.name(fid) for fid in unfinished), audited)
-    sheet, findings, locations = _sheet(round, number, supplier, [*customer_items, *technical])
+    sheet, findings, locations = _sheet(round, number, supplier, customer_items, technical)
     interrupted = tuple(round.name(fid) for fid, audit in round.audits if audit.get("execution") == "review_failed")
     if interrupted:
         return Projection("INCOMPLETE", sheet, counts, interrupted, audited, findings, locations)

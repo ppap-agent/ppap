@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { duration, moving, groupRows, view } from '../src/features/ppap_node/status.ts';
 
-const round = { id: 'r', number: 2, state: 'completed', outcome: 'complete', supplier_items: 3, settled: true };
+const round = { id: 'r', number: 2, state: 'completed', outcome: 'complete', supplier_items: 3, missing_items: 0, settled: true };
 const submission = (state, extra = {}) => ({ request_id: 'q', state, reason: null, ...extra });
 const summary = extra => ({
   materials: { count: 3 }, submission: null, round: null, submission_basis: 'selection',
@@ -67,7 +67,7 @@ test('the current round uses frozen counts and distinguishes finding, check and 
   });
   const result = view(audited);
   assert.equal(result.tag?.text, '不符合');
-  for (const fact of [/2 份文件/, /1 份仅用于比对/, /需修改 3 处/, /2 项.*判断/]) assert.match(result.text, fact);
+  for (const fact of [/2 份文件/, /1 份仅用于比对/, /需修改 3 处/, /核对项 2 项/]) assert.match(result.text, fact);
   assert.equal(result.action, null);
   assert.equal(result.showItems, true);
   assert.equal(view({ ...audited, items_round: 'another-round' }).showItems, false);
@@ -172,4 +172,16 @@ test('an unreadable selection shows only the supplied guidance and offers refres
     assert.equal(output.tag, null);
     assert.equal(output.showItems, false);
   }
+});
+
+test('separate confirmed corrections and missing files from customer checks and technical issues', () => {
+  const receipt = summary({
+    round: { ...round, outcome: 'incomplete', supplier_items: 108, missing_items: 6 },
+    items_round: 'r', pending: 620, customer_pending: 619, technical_pending: 1,
+  });
+  const result = view(receipt);
+  assert.match(result.text, /需修改 102 处.*补交 6 份.*待客户裁决 619 项.*技术原因未完成 1 项/);
+  const old = view({ ...receipt, round: { ...receipt.round, missing_items: null }, customer_pending: undefined, technical_pending: undefined });
+  assert.match(old.text, /整改意见 108 项.*核对项 620 项/);
+  assert.doesNotMatch(old.text, /判断|裁决|需修改|补交/);
 });

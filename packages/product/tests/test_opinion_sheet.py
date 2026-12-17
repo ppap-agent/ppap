@@ -617,7 +617,17 @@ def test_the_sheet_kept_as_json_renders_the_same_records():
                 "rows": [{"kind": "see_also", "number": "3-1", "target": "g1", "target_document": "控制计划"}],
             },
         ],
-        "checks": [{"number": "3-S1", "document": "零件提交保证书", "file": "PSW.pdf", "file_version_id": "psw", "location": "第 1 页", "check": "核对《零件提交保证书》第 1 条"}],
+        "checks": [
+            {
+                "number": "3-S1",
+                "category": "customer",
+                "document": "零件提交保证书",
+                "file": "PSW.pdf",
+                "file_version_id": "psw",
+                "location": "第 1 页",
+                "check": "核对《零件提交保证书》第 1 条",
+            }
+        ],
     }
 
 

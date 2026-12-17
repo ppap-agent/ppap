@@ -670,6 +670,7 @@ def round_summary(conn, tenant_id: str, object_ref: str, *, space: Space, visibl
         "state": row["execution"] if finished else "running",
         "outcome": ("incomplete" if incomplete else "complete") if finished else None,
         "supplier_items": opinion["counts"]["supplier"] if opinion else None,
+        "missing_items": opinion.get("missing_items") if opinion else None,
         "settled": standing.pop("settled"),
         "materials": {"count": count, "references": references},
     }

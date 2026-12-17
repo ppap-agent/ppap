@@ -21,7 +21,7 @@ from product.identity import Principal, Session
 from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item
 from product.meego_configuration import MeegoConfiguration
-from product.meego_feedback import attachment_entries, attachment_notes, attachment_notices, check_groups, checks_notices, file_counts, opinion_notices, text_digest
+from product.meego_feedback import attachment_entries, attachment_notes, attachment_notices, check_groups, checks_summary, file_counts, opinion_summary, text_digest
 from product.meego_spaces import Registration, record_removal, registrations
 from product.meego_writeback import (
     Steps,
@@ -29,7 +29,7 @@ from product.meego_writeback import (
     open_text,
     run,
 )
-from product.opinion_sheet import CONCLUSION_LABELS, incomplete_markdown, render, render_checks, sheet_from_json, sheet_json
+from product.opinion_sheet import CONCLUSION_LABELS, incomplete_markdown, sheet_from_json, sheet_json
 from product.store import meego_submissions as submissions
 from product.store import meego_writebacks
 from product.store.durations import audit_duration_estimate
@@ -568,7 +568,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if listed["state"] == "shown":
                 accepted = listed.pop("_accepted")
                 kept = listed.pop("_kept")
-                standing = meego_writebacks.conclusion_standing(meego_writebacks.jobs_of(conn, requested)[meego_writebacks.RESULT], True)
+                result = meego_writebacks.jobs_of(conn, requested)[meego_writebacks.RESULT]
+                standing = meego_writebacks.conclusion_standing(result, True)
                 if kept and kept[0].get("checks"):
                     listed["checks_state"] = "unavailable"
                     if accepted and not accepted["voided"] and (standing["delivery_outputs"] or accepted["contract"]["outputs"]) == chosen.get("outputs"):
@@ -580,6 +581,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                                 listed["round"]["number"],
                                 native,
                                 notice=bool(notice),
+                                counts=result["payload"]["opinion"]["counts"] if result else None,
                                 digest=standing["checks_digest"],
                                 materials=accepted["materials"],
                                 files=seen.listed["files"],
@@ -727,7 +729,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if not locked:
                 return {"state": "retry", "reason": "writeback_in_progress"}
             state = meego_writebacks.round_state(store, tenant_id, round_id)
-            if state is None or not state["latest"]:
+            if state is None or state["object_ref"] != item.object_ref() or not state["latest"]:
                 return {"state": "not_writable", "reason": "writeback_older_round"}
             if phase == meego_writebacks.OPEN and state["finished"]:
                 return {"state": "not_writable", "reason": "round_finished"}
@@ -761,7 +763,15 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         round_id, tenant_id, phase = job["round_id"], job["tenant_id"], job["phase"]
         contract = plan["contract"]
         space = Space(tenant_id, plan["plugin_id"], plan["meego_tenant_key"], item.project_key)
-        steps = Steps(client, item, round_id, phase, contract, delivery)
+
+        def remember_text(key: str, digest: str) -> str:
+            original = job.get("text_before", {})
+            if key not in original:
+                meego_writebacks.note(store, job, {"text_before": {**original, key: digest}})
+                return digest
+            return original[key]
+
+        steps = Steps(client, item, round_id, phase, contract, delivery, remember_text=remember_text)
         confirmation = job.get("pending_delivery")
         receipts = dict(job.get("steps") or {})
 
@@ -806,7 +816,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # Preserve untouched receipts. A change of checks field must not overwrite a manual opinion.
             receipts = steps.rebind_receipts(receipts, confirmation["outputs"])
             meego_writebacks.note(store, job, {"delivery": confirmation, "pending_delivery": None, "steps": receipts, "baseline": None})
-            steps = Steps(client, item, round_id, phase, contract, confirmation)
+            steps = Steps(client, item, round_id, phase, contract, confirmation, remember_text=remember_text)
         actions = opening_steps(job, steps, number) if phase == meego_writebacks.OPEN else result_steps(job, steps, number, plan, recheck)
         return run(actions, plan["writers"], receipts, save)
 
@@ -818,8 +828,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
         return [
             ("clear", lambda user_key: steps.clear(user_key, remember)),
-            ("opinion", lambda user_key: steps.text(user_key, open_text(number), number)),
-            ("checks", lambda user_key: steps.text(user_key, open_text(number), number, "checks")),
+            ("opinion", lambda user_key: steps.text(user_key, open_text(number))),
+            ("checks", lambda user_key: steps.text(user_key, open_text(number), "checks")),
         ]
 
     def withdrawal_steps(job: dict, steps: Steps, number: int, seen: str, delivered: dict) -> list:
@@ -840,8 +850,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         facts, materials = job["opinion"], plan["materials"]
         conclusion = facts["conclusion"]
         sheet = sheet_from_json(job["sheet"]) if "sheet" in job else None
-        markdown = render(sheet, facts["summary"]) if sheet else job["incomplete"]
-        checks = render_checks(number, sheet) if sheet else incomplete_markdown(number)
+        markdown = opinion_summary(facts, sheet) if sheet else job["incomplete"]
+        checks = checks_summary(number, facts["counts"]) if sheet else incomplete_markdown(number)
 
         def baseline(current: str | None) -> str | None:
             if steps.delivery:
@@ -858,16 +868,14 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return steps.text(
                 user_key,
                 markdown,
-                number,
                 notes=attachment_notes(number, materials, sheet=sheet),
                 note_notices=attachment_notices(number, materials, sheet),
-                notices=opinion_notices(facts["summary"], sheet) if sheet else (),
                 reader_key=plan["submitter_key"],
                 materials=materials,
             )
 
         def checks_text(user_key: str) -> dict:
-            return steps.text(user_key, checks, number, "checks", notices=checks_notices(number, sheet) if sheet else ())
+            return steps.text(user_key, checks, "checks")
 
         def conclude(user_key: str) -> dict:
             if conclusion == "INCOMPLETE":

@@ -27,7 +27,7 @@
 .ppap-status { flex: 1 1 16em; flex-wrap: nowrap; gap: 12px; }
 .ppap-status > .semi-spin { flex: none; }
 .ppap-message { align-items: baseline; gap: 4px 14px; }
-.ppap-message h2 { margin: 0; font-size: 20px; line-height: 28px; font-weight: 600; }
+.ppap-message h2 { flex-basis: 100%; text-wrap: balance; margin: 0; font-size: 20px; line-height: 28px; font-weight: 600; }
 .ppap-control h2 { font-size: 17px; line-height: 24px; }
 .ppap-message .ppap-meta {
   display: flex;
@@ -44,10 +44,11 @@
 .ppap-note .semi-spin { margin-inline-end: 6px; vertical-align: middle; }
 .ppap-cost { font-size: 14px; font-weight: 500; text-wrap: pretty; }
 .ppap-danger, .ppap-report-error { color: var(--semi-color-danger-active); }
-.ppap-warning { color: var(--semi-color-warning-active); }
+.ppap-warning, .ppap-technical { color: var(--semi-color-warning-active); }
 .ppap-muted { color: var(--semi-color-text-1); }
-.ppap-node .ppap-symbol { flex: none; font-size: 36px; color: var(--semi-color-text-2); }
-.ppap-control .ppap-symbol { font-size: 28px; }
+.ppap-node .ppap-symbol { flex: none; font-size: 28px; color: var(--semi-color-text-2); }
+.ppap-status:has(h2) .ppap-symbol { align-self: flex-start; }
+.ppap-control .ppap-symbol { font-size: 24px; }
 .ppap-node .ppap-green { color: var(--semi-color-success); }
 .ppap-node .ppap-red { color: var(--semi-color-danger); }
 .ppap-node .ppap-orange { color: var(--semi-color-warning); }
@@ -188,7 +189,7 @@
   .ppap-actions .ppap-cost { flex-basis: 100%; }
   .ppap-actions .semi-button { flex: 1 0 auto; min-height: 40px; }
   .ppap-status { gap: 10px; }
-  .ppap-node .ppap-symbol { align-self: flex-start; font-size: 28px; }
+  .ppap-node .ppap-symbol { align-self: flex-start; }
   .ppap-message { column-gap: 10px; }
   .ppap-message .ppap-decision { font-size: 14px; }
 }

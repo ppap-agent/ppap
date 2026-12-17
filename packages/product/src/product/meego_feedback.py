@@ -10,7 +10,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from product.customers import RegisteredCustomer, input_type
 from product.feishu_usage import AUDIT_COST_PER_FILE
 from product.files import FileVersion
-from product.opinion_sheet import Row, Sheet, _clean, checks_title, inert, render_checks
+from product.opinion_sheet import CONCLUSION_LABELS, Row, Sheet, _clean, checks_title, inert, render_checks
 
 
 def _notices(title: str, entries: Sequence[tuple[str, str, str]]) -> tuple[str, ...]:
@@ -26,8 +26,15 @@ def _notices(title: str, entries: Sequence[tuple[str, str, str]]) -> tuple[str, 
     return ("\n\n".join([title, *lines, footer]), f"{title}\n\n{footer}")
 
 
-def opinion_notices(title: str, sheet: Sheet | None) -> tuple[str, ...]:
-    return _notices(title, [(group.file or group.document or "缺少的文件", row.number, row.location) for group in sheet.groups for row in group.rows if isinstance(row, Row)]) if sheet else ()
+def checks_summary(number: int, counts: Mapping[str, int]) -> str:
+    parts = []
+    if counts["customer"]:
+        parts.append(f"待客户裁决 {counts['customer']} 项")
+    if counts["technical"]:
+        parts.append(f"技术原因未完成 {counts['technical']} 项")
+    if not parts:
+        return f"第 {number} 轮没有待核对项。"
+    return f"第 {number} 轮 · {' · '.join(parts)}\n\n请在「PPAP 审核」查看核对明细。"
 
 
 def checks_notices(number: int, sheet: Sheet) -> tuple[str, ...]:
@@ -46,15 +53,18 @@ def check_groups(
     *,
     digest: str | None,
     notice: bool = False,
+    counts: Mapping[str, int] | None = None,
     materials: Sequence[Mapping] | None = None,
     files: Sequence[Mapping] = (),
 ) -> list[dict]:
     """Only expand the written representation still visible to this reader."""
     if not digest or text_digest(native) != digest:
         return []
-    expected = checks_notices(number, sheet) if notice else (render_checks(number, sheet).replace("**", ""),)
-    if not any(native.split() == text.split() for text in expected):
-        return []
+    if not counts or len(sheet.checks) != counts["customer"] + counts["technical"] or native.split() != checks_summary(number, counts).split():
+        # Existing receipts can refer to a complete native record or to its file index.
+        expected = checks_notices(number, sheet) if notice else (render_checks(number, sheet).replace("**", ""),)
+        if not any(native.split() == text.split() for text in expected):
+            return []
     names = attachment_names(materials, files)
     groups: dict[str | None, dict] = {}
     for entry in sheet.checks:
@@ -71,7 +81,10 @@ def check_groups(
         )
         if entry.file_version_id and (name := names.get(entry.file_version_id)):
             group["field_name"] = name
-        group["rows"].append({"kind": "check", "number": entry.number, "location": entry.location, "check": entry.check})
+        row = {"kind": "check", "number": entry.number, "location": entry.location, "check": entry.check}
+        if entry.category:
+            row["category"] = entry.category
+        group["rows"].append(row)
         group["count"] += 1
     return list(groups.values())
 
@@ -160,18 +173,27 @@ def file_counts(per_version: Mapping[str, dict]) -> dict[str, int]:
     return counts
 
 
-def opinion_summary(title: str, counts: Mapping[str, int], per_version: Mapping[str, dict]) -> str:
-    """Keep the same totals in the full opinion and both compact notices."""
-    totals = file_counts(per_version)
-    parts = [title]
-    if total := sum(totals.values()):
-        grades = "、".join(f"{label} {totals[key]} 份" for key, label in _FILE_TOTALS.items() if totals[key])
-        parts.append(f"送审 {total} 份（{grades}）")
-    if counts["customer"]:
-        parts.append(f"待客户裁决 {counts['customer']} 项")
-    if counts["technical"]:
-        parts.append(f"技术原因未完成 {counts['technical']} 项")
-    return " · ".join(parts)
+def opinion_summary(facts: Mapping, sheet: Sheet) -> str:
+    """Keep the native record short. File outcomes and actions are different units."""
+    totals = facts.get("file_counts")
+    if totals:
+        outcome = CONCLUSION_LABELS.get(facts["conclusion"], "取证未完成，暂不给出整包结论")
+        grades = "、".join(f"{label} {totals[key]} 份" for key, label in _FILE_TOTALS.items() if totals.get(key))
+        lines = [f"**PPAP 第 {facts['number']} 轮意见 · {outcome}**", f"送审 {sum(totals.values())} 份（{grades}）"]
+        missing = sum(group.count for group in sheet.groups if group.kind == "missing")
+        changes = facts["counts"]["supplier"] - missing
+        actions = []
+        if changes:
+            actions.append(f"修改 {changes} 处")
+        if missing:
+            actions.append(f"补交 {missing} 份文件")
+        if actions:
+            lines.append("请" + "，".join(actions) + "。")
+    else:
+        # A queued result can predate the per-grade totals. Its own frozen summary is authoritative.
+        lines = [f"**{facts['summary']}**"]
+    lines.append("请在「PPAP 审核」查看逐件结果和审核依据。")
+    return "\n\n".join(lines)
 
 
 def attachment_entries(files: Sequence[Mapping], accepted: Sequence[Mapping] | None, standard: RegisteredCustomer, *, per_version: Mapping[str, dict] | None = None) -> list[dict]:

@@ -13,7 +13,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 
@@ -21,7 +20,6 @@ from product.logs import emit
 from product.meego import MeegoError, WorkItemRef, sources_visible
 from product.meego_feedback import text_digest
 from product.meego_fields import active_options
-from product.opinion_sheet import incomplete_title
 
 # A step in one of these states is not sent again.
 DONE = frozenset({"written", "unchanged", "kept", "withheld"})
@@ -59,18 +57,6 @@ def open_mark(number: int) -> str:
 
 def open_text(number: int) -> str:
     return f"**{open_mark(number)}**\n"
-
-
-def opinion_marks(number: int) -> tuple[str, ...]:
-    """What the round's opinion in 「PPAP 审核意见」 is known by, read back before it is written again: its title, which
-    a round that did not run to its end words otherwise (``opinion_sheet``)."""
-    return f"PPAP 第 {number} 轮意见", f"PPAP 第 {number} 轮没有审完"
-
-
-def checks_marks(number: int) -> tuple[str, ...]:
-    """What round ``number``'s 「PPAP 核对项」 is known by (``opinion_sheet.render_checks``), or the line it shares with
-    「PPAP 审核意见」 for a round that did not run to its end."""
-    return f"第 {number} 轮有 ", f"第 {number} 轮没有待核对项", incomplete_title(number)
 
 
 def material_selection(files: Sequence[Mapping]) -> list[tuple[str, str, str, bool]]:
@@ -131,16 +117,12 @@ def _plain(value: object) -> str:
     return _body(value) if isinstance(value, str) else ""
 
 
-def _later_round(current: str, number: int) -> bool:
-    """Only PPAP headings identify a newer record. A reference inside an instruction is not a heading."""
-    header = re.match(r"(?:PPAP |审核依据在)?第 ([0-9]{1,19}) 轮", current.lstrip().removeprefix("**"))
-    return bool(header and int(header[1]) > number)
-
-
 class Steps:
     """The writes of one round to one work item, each as one person (``user_key``) through the plugin's client."""
 
-    def __init__(self, client, item: WorkItemRef, round_id: str, phase: str, contract: Mapping, delivery: Mapping | None = None):
+    def __init__(self, client, item: WorkItemRef, round_id: str, phase: str, contract: Mapping, delivery: Mapping | None = None, *, remember_text: Callable[[str, str], str] | None = None):
+        original: dict[str, str] = {}
+        self._remember_text = remember_text or (lambda key, digest: original.setdefault(key, digest))
         self.contract = contract
         self.delivery = delivery
         self.outputs = delivery["outputs"] if delivery else contract["outputs"]
@@ -212,7 +194,6 @@ class Steps:
         adjacent: dict[str, str],
         *,
         seen: str = "",
-        notices: tuple[str, ...] = (),
         note_notices: Mapping[str, tuple[str, ...]] | None = None,
         reader_key: str | None = None,
         materials: Sequence[Mapping] | None = None,
@@ -249,26 +230,15 @@ class Steps:
         if reader_key is not None and not self._reader_sees(reader_key, materials, {key: _body(current)}):
             return {"state": "unknown"}
         if _body(current) != expected:
-            candidates = _delivery(markdown, notices)
-            for index, content in enumerate(candidates):
-                expected = _body(content.replace("**", ""))
-                detail = seen if content == markdown else hashlib.sha256(content.encode()).hexdigest()
-                try:
-                    self.client.set_markdown(user_key, self.item, key, content, self._key(user_key, step, detail))
-                    break
-                except MeegoError as exc:
-                    if exc.unknown:
-                        break
-                    if index + 1 == len(candidates) or exc.refusal != "request" or exc.platform not in _TOO_LONG:
-                        raise
-                    if _body(self.client.field_text(user_key, self.item, key)) != _body(current):
-                        return {"state": "unknown"}
+            try:
+                self.client.set_markdown(user_key, self.item, key, markdown, self._key(user_key, step, seen or text_digest(expected)))
+            except MeegoError as exc:
+                if not exc.unknown:
+                    raise
             if _body(self.client.field_text(user_key, self.item, key)) != expected:
                 return {"state": "unknown"}
             state = "written"
         receipt: dict = {"state": state, "digest": text_digest(expected)}
-        if any(expected == _body(notice) for notice in notices):
-            receipt["notice_field"] = key
         if adjacent:
             updates = pending()
             if updates:
@@ -297,16 +267,14 @@ class Steps:
         self,
         user_key: str,
         markdown: str,
-        number: int,
         step: str = "opinion",
         *,
         notes: Mapping[str, str] | None = None,
-        notices: tuple[str, ...] = (),
         note_notices: Mapping[str, tuple[str, ...]] | None = None,
         reader_key: str | None = None,
         materials: Sequence[Mapping] | None = None,
     ) -> dict:
-        """Verify the complete record. Never replace a later decision or invalidation on a retry."""
+        """The caller locks and verifies the current work item and round before every attempt."""
         key = self._text_key(user_key, step)
         adjacent: dict[str, str] = {}
         if step == "opinion":
@@ -317,22 +285,13 @@ class Steps:
             note_notices = {target: note_notices[source] for source, target in destinations.items() if note_notices and source in note_notices}
 
         current = self.client.field_text(user_key, self.item, key)
-        if _later_round(current, number):
-            return {"state": "unknown"}
-        markdown = next((notice for notice in notices if _body(current) == _body(notice)), markdown)
-        expected = markdown.replace("**", "")
-        if _body(current) != _body(expected):
-            heading = current.lstrip().partition("\n")[0]
-            invalid = void_text(number)
-            result = (*opinion_marks(number), *checks_marks(number))
-            if heading.startswith(invalid) and not expected.startswith(invalid):
-                return {"state": "kept"}
-            if self.phase == "open" and heading.startswith(result):
-                return {"state": "kept"}
-            # Same stage with different content: wait for a complete read, never overwrite a different record.
-            if any(heading.startswith(mark) and expected.startswith(mark) for mark in (invalid, *result, open_mark(number))):
+        # Copied fields can contain another item's heading, even with a higher round number.
+        # On retry accept our exact write, or write over the original value only.
+        if _body(current) != _body(markdown.replace("**", "")):
+            before = text_digest(current)
+            if self._remember_text(key, before) != before and current:
                 return {"state": "unknown"}
-        return self._write_text(user_key, key, markdown, step, current, adjacent, reader_key=reader_key, materials=materials, notices=notices, note_notices=note_notices)
+        return self._write_text(user_key, key, markdown, step, current, adjacent, reader_key=reader_key, materials=materials, note_notices=note_notices)
 
     def clear(self, user_key: str, before: Callable[[str | None], str | None]) -> dict:
         """Open: clear 「PPAP 审核结论」, after recording what it held, so the round's result can tell a person's change from it.

@@ -131,8 +131,8 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
 
   const { summary, revision } = screen;
   if (at === 'reader') {
-    const shown = view(summary);
-    if (!shown.tag || !readerRound || summary.round?.id !== readerRound || behind)
+    const shown = view({ ...summary, can_submit: false });
+    if (!shown.showItems || !readerRound || summary.round?.id !== readerRound || behind)
       return <p role="alert">无法确认本轮结果，请关闭后在工作项中刷新。</p>;
     return <Frame at={at}>
       <AuditDetails at={at} revision={revision} summary={summary} shown={shown} behind={false} onRefused={refuse} />

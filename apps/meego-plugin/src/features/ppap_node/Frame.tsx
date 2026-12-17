@@ -2,7 +2,7 @@ import { IconAlertCircle, IconAlertTriangle, IconChecklistStroked, IconHelpCircl
 import { Spin } from '@douyinfe/semi-ui';
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import type { Entry } from '../../shared/channel';
-import type { Summary, View } from './status';
+import type { Destination, Summary, View } from './status';
 
 export type Layout = Exclude<Entry, 'configuration'>;
 export type Face = {
@@ -54,7 +54,7 @@ function StatusIcon({ shown, behind }: { shown: View; behind: boolean }) {
 }
 
 export function Head({ shown, standard, behind, targets, children }: {
-  targets: { fixes: boolean; checks: boolean };
+  targets: Partial<Record<Destination, string>>;
   shown: View; standard: string | null; behind: Face['behind']; children?: ReactNode;
 }) {
   const { tag, phrases, tone } = shown;
@@ -66,8 +66,9 @@ export function Head({ shown, standard, behind, targets, children }: {
           {behind === 'failed' && <span className="ppap-warning">暂未刷新，显示的是上次读取的内容。</span>}
           {tag && <h2>{tag.text}</h2>}
           {phrases?.map(({ text, emphasis, target }, index) =>
+            emphasis === 'title' ? <h2 key={index}>{text}</h2> :
             target && targets[target] && !behind
-            ? <a className="ppap-decision" key={target} href={`#ppap-${target}`}>{text}</a>
+            ? <a className="ppap-decision" key={target} href={`#${targets[target]}`}>{text}</a>
             : <span key={index} className={emphasis === 'note' ? `ppap-note ppap-${tone}` : `ppap-${emphasis}`}>
               {tag && shown.spinning && emphasis === 'note' && <Spin size="small" />}
               {Array.isArray(text) ? text.map(fact => <span key={fact}>{fact}</span>) : text}

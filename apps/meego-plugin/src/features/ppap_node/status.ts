@@ -11,6 +11,7 @@ export type Round = {
   /** `incomplete`: the round did not finish; there is no audit conclusion. */
   outcome?: string | null;
   supplier_items: number | null;
+  missing_items?: number | null;
   /** The round's result is kept, or its writeback to the work item is over; false while either is under way. */
   settled?: boolean;
 };
@@ -60,7 +61,7 @@ export type Summary = {
 
 /** One row of a file's group: an item numbered k-n, or a pointer to an item numbered in another file's group. */
 export type ItemRow =
-  | { kind: 'check'; number: string; location: string; check: string }
+  | { kind: 'check'; number: string; location: string; check: string; category?: 'customer' | 'technical' }
   | { kind: 'item'; number: string; location: string; problem: string; fix: string; basis: string }
   | { kind: 'see_also'; number: string; target: string; target_document: string };
 export type ItemGroup = { field_name?: string; key: string; kind: 'file' | 'missing' | 'check'; document: string; file: string | null; count: number; rows: ItemRow[] };
@@ -92,7 +93,8 @@ export type RoundItems = { state: 'shown' | 'none' | 'unavailable'; round: { id:
 export type Tone = 'normal' | 'muted' | 'warning' | 'danger';
 export type Action = { label: string; primary: boolean; reload?: boolean };
 export const REFRESH = '刷新';
-type Phrase = { target?: 'fixes' | 'checks'; text: string | string[]; emphasis: 'note' | 'scope' | 'decision' | 'meta' };
+export type Destination = 'fixes' | 'missing' | 'checks' | 'customer' | 'technical';
+type Phrase = { target?: Destination; text: string | string[]; emphasis: 'note' | 'scope' | 'decision' | 'meta' | 'title' };
 export type View = {
   phrases?: Phrase[];
   ratings?: string[];
@@ -184,16 +186,15 @@ function auditStatus(summary: Summary): View {
   const partial = round?.outcome === 'incomplete' && round.id === summary.items_round;
   if (round?.state === 'completed' && (partial || (conclusion && round.outcome === 'complete'))) {
     const tag = !partial && conclusion ? { text: conclusion, color: conclusionColors[conclusion] } : null;
-    const fixes = round.supplier_items ?? 0;
+    const missing = round.missing_items ?? 0;
+    const fixes = (round.supplier_items ?? 0) - missing;
     const { customer_pending: customer, technical_pending: technical } = summary;
-    const checks = customer != null && technical != null
-      ? [customer ? `待客户裁决 ${customer} 项` : '', technical ? `技术原因未完成 ${technical} 项` : ''].filter(Boolean).join('，')
-      : summary.pending ? `${summary.pending} 项需人工判断` : '';
+    const categorized = customer != null && technical != null;
     const context = [partial ? '' : `第 ${round.number} 轮`, audited_count == null ? '' : `${partial ? '送审' : '已检查'} ${audited_count} 份文件`,
       reference_count ? `${reference_count} 份仅用于比对` : ''];
     const written = writeback === 'pending' ? '正在将结果写入飞书。' : writeback === 'failed' ? '结果未写入飞书，请联系空间管理员。' : '';
     const report = !partial && summary.report_pending ? (summary.file_counts ? '正在生成报告。' : '正在生成整包报告。') : '';
-    const detailsUnavailable = (fixes > 0 || !!checks) && summary.items_round !== round.id;
+    const detailsUnavailable = (fixes > 0 || missing > 0 || !!summary.pending || !!customer || !!technical) && summary.items_round !== round.id;
     const details = detailsUnavailable ? '暂时无法读取审核明细，请刷新。' : '';
     return describe(line('', {
       tag, ratings: ratings(summary.file_counts),
@@ -201,9 +202,12 @@ function auditStatus(summary: Summary): View {
       showItems: summary.items_round === round.id,
       action: partial ? start : detailsUnavailable ? again : null,
     }),
-    { text: partial ? `第 ${round.number} 轮未审完。` : '', emphasis: 'decision' },
-    { text: fixes ? `需修改 ${fixes} 处` : '', emphasis: 'decision', target: 'fixes' },
-    { text: checks, emphasis: 'decision', target: 'checks' },
+    { text: partial ? `第 ${round.number} 轮未审完。暂无整包结论。` : '', emphasis: 'title' },
+    { text: fixes ? (round.missing_items == null ? `整改意见 ${fixes} 项` : `需修改 ${fixes} 处`) : '', emphasis: 'decision', target: 'fixes' },
+    { text: missing ? `需补交 ${missing} 份` : '', emphasis: 'decision', target: 'missing' },
+    { text: categorized && customer ? `待客户裁决 ${customer} 项` : '', emphasis: 'decision', target: 'customer' },
+    { text: categorized && technical ? `技术原因未完成 ${technical} 项` : '', emphasis: 'decision', target: 'technical' },
+    { text: !categorized && summary.pending ? `核对项 ${summary.pending} 项` : '', emphasis: 'decision', target: 'checks' },
     { text: context.filter(Boolean), emphasis: 'meta' },
     { text: written + details + report, emphasis: 'note' });
   }
@@ -236,9 +240,11 @@ export function view(summary: Summary, { unconfirmed = false } = {}): View {
     : auditStatus(summary);
   if (shown.action && !shown.action.reload) {
     const cost = summary.audit_points;
-    const charge = cost == null ? undefined : `受理时最多扣除企业余额 ${cost.toLocaleString('zh-CN')} 点。`;
+    const sameScope = shown.showItems && summary.audited_count === summary.materials?.count
+      && (summary.reference_count ?? 0) === (summary.materials?.references ?? 0);
+    const charge = cost == null ? undefined : `${sameScope ? '按本轮范围重审' : '受理时'}最多扣除企业余额 ${cost.toLocaleString('zh-CN')} 点。`;
     return describe({ ...shown, charge }, ...shown.phrases ?? [{ text: shown.text, emphasis: 'note' as const }],
-      { text: submissionScope(summary.materials), emphasis: 'scope' });
+      { text: sameScope ? '' : submissionScope(summary.materials), emphasis: 'scope' });
   }
   return shown;
 }

@@ -117,8 +117,8 @@ export default function Submit({ at, fullScreen, revision, summary, behind, relo
   const current = shown.tag && !summary.evidence_limited && !summary.checking_materials ? summary.round : null;
   const downloads = at === 'tab' && supportsDownloads();
   const report = !behind && current ? { round: current, onRefused, reload, packageAvailable: summary.report_available } : null;
-  const read = behind !== 'failed' && !mobile && current && shown.showItems && fullScreen
-    && ((summary.pending ?? 0) > 0 || summary.round?.supplier_items !== 0);
+  const read = behind !== 'failed' && !mobile && shown.showItems && fullScreen
+    && ((summary.pending ?? 0) > 0 || summary.round?.supplier_items !== 0) ? summary.items_round : null;
   const filesFirst = at === 'tab' && !!shown.ratings;
   const files = behind !== 'failed' && !!summary.materials?.entries?.length &&
     <SavedFiles key={summary.submission_basis} entries={summary.materials.entries} refreshing={!!behind}
@@ -130,7 +130,7 @@ export default function Submit({ at, fullScreen, revision, summary, behind, relo
   return <Frame at={at} action={mobile && command} refreshing={behind === 'changing'}>
     <AuditDetails at={at} revision={revision} summary={summary} shown={shown} behind={behind} onRefused={onRefused}
       files={filesFirst && files}>
-      {read && current && <ReadButton disabled={!!behind} key={'read/' + current.id} round={current.id} />}
+      {read && <ReadButton disabled={!!behind} key={'read/' + read} round={read} />}
       {report?.packageAvailable && <Report key={report.round.id} {...report} />}
       {downloads && report && summary.bundle_available && <Report key={'bundle/' + report.round.id} {...report} reportId="bundle" />}
       {!mobile && command}
