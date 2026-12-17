@@ -915,3 +915,18 @@ def test_confirmed_gauge_results_use_only_the_confirmed_readings_without_publish
     assert "事实确认后" in row[0] and "Cg 1.23" in row[2] and "Cgk 1.61" in row[2] and "1.26" not in row[2]
     public = round_file_audits(saved, {MSA})[MSA]["checks"][0]
     assert "clause_proof" not in public["confirmation"] and public["outcome"] == "NG"
+
+
+def test_vertical_gauge_ratings_follow_only_the_checks_own_visible_witnesses(tmp_path):
+    from documents.report_readings import gauge_rows
+
+    grid = [["C"], ["g =", 1.65], ["C"], ["gk =", 1.46, "合格"], ["C"], ["g =", 1.29], ["C"], ["gk =", 1.72, "不合格"]]
+    saved = _gauge_round(tmp_path, {"能力": grid})
+    [table] = package(saved)["comparisons"]
+    first, second = table["rows"]
+    assert all(value in first[2] for value in ("Cg 1.65（B2）", "Cgk 1.46（B4）", "原判 合格（C4）"))
+    assert all(value in second[2] for value in ("Cg 1.29（B6）", "Cgk 1.72（B8）", "原判 不合格（C8）"))
+    check = round_file_audits(saved, {MSA}, for_report=True)[MSA]["checks"][0]
+    check["evidence"] = [s for s in check["evidence"] if s["locator"].get("cell") != "C4"]
+    hidden, other = gauge_rows(check, MSA)
+    assert "未取得同组原判" in hidden[2] and "合格" not in hidden[2] and other == second

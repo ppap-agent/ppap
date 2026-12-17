@@ -69,7 +69,7 @@ def _unique_cells(check: dict, fid: str) -> dict[Site, tuple[str, str]]:
 
 
 def _row_rating(pair: dict[str, Site], cells: dict[Site, tuple[str, str]], measured: set[Site]) -> str:
-    """Quote a printed result only for the same row of an explicitly headed three-column table."""
+    """Frozen reports without rating checkpoints can show the explicitly headed three-column table."""
     if set(pair) != {"Cg", "Cgk"}:
         return ""
     (row, left), (other, right) = sorted(pair.values())
@@ -93,6 +93,20 @@ def _row_rating(pair: dict[str, Site], cells: dict[Site, tuple[str, str]], measu
     return ""
 
 
+def _bound_rating(sources: list[dict], surface: str | int, cells: dict[Site, tuple[str, str]]) -> str:
+    """Require the checked original witnesses at their visible addresses, even across a merged value cell."""
+    ratings = []
+    for source in sources:
+        site = position(source)
+        if not site or site[0][1] != surface or site not in cells or source.get("kind") != "structure":
+            return ""
+        value, cell = cells[site]
+        if not value or value != " ".join((source.get("excerpt") or "").split()):
+            return ""
+        ratings.append(f"{value}（{_address(site, cell)}）")
+    return "、".join(dict.fromkeys(ratings))
+
+
 def gauge_rows(check: dict, fid: str) -> list[list[str]]:
     """One MSA:5 comparison per frozen assessment. Never pair by reading order or decide a verdict here."""
     if check["rule_item"]["id"] != "MSA:5":
@@ -113,7 +127,12 @@ def gauge_rows(check: dict, fid: str) -> list[list[str]]:
     rows: list[list[str]] = []
     unread = set()
     limit_issue = ""
+    ratings: dict[str, list[dict]] = defaultdict(list)
     for outcome in proof.get("outcomes") or ():
+        group, _, suffix = str(outcome.get("point_id", "")).rpartition("/")
+        if outcome.get("kind") == "met" and group and suffix == "rating":
+            ratings[group].extend(outcome["witnesses"])
+            continue
         issue = outcome.get("gap") or outcome.get("defect")
         if not issue:
             continue
@@ -183,9 +202,11 @@ def gauge_rows(check: dict, fid: str) -> list[list[str]]:
             limit = "适用门槛 · " + next(iter(limits.values()))
         else:
             limit = "适用门槛未确认"
-        rating = _row_rating(pair, cells, measured)
+        rating = ""
+        if len(pair) == 2:
+            rating = _bound_rating(ratings.get(group, []), surface, cells) if ratings else _row_rating(pair, cells, measured)
         fields.extend((limit_issue or limit, f"原判 {rating or '未取得同组原判'}"))
-        if any(note.startswith(f"登记冲突：{group}判定栏") for note in proof.get("notes") or ()):
+        if rating and any(note.startswith(f"登记冲突：{group}判定栏") for note in proof.get("notes") or ()):
             fields.append("原判与实测达标情况冲突")
         place = f"第 {surface} 页" if isinstance(surface, int) else f"工作表「{surface}」"
         rows.append([label, place, "　".join(fields)])
