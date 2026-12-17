@@ -22,7 +22,6 @@ from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef
 from product.meego_writeback import material_selection
 from product.store import meego_submissions as submissions
-from product.writeback_targets import MeegoFirstTaskExists
 
 # A Feishu Project failure that is not about the person's access is tried again this many times before the submission ends.
 RETRIES = 5
@@ -316,15 +315,11 @@ class SubmissionPreparer:
         task_id = submissions.part_id(sid, "task")
         with self.store._conn() as conn, conn.transaction():
             previous = submissions.latest_round(conn, who.tenant_id, object_ref, scope=chosen["scope"])
-            submissions.close_other_drafts(conn, who.tenant_id, object_ref, task_id)
         body = {"request_id": task_id, "customer_preference": customer.key, "files": rows}
         if previous:
             body["predecessor_id"] = str(previous["id"])
         try:
-            task = self.store.create_audit_task(who, body, meego_first_target=None if previous else object_ref, meego_first_scope=chosen["scope"], declared_types=declared)
-        except MeegoFirstTaskExists:
-            # The next attempt closes any other unfinished task for this work item.
-            return False
+            task = self.store.create_audit_task(who, body, meego_work_item=object_ref, declared_types=declared)
         except KeyError:
             self._end(sid, "meego_access_denied")
         except ValueError as exc:
@@ -334,7 +329,7 @@ class SubmissionPreparer:
         if not submissions.record(self.store, sid, draft_id=task_id, materials=files, versions=versions):
             # This preparation already ended. Do not leave an open draft.
             with self.store._conn() as conn, conn.transaction():
-                submissions.close_draft(conn, who.tenant_id, task_id)
+                submissions.close_draft(conn, who.tenant_id, who.user_id, object_ref, sid)
             return True
 
         if task["state"] == "matching":

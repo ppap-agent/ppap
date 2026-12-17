@@ -300,9 +300,9 @@ export function view(summary: Summary, { unconfirmed = false, reports = 'package
 /** Poll when work is still in progress. */
 export function moving(summary: Summary, reports: Reports = 'package'): boolean {
   const { submission, round, writeback, checking_materials, evidence_limited, voided } = summary;
-  if (submission?.state === 'preparing' || (checking_materials && !voided)) return true;
-  if (evidence_limited) return Boolean(voided && summary.block?.code === 'work_item_audit_in_progress');
-  return running(summary) || summary.block?.code === 'work_item_audit_in_progress' || round?.settled === false || writeback === 'pending'
+  if (submission?.state === 'preparing' || summary.block?.code === 'submission_preparing' || (checking_materials && !voided)) return true;
+  if (evidence_limited && !voided) return false;
+  return summary.block?.code === 'audit_in_progress' || running(summary) || round?.settled === false || writeback === 'pending'
     || (reports !== 'none' && !!summary.report_pending && !summary.report_available)
     || (reports === 'all' && !!summary.materials?.entries?.some(file => identifiableInRound(file) && file.report_state === 'pending'));
 }

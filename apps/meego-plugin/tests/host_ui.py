@@ -617,6 +617,47 @@ def test_an_unknown_receipt_is_read_back_never_blindly_sent_again(browser, dist,
         page.close()
 
 
+def test_tab_switch_during_receipt_lookup_preserves_the_original_request_and_other_node_can_submit(browser, dist):
+    page = host_page(browser, 375)
+    try:
+        case = Host(page, dist)
+        nodes = [{"node_id": "supplier", "name": "供应商递交"}, {"node_id": "trial", "name": "试装"}]
+        case.fresh_audit(node_id="supplier", available_nodes=nodes, submission_basis="supplier-files")
+        case.open("tab")
+        card = control(page)
+        held = []
+        page.route("**/submissions/*?node_id=supplier", lambda route: held.append(route), times=1)
+
+        def lose_first(method, path, body):
+            if method == "POST" and path == ITEM + "/submissions" and not case.posts:
+                case.posts.append(body)
+                return 0, "abort"
+
+        case.handlers.append(lose_first)
+        submit_button(card).click()
+        eventually(page, lambda: bool(held))
+        [original] = case.posts
+        case.summary.update(node_id="trial", submission_basis="trial-files")
+        ui(page).get_by_text("试装", exact=True).click()
+        expect(submit_button(card)).to_be_enabled()
+        held.pop().fallback()
+        submit_button(card).click()
+        expect(audit_summary(card)).to_have_text(PREPARING)
+        assert case.posts[1]["expected_basis"] == "trial-files"
+        assert case.posts[1]["request_id"] != original["request_id"]
+
+        case.fresh_audit(node_id="supplier", submission=None, submission_basis="supplier-files")
+        ui(page).get_by_text("供应商递交", exact=True).click()
+        card.get_by_role("button", name="重试提交").click()
+        expect(audit_summary(card)).to_have_text(PREPARING)
+        assert len(case.posts) == 3 and case.posts[2] == original
+        lookups = [parse_qs(q)["node_id"] for _, path, q in case.queries if path == f"{ITEM}/submissions/{original['request_id']}"]
+        assert lookups == [["supplier"], ["supplier"]]
+        case.checked()
+    finally:
+        page.close()
+
+
 def test_tab_reads_only_the_selected_node_after_switching_and_closes_it_when_access_ends(browser, dist):
     page = host_page(browser, 375)
     try:
@@ -817,7 +858,8 @@ def test_a_refused_submission_shows_the_reason_and_a_refused_click_is_a_toast(br
     try:
         case = Host(page, dist)
         case.fresh_audit()
-        case.submit = lambda request_id: (409, {"error": "work_item_audit_in_progress", "message": "这个工作项正在审核，请等结果出来后再提交。"})
+        reason = "这批资料正在审核，请等结果出来后再提交。"
+        case.submit = lambda request_id: (409, {"error": "audit_in_progress", "message": reason})
         blocked = submission("q-0", "blocked", reason_code="points_insufficient", reason="企业的 PPAP 点数不足，这次没有开始审核，请联系空间管理员。")
         case.summary["submission"] = blocked
         case.open()
@@ -826,7 +868,7 @@ def test_a_refused_submission_shows_the_reason_and_a_refused_click_is_a_toast(br
 
         submit_button(card).click()
         # PPAP's own sentence, not a second wording of the same reason.
-        eventually(page, lambda: case.toasts() == [("error", "这个工作项正在审核，请等结果出来后再提交。")])
+        eventually(page, lambda: case.toasts() == [("error", reason)])
         assert len(case.posts) == 1
         assert not any(path.startswith(ITEM + "/submissions/") for _method, path in case.calls)
         case.checked()

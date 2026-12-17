@@ -35,16 +35,15 @@ test('a submission shows preparation and audit progress', () => {
   }
 });
 
-test('a busy work item blocks new audits without claiming another node is running', () => {
-  const waiting = summary({ node_id: 'trial', can_submit: false, block: {
-    code: 'work_item_audit_in_progress', message: '本工作项有审核进行中。',
-  } });
-  assert.equal(view(waiting).action, null);
-  assert.doesNotMatch(view(waiting).text, /正在审核 3 份/);
-  assert.equal(moving(waiting), true);
-  const finished = view({ ...waiting, round, items_round: 'r', audit_conclusion: '不符合' });
-  assert.equal(finished.tag?.text, '不符合');
-  assert.equal(finished.showItems, true);
+test('only the selected scope controls progress, polling and the next submission', () => {
+  const nodes = [{ node_id: 'supplier', name: '递交' }, { node_id: 'trial', name: '试装' }];
+  const supplier = summary({ available_nodes: nodes, node_id: 'supplier', can_submit: false, block: { code: 'submission_preparing' } });
+  const trial = summary({ available_nodes: nodes, node_id: 'trial', materials: { count: 1, references: 1 }, audit_points: 500 });
+  assert.equal(view(supplier).action, null);
+  assert.equal(moving(supplier), true);
+  assert.equal(view(trial).action?.label, '发起审核');
+  assert.match(view(trial).text, /500\s*点/);
+  assert.equal(moving(trial), false);
 });
 
 test('only a recorded debit is shown, separately from any next submission', () => {
@@ -147,7 +146,7 @@ test('replacement and loss of evidence hide the result while preserving applicab
   assert.equal(view(replaced).action?.label, '发起审核');
   assert.equal(view(replaced).showItems, false);
   assert.equal(moving(replaced), false);
-  const running = { ...replaced, can_submit: false, block: { code: 'work_item_audit_in_progress' } };
+  const running = { ...replaced, can_submit: false, block: { code: 'audit_in_progress' } };
   assert.equal(view(running).action, null);
   assert.match(view(running).text, /资料已变更/);
   assert.doesNotMatch(view(running).text, /正在审核/);

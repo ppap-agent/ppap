@@ -119,7 +119,7 @@ from product.store.upload_preparation import (
     transfer_exclusions,
     validate_preparation_update,
 )
-from product.writeback_targets import MeegoFirstTaskExists, normalize_external_ref, public_target
+from product.writeback_targets import normalize_external_ref, public_target
 
 # Display corrections cover these recognized fields. Receipts saved before
 # `project` existed keep their four keys; their project reads back as None.
@@ -1380,9 +1380,7 @@ class AuthStore:
                 result["source"] = {"kind": "meego_work_item"}
             return result
 
-    def create_audit_task(
-        self, principal: Principal, body: dict, *, usage_policy=None, meego_first_target: str | None = None, meego_first_scope: dict | None = None, declared_types: Mapping[str, str] | None = None
-    ) -> dict:
+    def create_audit_task(self, principal: Principal, body: dict, *, usage_policy=None, meego_work_item: str | None = None, declared_types: Mapping[str, str] | None = None) -> dict:
         """``declared_types``: what the caller already knows each file to be, by ``file_version_id`` — the type code of
         a file to audit, or the kind of a ``reference_only`` file. Such a file's type is never inferred; only an
         authenticated intake that owns this knowledge (a Feishu Project column bound to one type) passes it."""
@@ -1453,12 +1451,11 @@ class AuthStore:
                 row["declared_type"] = value.strip()
         # The writeback target is fixed with the task's first inputs; revising or promoting keeps the one already saved.
         target = normalize_external_ref(body["writeback_target"]) if body.get("writeback_target") is not None else None
-        if meego_first_target is not None:
-            if target or revising or predecessor:
+        if meego_work_item is not None:
+            if target or principal.provider != PROVIDER_MEEGO:
                 raise ValueError("writeback_target_conflict")
-            # Only the authenticated Meego intake route may supply this argument.
-            target = {"provider": "meego", "object_kind": "work_item", "object_ref": meego_first_target}
-        if target and (revising or (promoting and meego_first_target is None)):
+            target = {"provider": "meego", "object_kind": "work_item", "object_ref": meego_work_item}
+        if target and (revising or promoting):
             raise ValueError("writeback_target_conflict")
         inputs: dict[str, Any] = {"files": normalized, "customer_preference": customer}
         if "expected_upload_revision" in body:
@@ -1481,8 +1478,6 @@ class AuthStore:
         # The former mode stays in the hash so replays of existing Task requests keep their identity.
         fingerprint = hashlib.sha256(json.dumps({**inputs, "analysis_mode": "standard"}, sort_keys=True).encode()).hexdigest()
         with self._conn() as conn, conn.transaction():
-            if meego_first_target is not None:
-                conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"meego-first:{principal.tenant_id}:{meego_first_target}",))
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("recognition-request:" + request_id,))
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("recognition:" + task_id,))
             if revising:
@@ -1545,11 +1540,6 @@ class AuthStore:
                     if not receipt or receipt[0] != "file_analysis" or receipt[1].get("task_id") != task_id or (receipt[1].get("recognition_request") or {}).get("fingerprint") != fingerprint:
                         raise ValueError("idempotency_conflict")
                 return self._recognition_public(conn, principal, task_id)
-            if meego_first_target is not None:
-                # Acceptance is serialized per work item. Only this node can supply its predecessor.
-                existing_round = meego_submissions.latest_round(conn, principal.tenant_id, meego_first_target, scope=meego_first_scope)
-                if existing_round:
-                    raise MeegoFirstTaskExists(str(existing_round["id"]))
             if promoting:
                 with conn.cursor(row_factory=dict_row) as cur:
                     cur.execute("SELECT * FROM product.audit_drafts WHERE id = %s FOR UPDATE", (task_id,))
@@ -1565,12 +1555,6 @@ class AuthStore:
                 if preparation_draft["input_revision"] != preparation_revision:
                     raise ValueError("draft_revision_conflict")
                 intent_fields = {"source_draft_id", "expected_draft_revision"}
-                if meego_first_target is not None:
-                    old_target = self.draft_writeback(conn, task_id)
-                    if old_target and old_target != target:
-                        raise ValueError("writeback_target_conflict")
-                    # The work-item target was verified on this request, not set by the upload form.
-                    intent_fields.add("writeback_target")
                 submitted = {key: value for key, value in inputs.items() if key not in intent_fields}
                 if preparation_inputs(preparation) != submitted:
                     raise ValueError("upload_preparation_input_conflict")
@@ -4753,11 +4737,10 @@ class AuthStore:
                 raise ValueError("duplicate_target_name")
         target_count = sum(1 for item in prepared if item["role"] == "target")
         work_item = target["object_ref"] if target and target["provider"] == "meego" and target["object_kind"] == "work_item" else None
-        if work_item and meego_submissions.in_flight(conn, principal.tenant_id, work_item):
-            # One audit of a work item at a time: the next submission waits for this round to end.
-            raise ValueError("work_item_audit_in_progress")
         if principal.provider == PROVIDER_MEEGO and (meego_space is None or not work_item or not basis_ready):
             raise ValueError("meego_submit_in_work_item")
+        if work_item and meego_space is not None:
+            meego_submissions.check_preparing(conn, principal, key, task_id, work_item, predecessor_id)
         if live_materials is not None:
             live_materials()
         round_id = str(uuid.uuid4())
@@ -4835,7 +4818,8 @@ class AuthStore:
         if exclusions:
             context["excluded_files"] = exclusions
         conn.execute("UPDATE product.audit_rounds SET case_context = %s WHERE id = %s", (Jsonb(context), round_id))
-        self.copy_writeback_to_round(conn, round_id, target)
+        number = meego_submissions.next_number(conn, principal.tenant_id, work_item, meego_space.meego_tenant_key if meego_space else None) if work_item else None
+        self.copy_writeback_to_round(conn, round_id, target, number)
         conn.execute(
             """
             INSERT INTO engine.jobs (id, tenant_id, audit_round_id, kind, payload, status)
@@ -4850,10 +4834,8 @@ class AuthStore:
         )
         conn.execute("UPDATE product.audit_drafts SET status = %s, updated_at = now() WHERE id = %s", (DRAFT_ACCEPTED, task_id))
         self._record_round_usage(conn, principal, round_id, prepared, remaining)
-        if work_item:
-            meego_submissions.close_other_drafts(conn, principal.tenant_id, work_item, task_id)
-            if meego_space is not None:
-                meego_submissions.accept(conn, meego_space, principal, key, task_id, task_revision, str(basis), work_item, target_count, round_id)
+        if work_item and meego_space is not None:
+            meego_submissions.accept(conn, meego_space, principal, key, task_id, task_revision, str(basis), work_item, target_count, round_id)
         self._queue_task_notification(conn, task_id, "started", round_id)
         return cast(dict, self._round_public(conn, round_id))
 
@@ -5344,14 +5326,13 @@ class AuthStore:
         with self._conn() as conn:
             return self._target_row(conn, "round_writeback_targets", "round_id", parsed)
 
-    def copy_writeback_to_round(self, conn, round_id: str, target: dict | None) -> None:
+    def copy_writeback_to_round(self, conn, round_id: str, target: dict | None, display_number: int | None) -> None:
         if not target:
             return
         conn.execute(
-            """INSERT INTO product.round_writeback_targets (round_id, provider, object_kind, object_ref)
-               VALUES (%s, %s, %s, %s)
-               ON CONFLICT (round_id) DO UPDATE SET object_kind = EXCLUDED.object_kind, object_ref = EXCLUDED.object_ref""",
-            (round_id, target["provider"], target["object_kind"], target["object_ref"]),
+            """INSERT INTO product.round_writeback_targets (round_id, provider, object_kind, object_ref, display_number)
+               VALUES (%s, %s, %s, %s, %s)""",
+            (round_id, target["provider"], target["object_kind"], target["object_ref"], display_number),
         )
 
     def usage_event_public(self, row: dict) -> dict:

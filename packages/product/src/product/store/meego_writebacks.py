@@ -27,15 +27,6 @@ _TARGET = "w.provider = 'meego' AND w.object_kind = 'work_item'"
 _KNOWN_PHASE = f"payload->>'phase' IN ('{OPEN}', '{RESULT}', '{MATERIALS}')"
 
 
-def work_item_rounds(tenant: str, meego_tenant: str, object_ref: str) -> str:
-    """SQL ``FROM ... WHERE``: the rounds ``p`` of one work item, given as SQL expressions. Those of this enterprise, and
-    those any enterprise accepted from the same Feishu Project tenant, as when a space's registration moves: a work
-    item's rounds are numbered across them, so no number is used twice on the work item."""
-    return f"""product.audit_rounds p JOIN product.round_writeback_targets pw ON pw.round_id = p.id
-               WHERE pw.provider = 'meego' AND pw.object_kind = 'work_item' AND pw.object_ref = {object_ref}
-                 AND (p.tenant_id = {tenant} OR EXISTS (SELECT 1 FROM product.meego_submissions ps WHERE ps.round_id = p.id AND ps.meego_tenant_key = {meego_tenant}))"""
-
-
 def job_id(round_id: str, phase: str) -> str:
     return str(uuid5(UUID(round_id), f"{KIND}:{phase}"))
 
@@ -97,12 +88,12 @@ def _event_rounds(store, plugin_id: str, event_key: str, space, work_item_ids: l
             return 0
         for number in work_item_ids:
             rows = conn.execute(
-                f"""SELECT DISTINCT ON (s.object_ref, s.contract->'scope') r.id, r.tenant_id, ({only}) FROM product.meego_submissions s
-                   JOIN product.audit_rounds r ON r.id = s.round_id
+                f"""SELECT DISTINCT ON (s.object_ref, s.contract->'scope') s.round_id, s.tenant_id, ({only}) FROM product.meego_submissions s
+                   JOIN product.round_writeback_targets w ON w.round_id = s.round_id AND w.object_ref = s.object_ref AND {_TARGET}
                    JOIN product.tenants t ON t.id = s.tenant_id AND t.provider = %s AND t.external_key = %s
                    WHERE s.state = 'accepted' AND s.contract IS NOT NULL AND s.plugin_id = %s AND s.meego_tenant_key = %s
                      AND split_part(s.object_ref, '/', 1) = %s AND split_part(s.object_ref, '/', 3) = %s
-                   ORDER BY s.object_ref, s.contract->'scope', r.created_at DESC, r.id DESC""",
+                   ORDER BY s.object_ref, s.contract->'scope', w.display_number DESC""",
                 (*params, PROVIDER_FEISHU, space.ppap_tenant_key, plugin_id, space.meego_tenant_key, space.project_key, number),
             ).fetchall()
             for round_id, tenant_id, affected in rows:
@@ -130,14 +121,15 @@ def materials_changed(store, plugin_id: str, event_key: str, space, work_item_id
 def queue_settings_changed(conn, space, type_key: str, template_id: str, confirmation: dict | None = None, *, node_id: str | None = None) -> None:
     """Check the latest round of each affected work item in the settings save transaction."""
     rows = conn.execute(
-        """SELECT latest.id, latest.contract FROM (
-                SELECT DISTINCT ON (s.object_ref) r.id, s.contract, s.voided_at
-                FROM product.meego_submissions s JOIN product.audit_rounds r ON r.id = s.round_id
+        """SELECT latest.round_id, latest.contract FROM (
+                SELECT DISTINCT ON (s.object_ref) s.round_id, s.contract, s.voided_at
+                FROM product.meego_submissions s
+                JOIN product.round_writeback_targets w ON w.round_id = s.round_id AND w.object_ref = s.object_ref AND w.display_number IS NOT NULL
                 WHERE s.tenant_id = %s AND s.plugin_id = %s AND s.meego_tenant_key = %s AND s.state = 'accepted'
                   AND split_part(s.object_ref, '/', 1) = %s AND split_part(s.object_ref, '/', 2) = %s
                   AND s.contract IS NOT NULL AND COALESCE(s.contract #>> '{scope,template_id}', '') = %s
                   AND COALESCE(s.contract #>> '{scope,node_id}', '') = %s
-                ORDER BY s.object_ref, r.created_at DESC, r.id DESC
+                ORDER BY s.object_ref, w.display_number DESC
             ) latest
             WHERE latest.voided_at IS NULL""",
         (*space.key, type_key, template_id, node_id or ""),
@@ -247,15 +239,16 @@ def finish(store, claimed: dict, result: dict) -> None:
             )
 
 
-def _superseded(job: str, round: str, submission: str) -> str:
+def _superseded(job: str, submission: str) -> str:
     """A later round was opened or written to the same scope, or this round's own result was written after it.
     A writeback that only checked whether the conclusion still stands and wrote nothing does not count."""
     phase = "k.payload->>'phase'"
-    return f"""EXISTS (SELECT 1 FROM engine.jobs k JOIN product.audit_rounds kr ON kr.id = (k.payload->>'round_id')::uuid
-                       JOIN product.meego_submissions ks ON ks.round_id = kr.id AND ks.contract->'scope' = {submission}.contract->'scope'
+    return f"""EXISTS (SELECT 1 FROM engine.jobs k
+                       JOIN product.meego_submissions ks ON ks.round_id = (k.payload->>'round_id')::uuid AND ks.contract->'scope' = {submission}.contract->'scope'
+                       JOIN product.round_writeback_targets kw ON kw.round_id = ks.round_id
                        WHERE k.kind = '{KIND}' AND k.tenant_id = {job}.tenant_id AND k.status = 'succeeded' AND k.payload->>'object_ref' = {job}.payload->>'object_ref'
-                         AND (({phase} IN ('{OPEN}', '{RESULT}') AND (kr.created_at, kr.id) > ({round}.created_at, {round}.id))
-                              OR (kr.id = {round}.id AND {phase} = '{RESULT}' AND k.updated_at > {job}.updated_at)))"""
+                         AND (({phase} IN ('{OPEN}', '{RESULT}') AND kw.display_number > w.display_number)
+                              OR (ks.round_id = {submission}.round_id AND {phase} = '{RESULT}' AND k.updated_at > {job}.updated_at)))"""
 
 
 def record_admin(store, space, user_id: str, user_key: str) -> None:
@@ -270,12 +263,12 @@ def record_admin(store, space, user_id: str, user_key: str) -> None:
         )
         conn.execute(
             f"""UPDATE engine.jobs j SET status='queued', lease_until=NULL, updated_at=now()
-                FROM product.meego_submissions s JOIN product.audit_rounds r ON r.id=s.round_id
+                FROM product.meego_submissions s JOIN product.round_writeback_targets w ON w.round_id = s.round_id
                 WHERE j.tenant_id=s.tenant_id AND j.kind='{KIND}' AND s.state='accepted'
                   AND j.payload->>'round_id'=s.round_id::text AND j.payload->>'phase' IN ('{OPEN}', '{RESULT}', '{MATERIALS}')
                   AND s.tenant_id=%s AND s.plugin_id=%s AND s.meego_tenant_key=%s AND split_part(s.object_ref,'/',1)=%s
                   AND ((j.status='queued' AND j.result->>'state'='waiting_writer' AND j.lease_until IS NOT NULL)
-                    OR (j.status='failed' AND NOT {_superseded("j", "r", "s")}))""",
+                    OR (j.status='failed' AND NOT {_superseded("j", "s")}))""",
             space.key,
         )
 
@@ -343,15 +336,16 @@ def checks_receipt(payload: dict, accepted: dict | None, number: int) -> dict | 
 def round_state(store, tenant_id: str, round_id: str) -> dict | None:
     """Round numbers span the work item. Only a later round in the same scope supersedes delivery."""
     with store._conn() as conn, conn.cursor(row_factory=dict_row) as cur:
-        rounds = work_item_rounds("r.tenant_id", "s.meego_tenant_key", "w.object_ref")
         cur.execute(
-            f"""SELECT r.execution, w.object_ref,
-                       (SELECT COUNT(*) FROM {rounds} AND (p.created_at, p.id) <= (r.created_at, r.id)) AS number,
-                       NOT EXISTS (SELECT 1 FROM {rounds} AND (p.created_at, p.id) > (r.created_at, r.id)
-                                   AND EXISTS (SELECT 1 FROM product.meego_submissions later
-                                               WHERE later.round_id = p.id AND later.contract->'scope' = s.contract->'scope')) AS latest
+            f"""SELECT r.execution, w.object_ref, w.display_number AS number,
+                       NOT EXISTS (SELECT 1 FROM product.meego_submissions later
+                                   JOIN product.round_writeback_targets lw ON lw.round_id = later.round_id
+                                   WHERE (later.tenant_id = s.tenant_id OR later.meego_tenant_key = s.meego_tenant_key)
+                                     AND later.object_ref = s.object_ref AND later.state = 'accepted' AND lw.display_number > w.display_number
+                                     AND later.contract->'scope' = s.contract->'scope') AS latest
                 FROM product.audit_rounds r JOIN product.round_writeback_targets w ON w.round_id = r.id AND {_TARGET}
-                     LEFT JOIN product.meego_submissions s ON s.round_id = r.id AND s.state = 'accepted'
+                     JOIN product.meego_submissions s ON s.round_id = r.id AND s.state = 'accepted'
+                                                    AND s.tenant_id = r.tenant_id AND s.object_ref = w.object_ref
                 WHERE r.id = %s AND r.tenant_id = %s""",
             (round_id, tenant_id),
         )

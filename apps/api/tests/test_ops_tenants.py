@@ -208,8 +208,8 @@ def test_closing_an_enterprise_ends_its_sessions_and_its_refused_sign_ins_wait_f
 
 def _submission(conn, principal, work_item: str) -> None:
     conn.execute(
-        """INSERT INTO product.meego_submissions (id, tenant_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref, state)
-           VALUES (%s, %s, %s, %s, 't_b', 'member', %s, 'preparing')""",
+        """INSERT INTO product.meego_submissions (id, tenant_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref, state, contract)
+           VALUES (%s, %s, %s, %s, 't_b', 'member', %s, 'preparing', '{"scope":{"kind":"work_item"}}')""",
         (str(uuid.uuid4()), principal.tenant_id, principal.user_id, PLUGIN, work_item),
     )
 

@@ -29,7 +29,6 @@ export default function Control(props: Props) {
 
 function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { reopen: () => void }) {
   const [screen, setScreen] = useState<Screen>({ kind: 'loading' });
-  const [submitting, setSubmitting] = useState(false);
   const node = useRef<string>();
   // Switching nodes unmounts the form displaying the submission, but does not settle its receipt.
   const pending = useRef<PendingSubmissions>(new Map());
@@ -130,7 +129,7 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
   const nodes = ready?.summary.available_nodes ?? (screen.kind === 'loading' ? screen.nodes : undefined);
   const picker = at === 'tab' && nodes && nodes.length > 0 && (nodes.length > 1 || nodes[0].node_id !== node.current) &&
     <RadioGroup className="ppap-nodes" aria-label="审核节点"
-    value={node.current} disabled={submitting} options={nodes.map(n => ({
+    value={node.current} options={nodes.map(n => ({
       value: n.node_id, label: nodes.some(other => other !== n && other.name === n.name) ? n.name + ' · ' + n.node_id : n.name,
     }))}
     onChange={event => {
@@ -167,5 +166,5 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
     </Frame>;
   }
   return <>{picker}<Submit key={summary.node_id} at={at} reports={reports} revision={revision} summary={summary} behind={behind} reload={load}
-    pending={pending.current} busy={submitting} setBusy={setSubmitting} fullScreen={fullScreen} patch={patch} onRefused={refuse} /></>;
+    pending={pending.current} fullScreen={fullScreen} patch={patch} onRefused={refuse} /></>;
 }

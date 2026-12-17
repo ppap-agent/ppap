@@ -22,7 +22,7 @@ from product.checker_verification import frozen_checker_verification
 from product.customers import type_code
 from product.identity import Principal
 from product.logs import emit
-from product.store.meego_writebacks import labeled_files, submitted_materials, work_item_rounds
+from product.store.meego_writebacks import labeled_files, submitted_materials
 
 KIND = "package_report_pdf"
 # A round's frozen report PDFs: each file's and the package's.
@@ -66,20 +66,8 @@ def _uuid(value: str) -> str | None:
         return None
 
 
-def round_number(conn, tenant_id: str, round_id: str) -> int:
-    """The number the round's items carry: its work item's round number, as the Feishu Project opinion numbers them, or
-    else its place in the task's re-audit chain (the first round is 1)."""
-    rounds = work_item_rounds("r.tenant_id", "s.meego_tenant_key", "w.object_ref")
-    row = conn.execute(
-        f"""SELECT (SELECT COUNT(*) FROM {rounds} AND (p.created_at, p.id) <= (r.created_at, r.id))
-            FROM product.audit_rounds r
-            JOIN product.round_writeback_targets w ON w.round_id = r.id AND w.provider = 'meego' AND w.object_kind = 'work_item'
-            LEFT JOIN product.meego_submissions s ON s.round_id = r.id AND s.state = 'accepted'
-            WHERE r.id = %s AND r.tenant_id = %s""",
-        (round_id, tenant_id),
-    ).fetchone()
-    if row:
-        return int(row[0])
+def _chain_number(conn, tenant_id: str, round_id: str) -> int:
+    """Outside Feishu Project, count the task's re-audit chain from 1."""
     chain = conn.execute(
         """WITH RECURSIVE chain (round_id, depth) AS (
                SELECT %s::uuid, 1
@@ -221,12 +209,14 @@ def package_input(store, conn, tenant_id: str, round_id: str, *, backfilled: boo
 
     head = conn.execute(
         """SELECT r.source_draft_id, r.case_context, r.execution, r.result_attempt, r.coverage, r.created_at,
-                  d.task_day, d.task_sequence, d.predecessor_id, d.customer_preference, d.input_revision
+                  d.task_day, d.task_sequence, d.predecessor_id, d.customer_preference, d.input_revision, s.node_name, w.display_number
            FROM product.audit_rounds r JOIN product.audit_drafts d ON d.id = r.source_draft_id
+           LEFT JOIN product.round_writeback_targets w ON w.round_id = r.id AND w.provider = 'meego' AND w.object_kind = 'work_item'
+           LEFT JOIN product.meego_submissions s ON s.round_id = w.round_id AND s.tenant_id = r.tenant_id AND s.state = 'accepted'
            WHERE r.id = %s AND r.tenant_id = %s""",
         (round_id, tenant_id),
     ).fetchone()
-    task_id, context, execution, attempt, coverage, created_at, day, sequence, predecessor, customer, revision = head
+    task_id, context, execution, attempt, coverage, created_at, day, sequence, predecessor, customer, revision, node_name, display_number = head
     task_id = str(task_id)
     round, ended_at = frozen_round(conn, round_id, execution, attempt, coverage)
     analysis = store._frozen_analysis(conn, task_id, revision)
@@ -240,22 +230,16 @@ def package_input(store, conn, tenant_id: str, round_id: str, *, backfilled: boo
         )
         for item in round["inputs"]
     }
-    meego = conn.execute(
-        """SELECT s.node_name FROM product.round_writeback_targets w
-           LEFT JOIN product.meego_submissions s ON s.round_id = w.round_id AND s.state = 'accepted'
-           WHERE w.round_id = %s AND w.provider = 'meego' AND w.object_kind = 'work_item'""",
-        (round_id,),
-    ).fetchone()
     return build_package_input(
         round=round,
         files=files,
         file_reports=_file_reports(conn, round_id, attempt),
-        meego=meego is not None,
-        node_name=meego[0] if meego else None,
+        meego=display_number is not None,
+        node_name=node_name,
         backfilled=backfilled,
         customer=customer or "",
         task_number=task_number(day, sequence),
-        round_number=round_number(conn, tenant_id, round_id),
+        round_number=display_number if display_number is not None else _chain_number(conn, tenant_id, round_id),
         audited_at=ended_at or created_at.isoformat(),
         excluded_files=(context or {}).get("excluded_files", []),
         recognition={version: dict(values["recognition"]) for version, values in analysis.items()},

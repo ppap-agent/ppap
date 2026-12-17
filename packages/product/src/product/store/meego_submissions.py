@@ -2,7 +2,7 @@
 
 A submission freezes the chosen standard and bound attachments. Accepting it as the submitter starts
 one audit and records its cost against the enterprise balance in the same transaction. Replays read the recorded state.
-Another submission can start only after preparation or the accepted audit ends.
+Each scope has at most one preparation or running audit.
 """
 
 from __future__ import annotations
@@ -32,7 +32,6 @@ from product.store.meego_writebacks import (
     kept_materials,
     queue_open,
     queue_settings_changed,
-    work_item_rounds,
 )
 
 KIND = "meego_submission"
@@ -54,7 +53,7 @@ REASONS = {
     "meego_evidence_unavailable": "当前账号无法核对这份意见所依据的全部资料。",
     "materials_empty": "要审的栏里还没有文件，请先上传文件。",
     "work_item_ended": "工作项已结束，不能再提交。",
-    "work_item_audit_in_progress": "这个工作项有正在处理的送审，请稍后再提交。",
+    "audit_in_progress": "这组资料正在审核，请等待本轮结果。",
     "submission_preparing": "上一次提交正在准备，请稍等片刻。",
     "usage_quota_unavailable": "暂时无法核实企业可用点数。本次未受理，未计点。请稍后重新提交。",
     "points_insufficient": "企业的 PPAP 点数不足，这次没有开始审核，请联系空间管理员。",
@@ -97,40 +96,43 @@ class Space:
         return self.tenant_id, self.plugin_id, self.meego_tenant_key, self.project_key
 
 
-def lock_space(conn, space: Space) -> None:
-    """Serialize submission, acceptance and field changes before locking a draft."""
-    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("meego-space:" + ":".join(space.key),))
+def lock_space(conn, space: Space, *, editing: bool = False) -> None:
+    """Submissions share the settings lock. Only configuration changes require exclusive access."""
+    lock = "pg_advisory_xact_lock" if editing else "pg_advisory_xact_lock_shared"
+    conn.execute(f"SELECT {lock}(hashtextextended(%s, 0))", ("meego-space:" + ":".join(space.key),))
 
 
-def close_other_drafts(conn, tenant_id: str, object_ref: str, task_id: str | None) -> None:
-    """A work item has one task in hand at a time: every other task prepared there and never accepted is closed.
-
-    What is closed is void: never accepted, never charged. A round already accepted is not touched.
-    """
-    conn.execute(
-        """UPDATE product.audit_drafts d SET task_completion_reason = 'replaced', updated_at = now()
-           WHERE d.tenant_id = %s AND d.id IS DISTINCT FROM %s AND d.task_fingerprint IS NOT NULL AND d.task_completion_reason IS NULL AND d.status = 'open'
-             AND NOT EXISTS (SELECT 1 FROM product.audit_rounds r WHERE r.source_draft_id = d.id)
-             AND %s = COALESCE(
-                 (SELECT w.object_ref FROM product.draft_writeback_targets w WHERE w.draft_id = d.id AND w.provider = 'meego' AND w.object_kind = 'work_item'),
-                 (SELECT w.object_ref FROM product.round_writeback_targets w WHERE w.round_id = d.predecessor_id AND w.provider = 'meego' AND w.object_kind = 'work_item'))""",
-        (tenant_id, task_id, object_ref),
-    )
+def _check_previous(conn, tenant_id: str, object_ref: str, scope: Mapping, expected: str | None) -> None:
+    current = latest_round(conn, tenant_id, object_ref, scope=scope)
+    if current and current["execution"] not in {"completed", "failed"}:
+        raise ValueError("audit_in_progress")
+    if (str(current["id"]) if current else None) != expected:
+        raise ValueError("submission_changed")
 
 
-def in_flight(conn, tenant_id: str, object_ref: str, *, include_preparing: bool = False) -> bool:
-    """The summary also counts intake. Acceptance must not block on its own preparation."""
-    return bool(
-        conn.execute(
-            """SELECT 1 FROM product.audit_rounds r JOIN product.round_writeback_targets w ON w.round_id = r.id
-               WHERE r.tenant_id = %s AND w.provider = 'meego' AND w.object_kind = 'work_item' AND w.object_ref = %s
-                 AND r.execution NOT IN ('completed', 'failed')
-               UNION ALL SELECT 1 FROM product.meego_submissions
-               WHERE %s AND tenant_id = %s AND object_ref = %s AND state = 'preparing'
-               LIMIT 1""",
-            (tenant_id, object_ref, include_preparing, tenant_id, object_ref),
-        ).fetchone()
-    )
+def check_preparing(conn, submitter: Principal, request_id: str, task_id: str, object_ref: str, predecessor_id: str | None) -> None:
+    """The preparing row owns this scope until acceptance or rejection."""
+    row = conn.execute(
+        """SELECT contract->'scope' FROM product.meego_submissions
+           WHERE id = %s AND tenant_id = %s AND submitted_by = %s AND object_ref = %s AND draft_id = %s AND state = 'preparing'""",
+        (request_id, submitter.tenant_id, submitter.user_id, object_ref, task_id),
+    ).fetchone()
+    if not row:
+        raise ValueError("submission_changed")
+    _check_previous(conn, submitter.tenant_id, object_ref, row[0], predecessor_id)
+
+
+def next_number(conn, tenant_id: str, object_ref: str, meego_tenant_key: str | None) -> int:
+    """Reserve the next work-item number until this acceptance commits, even across a payer change."""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"meego-number:{object_ref}",))
+    return conn.execute(
+        """SELECT COALESCE(max(w.display_number), 0) + 1
+           FROM product.round_writeback_targets w JOIN product.audit_rounds r ON r.id = w.round_id
+           LEFT JOIN product.meego_submissions s ON s.round_id = w.round_id
+           WHERE w.provider = 'meego' AND w.object_kind = 'work_item' AND w.object_ref = %s
+             AND (r.tenant_id = %s OR s.meego_tenant_key = %s)""",
+        (object_ref, tenant_id, meego_tenant_key),
+    ).fetchone()[0]
 
 
 def accept(conn, space: Space, submitter: Principal, request_id: str, task_id: str, revision: int, digest: str, object_ref: str, target_count: int, round_id: str) -> None:
@@ -359,7 +361,7 @@ def save_space_settings(
         raise SettingsRefused("invalid_scope", "请选择资料所在的模板和节点。")
     key = (*space.key, type_key, template, node)
     with product._conn() as conn, conn.transaction():
-        lock_space(conn, space)
+        lock_space(conn, space, editing=True)
         forms = _bindings(conn, space, type_key)
         current = forms.get((template, node))
         if expected_revision != (current["revision"] if current else 0):
@@ -479,9 +481,9 @@ def public(row: dict, visible: set[tuple[str, str]]) -> dict:
     }
 
 
-def _row(conn, submission_id: str, *, lock: bool = False) -> dict | None:
+def _row(conn, submission_id: str) -> dict | None:
     with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute("SELECT * FROM product.meego_submissions WHERE id = %s" + (" FOR UPDATE" if lock else ""), (submission_id,))
+        cur.execute("SELECT * FROM product.meego_submissions WHERE id = %s", (submission_id,))
         return cur.fetchone()
 
 
@@ -502,29 +504,15 @@ def submit(
     scope = settings["scope"]
     with product._conn() as conn, conn.transaction():
         lock_space(conn, space)
-        known = _row(conn, request_id, lock=True)
-        if known is not None:
-            if not _matches(known, space, object_ref, scope) or str(known["submitted_by"]) != submitter.user_id:
-                raise ValueError("idempotency_conflict")
-            return public(known, visible), False
         kind = WorkItemRef.parse(object_ref).work_item_type_key
         if _bindings(conn, space, kind).get((scope.get("template_id", ""), scope.get("node_id", ""))) != settings:
-            raise ValueError("submission_changed")
-        job_id = part_id(request_id, KIND)
-        if conn.execute("SELECT 1 FROM engine.jobs WHERE id = %s OR id = %s", (request_id, job_id)).fetchone():
-            raise ValueError("idempotency_conflict")
-        if in_flight(conn, submitter.tenant_id, object_ref):
-            raise ValueError("work_item_audit_in_progress")
-        # A concurrent acceptance must not be superseded by a click from the previous round.
-        current = latest_round(conn, submitter.tenant_id, object_ref, scope=scope)
-        if (str(current["id"]) if current else None) != expected_round_id:
             raise ValueError("submission_changed")
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
                 """INSERT INTO product.meego_submissions
                    (id, tenant_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref, state, customer, materials, contract, node_name)
                    VALUES (%s, %s, %s, %s, %s, %s, %s, 'preparing', %s, %s, %s, %s)
-                   ON CONFLICT (tenant_id, object_ref) WHERE state = 'preparing' DO NOTHING
+                   ON CONFLICT DO NOTHING
                    RETURNING id, state, reason_code, reason, materials, target_count""",
                 (
                     request_id,
@@ -542,7 +530,18 @@ def submit(
             )
             created = cur.fetchone()
         if created is None:
-            raise ValueError("submission_preparing")
+            # A concurrent replay conflicts on request ID. A different request can only conflict on the open scope.
+            known = _row(conn, request_id)
+            if known is None:
+                raise ValueError("submission_preparing")
+            if not _matches(known, space, object_ref, scope):
+                raise ValueError("idempotency_conflict")
+            return _receipt(known, visible, submitter.user_id), False
+        job_id = part_id(request_id, KIND)
+        if conn.execute("SELECT 1 FROM engine.jobs WHERE id = %s OR id = %s", (request_id, job_id)).fetchone():
+            raise ValueError("idempotency_conflict")
+        # An earlier request may have been accepted while the unique insert was waiting.
+        _check_previous(conn, submitter.tenant_id, object_ref, scope, expected_round_id)
         conn.execute(
             """INSERT INTO engine.jobs (id, tenant_id, kind, payload, status, result)
                VALUES (%s, %s, %s, %s, 'queued', '{"state":"queued","reason":null}'::jsonb)""",
@@ -555,13 +554,19 @@ def _matches(row: dict, space: Space, object_ref: str, scope: Mapping | None) ->
     return scope is not None and (row["contract"] or {}).get("scope") == scope and (str(row["tenant_id"]), row["plugin_id"], row["meego_tenant_key"], row["object_ref"]) == (*space.key[:3], object_ref)
 
 
-def read(product, space: Space, object_ref: str, request_id: str, visible: set[tuple[str, str]], *, scope: Mapping | None) -> dict | None:
-    """One submission from this exact scope."""
+def _receipt(row: dict, visible: set[tuple[str, str]], replay_by: str | None) -> dict:
+    if replay_by is not None and str(row["submitted_by"]) != replay_by:
+        raise ValueError("idempotency_conflict")
+    return public(row, visible)
+
+
+def read(product, space: Space, object_ref: str, request_id: str, visible: set[tuple[str, str]], *, scope: Mapping | None, replay_by: str | None = None) -> dict | None:
+    """Viewers can read a submission in their scope. Only its submitter can replay it."""
     with product._conn() as conn:
         row = _row(conn, request_id)
         if row is None or not _matches(row, space, object_ref, scope):
             return None
-        return public(row, visible)
+        return _receipt(row, visible, replay_by)
 
 
 def latest(conn, space: Space, object_ref: str, visible: set[tuple[str, str]], *, scope: Mapping | None) -> dict | None:
@@ -614,21 +619,23 @@ def block(product, submission_id: str, code: str, reason: str | None = None, *, 
     with product._conn() as conn, conn.transaction():
         row = conn.execute(
             """UPDATE product.meego_submissions SET state = 'blocked', reason_code = %s, reason = %s, target_count = COALESCE(%s, target_count), closed_at = now()
-               WHERE id = %s AND state = 'preparing' RETURNING tenant_id, draft_id""",
+               WHERE id = %s AND state = 'preparing' RETURNING tenant_id, submitted_by, object_ref""",
             (code, reason[:1000] if reason else None, target_count, submission_id),
         ).fetchone()
-        if row and row[1]:
-            close_draft(conn, str(row[0]), str(row[1]))
+        if row:
+            close_draft(conn, str(row[0]), str(row[1]), row[2], submission_id)
         return row is not None
 
 
-def close_draft(conn, tenant_id: str, task_id: str) -> None:
-    """Close a task a submission prepared and that was never accepted."""
+def close_draft(conn, tenant_id: str, owner: str, object_ref: str, submission_id: str) -> None:
+    """Creation can succeed before the request records its draft ID."""
     conn.execute(
         """UPDATE product.audit_drafts d SET task_completion_reason = 'replaced', updated_at = now()
-           WHERE d.id = %s AND d.tenant_id = %s AND d.task_completion_reason IS NULL AND d.status = 'open'
+           FROM product.draft_writeback_targets w
+           WHERE d.id = %s AND d.tenant_id = %s AND d.created_by = %s AND d.task_completion_reason IS NULL AND d.status = 'open'
+             AND w.draft_id = d.id AND w.provider = 'meego' AND w.object_kind = 'work_item' AND w.object_ref = %s
              AND NOT EXISTS (SELECT 1 FROM product.audit_rounds r WHERE r.source_draft_id = d.id)""",
-        (task_id, tenant_id),
+        (part_id(submission_id, "task"), tenant_id, owner, object_ref),
     )
 
 
@@ -695,16 +702,14 @@ def release(product, claimed: dict, *, done: bool = False, delay: timedelta = ti
 
 
 def latest_round(conn, tenant_id: str, object_ref: str, *, scope: Mapping | None) -> dict | None:
-    """Select the latest round of this scope; its number still counts all scopes of the work item."""
+    """The latest acceptance in this scope, numbered across the work item."""
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            f"""SELECT r.id, r.execution, r.created_at,
-                       (SELECT COUNT(*) FROM {work_item_rounds("r.tenant_id", "s.meego_tenant_key", "w.object_ref")} AND (p.created_at, p.id) <= (r.created_at, r.id)) AS number
-                FROM product.audit_rounds r JOIN product.round_writeback_targets w ON w.round_id = r.id
-                     JOIN product.meego_submissions s ON s.round_id = r.id AND s.state = 'accepted'
-                WHERE r.tenant_id = %s AND w.provider = 'meego' AND w.object_kind = 'work_item' AND w.object_ref = %s
-                  AND s.contract->'scope' = %s
-                ORDER BY r.created_at DESC, r.id DESC LIMIT 1""",
+            """SELECT r.id, r.execution, r.created_at, w.display_number AS number
+               FROM product.meego_submissions s JOIN product.audit_rounds r ON r.id = s.round_id AND r.tenant_id = s.tenant_id
+               JOIN product.round_writeback_targets w ON w.round_id = r.id AND w.object_ref = s.object_ref AND w.provider = 'meego' AND w.object_kind = 'work_item'
+               WHERE s.tenant_id = %s AND s.object_ref = %s AND s.state = 'accepted' AND s.contract->'scope' = %s
+               ORDER BY w.display_number DESC LIMIT 1""",
             (tenant_id, object_ref, Jsonb(scope) if scope else None),
         )
         return cur.fetchone()

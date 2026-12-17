@@ -8,6 +8,32 @@ from product.meego_cleanup import cleanup
 from apps.api.tests.test_meego import ITEM, FieldDefinitionHost, NativeSpace
 
 
+def test_changed_materials_close_the_real_draft_even_if_its_creation_reply_was_lost(auth_store_factory, monkeypatch):
+    with NativeSpace(auth_store_factory, monkeypatch) as space, space.seed._conn() as conn:
+        space.configure()
+        request = uuid4()
+        space.submit(space.enter(space.supplier_key), str(request)).raise_for_status()
+        create = space.api.create_audit_task
+
+        def lose_reply(*args, **kwargs):
+            create(*args, **kwargs)
+            raise TimeoutError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(space.api, "create_audit_task", lose_reply)
+            space.prepare(until_matched=True)
+        assert space.submission(str(request)) == ("preparing", None, None)
+        space.host.files[0]["uid"] = "replacement"
+        space.prepare()
+        assert space.submission(str(request))[:2] == ("blocked", "meego_material_changed")
+        assert space.charged() == (0, [])
+
+        # A draft can be reclaimed after its daily task number has expired.
+        [(draft,)] = conn.execute("UPDATE product.audit_drafts SET task_day=task_day-1 WHERE tenant_id=%s RETURNING id::text", (space.tenant_id,)).fetchall()
+        conn.execute("UPDATE engine.jobs SET status='cancelled' WHERE kind='feishu_notification' AND status='queued' AND payload->>'task_id'=%s", (draft,))
+        assert cleanup(conn, space.seed.objects, UUID(str(space.tenant_id)), request)["drafts"] == 1
+
+
 def test_closed_submission_can_be_reclaimed_and_replayed_after_interrupted_object_deletion(auth_store_factory, monkeypatch):
     with NativeSpace(auth_store_factory, monkeypatch, feishu_trial_quota_overrides={FieldDefinitionHost().enterprise: 0}) as space, space.seed._conn() as conn:
         space.configure()

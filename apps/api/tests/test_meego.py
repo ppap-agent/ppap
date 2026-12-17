@@ -219,8 +219,8 @@ def test_acceptance_rejects_frozen_files_that_are_not_current_meego_attachments(
                 (round_id, principal.tenant_id, principal.user_id, previous, round_id),
             )
             conn.execute(
-                """INSERT INTO product.round_writeback_targets (round_id, provider, object_kind, object_ref)
-                   VALUES (%s,'meego','work_item',%s)""",
+                """INSERT INTO product.round_writeback_targets (round_id, provider, object_kind, object_ref, display_number)
+                   VALUES (%s,'meego','work_item',%s,1)""",
                 (round_id, work_item["object_ref"]),
             )
         return round_id
@@ -1108,14 +1108,14 @@ def test_a_supplier_submits_once_from_the_shared_enterprise_balance(auth_store_f
             supplier_id = conn.execute("SELECT user_id::text FROM product.identities WHERE provider = 'meego' AND subject = %s", (space.supplier_key,)).fetchone()[0]
         assert space.charged() == (1, [(supplier_id, 500, True, "none")]) and space.feishu_calls == []
 
-        # While the round is audited no other submission is taken.
+        # A second audit of this scope cannot start while the first is running.
         space.acting(space.supplier_key)
         summary = client.get(ITEM + "/summary", headers=supplier).json()
-        assert summary["block"]["code"] == "work_item_audit_in_progress" and summary["submission"]["state"] == "accepted"
+        assert summary["block"]["code"] == "audit_in_progress" and summary["submission"]["state"] == "accepted"
         assert (summary["round"]["state"], summary["round"]["outcome"], summary["writeback"]) == ("running", None, None)
         assert summary.get("estimate") is None or set(summary["estimate"]) == {"per_file_seconds"}
         refused = space.submit(supplier)
-        assert (refused.status_code, refused.json()["error"]) == (409, "work_item_audit_in_progress")
+        assert (refused.status_code, refused.json()["error"]) == (409, "audit_in_progress")
 
         # The round ends (its reports cannot be made here); the same materials cannot be charged again.
         audit = space.worker.claim_job("test-worker")
@@ -1475,10 +1475,10 @@ class WrittenSpace(NativeSpace):
         assert taken.status_code == 202, taken.text
         self.prepare()
 
-    def finish_round(self, *, ng: int = 0, unable: int = 0, passed: bool = False, reports: bool | None = False, ask_signature: bool = False) -> str:
+    def finish_round(self, *, ng: int = 0, unable: int = 0, passed: bool = False, reports: bool | None = False, ask_signature: bool = False, claimed=None) -> str:
         """The Worker ends the round under way. Told nothing, it leaves every clause undecided; otherwise each audited
         file's first ``ng`` clauses are not met, its next ``unable`` could not be decided, and the rest are met."""
-        audit = self.worker.claim_job("test-worker")
+        audit = claimed or self.worker.claim_job("test-worker")
         assert audit is not None and audit.kind == "audit"
         round_id = str(audit.round_id)
         result: dict = {"findings": [], "coverage": {}}

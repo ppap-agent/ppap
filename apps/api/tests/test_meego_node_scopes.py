@@ -1,4 +1,4 @@
-"""Scope ownership and serial intake on a single native work item."""
+"""Scope ownership and independent intake on a single native work item."""
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -66,7 +66,7 @@ def test_one_auditor_per_field_and_one_writer_per_result(configured):
     assert save(TRIAL, [ASSEMBLY, PSW], revision)["type_fields"] == [PSW, ASSEMBLY]
 
 
-def test_native_template_and_node_limit_requests_but_not_the_in_flight_lock(configured, monkeypatch):
+def test_native_template_and_node_isolate_concurrent_submissions_and_receipts(configured, monkeypatch):
     store, admin, space, supplier, trial, save = configured
     psw, assembly = [{"field_key": key, "field_value": [{"uid": key, "name": key + ".pdf"}]} for key in ("psw", "assembly")]
     nodes = [{"id": "supplier", "name": "递交", "fields": [psw]}, {"id": "trial", "name": "试装", "fields": [assembly, psw]}]
@@ -92,7 +92,7 @@ def test_native_template_and_node_limit_requests_but_not_the_in_flight_lock(conf
     assert view("")[0] == trial
     nodes[0]["fields"] = [psw]
     ref = ITEM.object_ref()
-    together = Barrier(2)
+    together = Barrier(4)
 
     def send(scope, request_id, *, race=False):
         chosen, listed = view(scope["node_id"])
@@ -101,25 +101,28 @@ def test_native_template_and_node_limit_requests_but_not_the_in_flight_lock(conf
             together.wait(timeout=10)
         return submissions.submit(store, admin, space, admin.subject, ref, request_id, chosen, listed["files"], None, listed["visible_sources"], node_name=name)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        attempts = [pool.submit(send, scope, str(uuid4()), race=True) for scope in (SUPPLIER, TRIAL)]
-    won, lost = (SUPPLIER, TRIAL) if not attempts[0].exception() else (TRIAL, SUPPLIER)
-    assert [str(a.exception()) for a in attempts if a.exception()] == ["submission_preparing"]
-    taken, created = next(a.result() for a in attempts if not a.exception())
-    sid = taken["request_id"]
-    original = submissions.load(store, sid)["node_name"]
-    assert original == ("递交" if won == SUPPLIER else "试装")
+    # One supplier click delivered twice, alongside two distinct clicks on the other node.
+    supplier_request = str(uuid4())
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        supplier_attempts = [pool.submit(send, SUPPLIER, supplier_request, race=True) for _ in range(2)]
+        trial_attempts = [pool.submit(send, TRIAL, str(uuid4()), race=True) for _ in range(2)]
+    (submitted, created), (replayed, replay_created) = [a.result() for a in supplier_attempts]
+    assert submitted == replayed and created != replay_created
+    assert [str(a.exception()) for a in trial_attempts if a.exception()] == ["submission_preparing"]
+    trial_receipt, trial_created = next(a.result() for a in trial_attempts if not a.exception())
+    assert trial_created
     for node in nodes:
         node["name"] += "（改名）"
-    assert created and send(won, sid) == (taken, False)
-    assert submissions.load(store, sid)["node_name"] == original
-    with pytest.raises(ValueError, match="idempotency_conflict"):
-        send(lost, sid)
-    visible = view(won["node_id"])[1]["visible_sources"]
-    assert submissions.read(store, space, ref, sid, visible, scope=lost) is None
-    with store._conn() as conn:
-        assert submissions.latest(conn, space, ref, visible, scope=won) == taken
-        assert submissions.latest(conn, space, ref, visible, scope=lost) is None
+    for own, other, receipt, name in ((SUPPLIER, TRIAL, submitted, "递交"), (TRIAL, SUPPLIER, trial_receipt, "试装")):
+        sid = receipt["request_id"]
+        assert send(own, sid) == (receipt, False)
+        assert submissions.load(store, sid)["node_name"] == name
+        with pytest.raises(ValueError, match="idempotency_conflict"):
+            send(other, sid)
+        visible = view(own["node_id"])[1]["visible_sources"]
+        assert submissions.read(store, space, ref, sid, visible, scope=other) is None
+        with store._conn() as conn:
+            assert submissions.latest(conn, space, ref, visible, scope=own) == receipt
     save(TRIAL, None, trial["revision"])
     assert view("trial")[0] is None and view(None)[0] == supplier
     row["template_id"] = 20

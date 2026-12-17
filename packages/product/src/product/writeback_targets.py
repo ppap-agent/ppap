@@ -3,11 +3,6 @@
 from __future__ import annotations
 
 
-class MeegoFirstTaskExists(Exception):
-    def __init__(self, task_id: str):
-        self.task_id = task_id
-
-
 def normalize_external_ref(value) -> dict[str, str] | None:
     if value is None:
         return None

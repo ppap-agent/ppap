@@ -1,5 +1,5 @@
 import { Button } from '@douyinfe/semi-ui';
-import { useId } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 import type { Input } from '../../shared/channel';
 import { toast } from '../../shared/feedback';
 import { request } from '../../hosted/client';
@@ -13,8 +13,6 @@ import { REFRESH, view, type Reports, type Submission, type Summary } from './st
 type Props = Face & {
   reports: Reports;
   pending: PendingSubmissions;
-  busy: boolean;
-  setBusy: (busy: boolean) => void;
   /** Show what a command answered before the summary is read again. */
   patch: (change: (summary: Summary) => Summary) => void;
 };
@@ -31,7 +29,14 @@ async function readBack(id: string): Promise<Receipt | null> {
   }
 }
 
-export default function Submit({ at, reports, pending, busy, setBusy, fullScreen, revision, summary, behind, reload, patch, onRefused }: Props) {
+export default function Submit({ at, reports, pending, fullScreen, revision, summary, behind, reload, patch, onRefused }: Props) {
+  const [busy, setBusy] = useState(false);
+  // The host routes receipt lookups to the selected node. Resume only on the original node.
+  const live = useRef(true);
+  useLayoutEffect(() => {
+    live.current = true;
+    return () => { live.current = false; };
+  }, []);
   const node = summary.node_id;
   const again = pending.get(node);
   const doubt = !!again && !busy;
@@ -46,12 +51,13 @@ export default function Submit({ at, reports, pending, busy, setBusy, fullScreen
     const id = command.request_id;
     pending.set(node, command);
     // Still this request's to settle: a summary read meanwhile did not already show what became of it.
-    const open = () => pending.get(node) === command;
+    const open = () => live.current && pending.get(node) === command;
     setBusy(true);
     try {
       let receipt = again ? await readBack(id) : null;
       if (!receipt) {
-        if (!summary.can_submit || !command.expected_basis || command.expected_basis !== summary.submission_basis || !open()) {
+        if (!open()) return;
+        if (!summary.can_submit || !command.expected_basis || command.expected_basis !== summary.submission_basis) {
           pending.delete(node);
           return;
         }
@@ -59,11 +65,13 @@ export default function Submit({ at, reports, pending, busy, setBusy, fullScreen
           receipt = await request('submit', command);
           if (!receipt.submission) throw new Error('Missing audit submission receipt');
         } catch (error) {
+          if (!open()) return;
           if (refused(error)) {
             pending.delete(node);
             throw error;
           }
           receipt = await readBack(id);
+          if (!open()) return;
           if (!receipt) {
             // PPAP answered in its own words and holds no submission under this id: nothing was done, and its
             // sentence (Feishu Project could not be read just now, say) is what the person needs.
@@ -76,17 +84,21 @@ export default function Submit({ at, reports, pending, busy, setBusy, fullScreen
           }
         }
       }
+      if (!open()) return;
       pending.delete(node);
       const known = receipt.submission;
       if (known.state === 'blocked') toast('error', known.reason || '这次审核未开始。');
       else toast('success', '已收到本次提交');
       patch(previous => previous.submission_basis === command.expected_basis ? { ...previous, submission: known } : previous);
     } catch (error) {
+      if (!live.current) return;
       if (lostAccess(error)) onRefused(say(error), evidenceUnavailable(error));
       else if (!open() && refused(error)) toast('error', say(error));
     } finally {
-      setBusy(false);
-      void reload();
+      if (live.current) {
+        setBusy(false);
+        void reload();
+      }
     }
   }
 
