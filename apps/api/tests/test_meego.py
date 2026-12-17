@@ -1824,6 +1824,8 @@ def test_a_hidden_reference_withholds_the_round_even_when_its_audited_files_are_
             summary = space.summary(who=user, headers=headers)
             assert summary["evidence_limited"] and summary["materials"]["count"] == 2
             assert summary["round"] is None and summary["items_round"] is None
+            assert "charged_points" not in summary and "audited_count" not in summary
+            assert all("in_round" not in entry for entry in summary["materials"]["entries"])
             assert summary.get("audit_conclusion") is None
             assert not summary["can_submit"]
             details = space.client.get(ITEM + "/items", params={"round_id": round_id}, headers=headers)
@@ -1847,10 +1849,12 @@ def test_resubmission_charges_only_the_current_files_and_keeps_each_rounds_input
         total_files = 1
         for files in ([original, extra], [extra]):
             space.host.files[:] = files
-            space.summary()
+            changed = space.summary()
+            assert "charged_points" not in changed and "audited_count" not in changed
             space.write_all()
             assert space.summary()["can_submit"]
             current = space.written_round(ng=1)
+            assert space.summary()["charged_points"] == 500 * len(files)
             rounds.append((current, {file["uid"] for file in files}))
             total_files += len(files)
             count, usage = space.charged()
@@ -1963,6 +1967,31 @@ def test_a_round_that_did_not_run_to_its_end_writes_no_conclusion_and_asks_for_a
             assert conn.execute("SELECT payload ? 'sheet' FROM engine.jobs WHERE kind = 'meego_writeback' AND payload->>'phase' = 'result'").fetchone() == (False,)
 
 
+def test_summary_distinguishes_automatic_retry_from_partial_delivery_and_rejection(auth_store_factory, monkeypatch):
+    with WrittenSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        space.submit_round()
+        space.write_all()
+        rid = space.finish_round(unable=1)
+        charged = space.charged()
+        host.refuse_writes = {space.admin_key}
+        assert space.writeback()
+        assert space.summary()["writeback"] == "recovering"
+        host.refuse_writes.clear()
+        host.reject_requests = {"field_checks": (10001, "No Permission")}
+        assert space.writeback()
+        assert space.summary()["writeback"] == "partial"
+        assert "审核中" not in host.values["field_opinion"] and not host.values.get("field_ppap")
+        host.reject_requests = {"field_checks": (50006, "WorkItemValue Limit Exceeded")}
+        assert space.writeback()
+        assert space.summary()["writeback"] == "partial_failed"
+        host.reject_requests.clear()
+        space.space_info(space.admin_key)
+        space.write_all()
+        shown = space.summary()
+        assert (shown["writeback"], shown["items_round"], space.charged()) == ("done", rid, charged)
+
+
 def test_a_delivery_failure_retries_the_same_round_without_recharging(auth_store_factory, monkeypatch):
     from product.store import meego_writebacks
 
@@ -2012,6 +2041,7 @@ def test_changed_recipients_pause_a_queued_result_until_the_confirmed_targets_ar
         space.write_all()
         assert host.values == before
         assert space.job(round_id, "result")[2]["reason"] == "writeback_outputs_changed"
+        assert space.summary()["writeback"] == "configuration"
         space.configure()
         space.write_all()
         assert not host.values.get("public") and host.values["field_checks"] != before["field_checks"]
@@ -2557,9 +2587,17 @@ def test_two_reference_fields_freeze_duplicate_content_once_without_charging_for
         assert sorted(row["role"] for row in space.api.get_round(rid)["inputs"]) == ["reference", "target"]
         result = space.summary()
         assert result["audit_conclusion"] == "符合" and result["reference_count"] == 1
+        assert result["charged_points"] == 500 and result["materials"]["references"] == 2
+        drawings = [entry for entry in result["materials"]["entries"] if entry["reference"]]
+        if same_uid:
+            assert [entry["in_round"] for entry in drawings] == [None, None]
+        else:
+            assert sorted(entry.get("in_round", True) for entry in drawings) == [False, True]
         assert not result["report_available"] and not result.get("report_pending")
         space.host.hidden[space.supplier_key] = {"field_other"}
-        assert space.summary()["evidence_limited"]
+        hidden = space.summary()
+        assert hidden["evidence_limited"] and "charged_points" not in hidden
+        assert all("in_round" not in entry for entry in hidden["materials"]["entries"])
 
 
 def test_a_file_to_audit_that_cannot_be_read_or_sits_in_two_fields_ends_the_submission_naming_it(auth_store_factory, monkeypatch):
@@ -2617,9 +2655,19 @@ def test_a_file_to_audit_that_cannot_be_read_or_sits_in_two_fields_ends_the_subm
         space.submit_round()
         rounds, usage = space.charged()
         assert rounds == 1 and [points for _, points, _, _ in usage] == [500, 500]
+        running = space.summary()
+        assert running["audited_count"] == 2 and running["reference_count"] == 0
+        assert running["charged_points"] == 1000 and running["audit_points"] == 1500
         space.write_all()
         round_id = space.finish_round(unable=1)
         space.write_all()
         inputs = {item["original_filename"]: item["role"] for item in space.api.get_round(round_id)["inputs"]}
         assert inputs == {"供应商资料-终版.xlsx": "target", "IMG_0001.png": "target"}
-        assert space.summary()["pending"] == 2
+        host.files.reverse()
+        shown = space.summary()
+        assert shown["pending"] == 2 and shown["charged_points"] == 1000
+        omitted = [entry for entry in shown["materials"]["entries"] if "in_round" in entry]
+        assert {entry["name"] for entry in omitted} == {"供应商资料-副本.xlsx", "A-100.xlsx"}
+        for entry in omitted:
+            assert entry["in_round"] is False
+            assert entry.keys().isdisjoint({"source_key", "result", "report_id", "report_state", "file_version_id"})

@@ -190,12 +190,21 @@ def opinion_summary(facts: Mapping, sheet: Sheet) -> str:
     return "\n\n".join(lines)
 
 
-def attachment_entries(files: Sequence[Mapping], accepted: Sequence[Mapping] | None, standard: RegisteredCustomer, *, per_version: Mapping[str, dict] | None = None) -> list[dict]:
+def attachment_entries(
+    files: Sequence[Mapping],
+    accepted: Sequence[Mapping] | None,
+    standard: RegisteredCustomer,
+    *,
+    inputs: Mapping[str, set[str]] | None = None,
+    per_version: Mapping[str, dict] | None = None,
+) -> list[dict]:
     """Keep the viewer's order and field names, but match submitted labels by native identity."""
     sources: dict[tuple[str, str], Mapping | None] = {}
     for submitted in accepted or ():
         source = submitted["field_key"], submitted["uid"]
         sources[source] = None if source in sources else submitted
+    versions = Counter(file.get("file_version_id") for file in accepted or ())
+    selected = Counter(file["reference"] for file in accepted or ())
     keys = source_keys(accepted or ())
     visible = [dict(file) for file in files]
     identify_originals(visible, None)
@@ -207,7 +216,18 @@ def attachment_entries(files: Sequence[Mapping], accepted: Sequence[Mapping] | N
         entry["max_points"] = 0 if file["reference"] else AUDIT_COST_PER_FILE
         if "display_name" in file:
             entry["display_name"] = original.get("display_name") or file["display_name"]
-        if not file["reference"] and (version := original.get("file_version_id")) and version in keys:
+        version = original.get("file_version_id")
+        if inputs is not None:
+            used = inputs["reference" if file["reference"] else "target"]
+            if len(used) < selected[file["reference"]]:
+                # The same original in two fields counts once. Neither position alone identifies the retained copy.
+                if not original or (not version and not used.issubset(versions)):
+                    entry["in_round"] = None
+                elif version not in used:
+                    entry["in_round"] = False
+                elif versions[version] > 1:
+                    entry["in_round"] = None
+        if "in_round" not in entry and not file["reference"] and version in keys:
             entry["source_key"] = keys[version]
             data = (per_version or {}).get(version, {})
             entry.update({key: data[key] for key in ("result", "report_id", "report_state") if key in data})

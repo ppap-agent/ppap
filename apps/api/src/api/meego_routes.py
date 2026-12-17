@@ -426,7 +426,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             submitted = accepted["materials"] if accepted and not (limited or voided or facts["changed"]) else None
             recorded = bool(latest and latest["state"] == "completed" and submitted and opinion and (current or facts["has_sheet"]))
             reports = current_reports(conn, seen, latest, facts) if recorded and latest else None
-            entries = attachment_entries(files, submitted, standard, per_version=reports.per_version if reports else None) if standard else []
+            entries = []
+            if standard:
+                entries = attachment_entries(files, submitted, standard, inputs=facts["inputs"] if submitted else None, per_version=reports.per_version if reports else None)
             result = {
                 "standard": standard.name if standard else None,
                 "watch_field_keys": listed["watch_field_keys"],
@@ -455,6 +457,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if limited:
                 return result, (latest or {}).get("id")
             result["writeback"] = facts["writeback"]
+            if submitted and frozen:
+                result.update(audited_count=frozen["count"], reference_count=frozen["references"])
+                charges = facts["charges"]
+                if charges and {item for item, _ in charges} == {store.settings.feishu_ai_item_id.strip()}:
+                    result["charged_points"] = sum(points for _, points in charges)
             if running or (submission or {}).get("state") == "preparing":
                 estimate = audit_duration_estimate(conn, tenant)
                 if estimate and estimate["per_file_seconds"]:
@@ -467,8 +474,6 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     pending=customer_pending + technical_pending,
                     customer_pending=customer_pending,
                     technical_pending=technical_pending,
-                    audited_count=frozen["count"],
-                    reference_count=frozen["references"],
                     items_round=latest["id"] if facts["has_sheet"] else None,
                 )
                 if reports:

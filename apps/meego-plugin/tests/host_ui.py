@@ -672,23 +672,34 @@ def test_polling_follows_audit_progress_and_confirms_writeback(browser, dist):
         page.clock.install()
         case = Host(page, dist)
         estimate = {"per_file_seconds": {"low": 60.0, "high": 100.0}}
-        case.fresh_audit(submission=submission("q-1", "preparing"), estimate=estimate)
+        case.fresh_audit(submission=submission("q-1", "preparing"), estimate=estimate, materials={"count": 4})
         case.open()
         card = control(page)
         status = audit_summary(card)
         expect(status).to_have_text("正在准备审核。")
         expect(actions(card)).to_have_count(0)
 
-        case.summary.update(submission=submission("q-1", "accepted"), round=running_round(1))
+        case.summary.update(submission=submission("q-1", "accepted"), round=running_round(1), audited_count=3, charged_points=1500)
         page.clock.run_for(5000)
-        expect(status).to_have_text("正在审核 3 份文件，约 5 分钟。")
+        expect(status).to_contain_text("正在审核 3 份文件，约 5 分钟")
+        expect(status).to_contain_text(re.compile(r"已扣 1,?500 点"))
 
         case.summary.update(round=completed_round(id="round-1", number=1, supplier_items=0, settled=False))
         page.clock.run_for(5000)
-        expect(status).to_have_text("正在整理审核结果。")
+        expect(status).to_contain_text("正在整理审核结果")
+        expect(status).to_contain_text(re.compile(r"已扣 1,?500 点"))
         expect(card.get_by_text(re.compile(r"^(符合|不符合|尚有未确定项)$"))).to_have_count(0)
 
-        case.summary.update(round=completed_round(id="round-1", number=1, supplier_items=0), audit_conclusion="尚有未确定项", writeback="pending", audited_count=3, pending=1, items_round="round-1")
+        case.summary.update(
+            round=completed_round(id="round-1", number=1, supplier_items=0),
+            audit_conclusion="尚有未确定项",
+            writeback="pending",
+            audited_count=3,
+            pending=1,
+            customer_pending=1,
+            technical_pending=0,
+            items_round="round-1",
+        )
         case.items = dict(items_of("round-1", 1), groups=[], checks_state="unavailable")
         page.clock.run_for(5000)
         expect(status).to_contain_text("正在将结果写入飞书。")
@@ -699,7 +710,8 @@ def test_polling_follows_audit_progress_and_confirms_writeback(browser, dist):
         case.items.update(checks_state="native", checks="核对控制计划")
         page.clock.run_for(5000)
         expect(status).to_contain_text("第 1 轮")
-        expect(status).to_contain_text("核对项 1 项")
+        expect(status).to_contain_text("待客户裁决 1 项")
+        expect(status).to_contain_text("无需整改")
         expect(card.get_by_role("region", name="PPAP 核对项")).to_contain_text("核对控制计划")
         reads = case.count("GET", ITEM + "/summary")
         page.clock.run_for(20000)
@@ -917,7 +929,8 @@ def test_file_directory_links_to_the_correct_round_items_and_back(browser, dist)
         second.update(source_key="b", file="原件.xlsx", field_name="控制计划")
         related.update(source_key="c", field_name="PFMEA")
         entries = [{"name": group["file"], "field_name": group["field_name"], "source_key": group["source_key"], "reference": False} for group in (second, first, related)]
-        case.summary.update(materials={"count": 3, "entries": entries}, pending=1)
+        entries[2:2] = [{"name": f"原件-{n}.xlsx", "field_name": "其他资料", "reference": False} for n in range(16)]
+        case.summary.update(materials={"count": len(entries), "entries": entries}, audited_count=len(entries), pending=1)
         check = {"kind": "check", "number": "2-S1", "location": "第 9 页", "check": "核对控制计划"}
         case.items.update(checks_state="shown", check_groups=[dict(second, key="c1", kind="check", rows=[check])])
         case.open("tab")
@@ -925,15 +938,20 @@ def test_file_directory_links_to_the_correct_round_items_and_back(browser, dist)
         rows = card.get_by_role("region", name="已保存的资料").get_by_role("listitem")
         checks = card.get_by_role("region", name="PPAP 核对项")
         fixes = items_box(card)
-        for field, action, section in (("控制计划", "整改 1 处", fixes), ("控制计划", "核对 1 项", checks), ("PFMEA", "关联意见", fixes)):
-            source = rows.filter(has_text=field).get_by_role("link", name=action)
+        for action, section, number in (("整改 1 处", fixes, "2-2"), ("核对 1 项", checks, "2-S1")):
+            source = rows.filter(has_text="控制计划").get_by_role("link", name=action)
             source.press("Enter")
-            heading = section.get_by_role("heading", name=re.compile(field))
+            heading = section.get_by_role("heading", name=re.compile("控制计划"))
             expect(heading).to_be_focused()
             expect(heading).to_be_in_viewport()
+            expect(section.get_by_text(number, exact=True).first).to_be_in_viewport()
             heading.get_by_role("link", name="返回文件目录").click()
             expect(source).to_be_focused()
         expect(rows.filter(has_text="流程图").get_by_role("link", name=re.compile("核对"))).to_have_count(0)
+        fixes.get_by_role("heading", name=re.compile("PFMEA")).get_by_role("link", name="返回文件目录").click()
+        related_link = rows.filter(has_text="PFMEA").get_by_role("link", name="关联意见")
+        expect(related_link).to_be_focused()
+        expect(related_link).to_be_in_viewport()
         assert not case.posts
         case.fits()
         case.checked()
@@ -1081,6 +1099,37 @@ def test_short_round_needs_no_inner_scrolling(browser, dist):
         box = items_box(control(page))
         expect(box.get_by_text("2-3", exact=True)).to_be_visible()
         assert box.evaluate("box => box.scrollHeight <= box.clientHeight")
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    "entry,progress,terminal,reason",
+    [("control", "recovering", "configuration", "绑定"), ("tab", "partial", "partial_failed", "其余字段")],
+)
+def test_writeback_recovery_keeps_the_result_and_only_directs_terminal_failures_to_an_admin(browser, dist, entry, progress, terminal, reason):
+    page = host_page(browser, 820)
+    try:
+        case = Host(page, dist)
+        case.summary.update(writeback=progress, charged_points=0)
+        case.open(entry)
+        card = control(page)
+        status = audit_summary(card)
+        expect(status).to_contain_text(re.compile("自动恢复.*无需.*重新送审"))
+        expect(status).not_to_contain_text("管理员")
+        if progress == "partial":
+            expect(status).to_contain_text("部分结果已写入")
+        expect(status).to_contain_text("未扣点")
+        expect(items_box(card)).to_contain_text("孔径 Φ8")
+        expect(actions(card)).to_have_count(0)
+        case.summary["writeback"] = terminal
+        change_field(page, "field_trace")
+        expect(status).to_contain_text(re.compile(f"管理员.*{reason}"))
+        expect(status).not_to_contain_text("自动恢复")
+        expect(items_box(card)).to_contain_text("孔径 Φ8")
+        expect(actions(card)).to_have_count(0)
+        assert not case.posts
         case.checked()
     finally:
         page.close()
@@ -2011,6 +2060,44 @@ def file_reports(case):
     return reports
 
 
+def test_file_list_separates_excluded_and_ambiguous_sources_from_billed_results(browser, dist):
+    page = host_page(browser, 760)
+    try:
+        case = Host(page, dist)
+        file_reports(case)
+        extra = {"name": "补充证明.pdf", "field_name": "证明附件", "purpose": "检验证明", "reference": False}
+        repeated = {"name": "原件.xlsx", "field_name": "过程控制", "reference": False, "purpose": "控制计划", "in_round": None}
+        entries = case.summary["materials"]["entries"]
+        entries.extend([dict(extra, in_round=False), repeated, repeated])
+        case.summary["materials"]["count"] = 5
+        case.summary.update(audited_count=3, charged_points=1500, audit_points=2500)
+        case.summary["file_counts"].update(pending=1)
+        case.open("tab")
+        card = control(page)
+        summary = audit_summary(card)
+        expect(summary).to_contain_text("已检查 3 份文件")
+        expect(summary).to_contain_text(re.compile(r"已扣 1,?500 点"))
+        expect(summary).not_to_contain_text(re.compile(r"2,?500|无需整改"))
+        rows = card.get_by_role("region", name="已保存的资料").get_by_role("listitem")
+        excluded = rows.filter(has_text=extra["name"])
+        for value in (extra["purpose"], "未计入本轮"):
+            expect(excluded).to_contain_text(value)
+        expect(excluded.get_by_role("button")).to_have_count(0)
+        ambiguous = rows.filter(has_text=repeated["name"])
+        expect(ambiguous).to_have_count(2)
+        expect(ambiguous.get_by_role("button")).to_have_count(0)
+        for row in ambiguous.all():
+            expect(row).to_contain_text(repeated["purpose"])
+            expect(row).to_contain_text("无法逐份对应本轮结果")
+            expect(row).not_to_contain_text(re.compile("未计入本轮|通过|不符合|待判断"))
+        expect(rows.first.get_by_role("button", name=re.compile("PDF"))).to_be_visible()
+        assert not case.posts
+        case.fits()
+        case.checked()
+    finally:
+        page.close()
+
+
 def test_completed_node_keeps_corrections_in_place_and_opens_the_full_review(browser, dist):
     page = host_page(browser, 800)
     try:
@@ -2019,6 +2106,7 @@ def test_completed_node_keeps_corrections_in_place_and_opens_the_full_review(bro
         case.open("control")
         card = control(page)
         expect(items_box(card)).to_contain_text("孔径 Φ8")
+        expect(audit_summary(card)).not_to_contain_text(re.compile("已扣|未扣"))
         for value in ("待客户裁决 1 项", "技术原因未完成 1 项"):
             expect(audit_summary(card)).to_contain_text(value)
         expect(card.get_by_role("region", name="已保存的资料")).to_have_count(0)

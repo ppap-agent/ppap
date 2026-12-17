@@ -35,6 +35,24 @@ test('a submission shows preparation and audit progress', () => {
   }
 });
 
+test('only a recorded debit is shown, separately from any next submission', () => {
+  const active = summary({
+    round: { ...round, state: 'running' }, can_submit: false,
+    materials: { count: 4, references: 2 }, audited_count: 2, reference_count: 0,
+    charged_points: 1000, audit_points: 2000, estimate: { per_file_seconds: { high: 60 } },
+  });
+  assert.match(view(active).text, /正在审核 2 份.*约 2 分钟.*未使用比对资料.*已扣 1,?000 点/);
+  assert.doesNotMatch(view(active).text, /2,?000|4 份/);
+  const reviewed = { ...active, round, audit_conclusion: '不符合', items_round: 'r' };
+  assert.match(view(reviewed).text, /已检查 2 份.*已扣 1,?000 点/);
+  assert.match(view({ ...reviewed, charged_points: 0 }).text, /未扣点/);
+  for (const change of [{ charged_points: undefined }, { evidence_limited: true }, { voided: { cause: 'materials' } }]) {
+    assert.doesNotMatch(view({ ...reviewed, ...change }).text, /已扣|未扣/);
+  }
+  const retry = view({ ...reviewed, round: { ...round, outcome: 'incomplete' }, can_submit: true });
+  assert.match(retry.text, /送审 2 份.*已扣 1,?000 点.*将审核 4 份.*最多.*2,?000 点/);
+});
+
 test('a blocked submission keeps its reason and quotes the current scope only when retry is available', () => {
   const rejected = summary({
     submission: submission('blocked', { reason: '附件无法打开。' }),
@@ -80,6 +98,26 @@ test('the current round uses frozen counts and distinguishes finding, check and 
   assert.match(view(unsynced).text, /未写入飞书/);
   assert.equal(moving(unsynced), false);
   assert.equal(view({ ...audited, round: { ...round, supplier_items: 0 } }).showItems, true);
+});
+
+test('delivery recovery does not invalidate the audit or ask for another submission', () => {
+  const audited = summary({ round, items_round: 'r', audit_conclusion: '不符合', can_submit: false });
+  for (const writeback of ['recovering', 'partial', 'configuration', 'partial_failed', 'failed']) {
+    const state = { ...audited, writeback };
+    const result = view(state);
+    assert.equal(result.tag?.text, '不符合');
+    assert.equal(result.showItems, true);
+    assert.equal(result.action, null);
+    assert.equal(moving(state), false);
+    if (writeback.startsWith('partial')) assert.match(result.text, /部分.*已写入/);
+    if (['recovering', 'partial'].includes(writeback)) {
+      assert.match(result.text, /自动恢复.*无需.*重新送审/);
+      assert.doesNotMatch(result.text, /管理员/);
+    } else {
+      assert.match(result.text, /管理员/);
+      assert.doesNotMatch(result.text, /自动恢复/);
+    }
+  }
 });
 
 test('replacement and loss of evidence hide the result while preserving applicable recovery', () => {
@@ -195,6 +233,12 @@ test('a finished round with open decisions is distinct from an audit in progress
   const shown = view(audited);
   assert.equal(shown.tag?.text, audited.audit_conclusion);
   assert.match(shown.text, /客户裁决 5 项/);
+  assert.match(shown.text, /无需整改/);
+  for (const change of [
+    { technical_pending: 1, pending: 6 }, { technical_pending: undefined }, { pending: 6 }, { audit_conclusion: '不符合' },
+    { round }, { round: { ...audited.round, supplier_items: null } },
+    { round: { ...audited.round, outcome: 'incomplete' } },
+  ]) assert.doesNotMatch(view({ ...audited, ...change }).text, /无需整改/);
   assert.match(shown.ratings.join(' '), /待判断 3 份/);
   assert.equal(shown.action, null);
   assert.equal(moving(audited), false);
@@ -206,6 +250,10 @@ test('single PDF generation keeps only an entry serving single PDFs active', () 
     materials: { count: 1, entries: [{ report_state: 'pending' }] },
   });
   assert.equal(moving(audited, 'all'), true);
+  for (const in_round of [null, false]) {
+    const ignored = { ...audited, materials: { count: 1, entries: [{ in_round, report_state: 'pending' }] } };
+    assert.equal(moving(ignored, 'all'), false);
+  }
   for (const reports of ['none', 'package']) {
     assert.equal(moving(audited, reports), false);
     assert.doesNotMatch(view(audited, { reports }).text, /生成/);

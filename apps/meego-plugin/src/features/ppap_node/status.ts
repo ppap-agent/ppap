@@ -18,6 +18,8 @@ export type Round = {
 
 export type SavedFile = {
   source_key?: string;
+  /** Omitted for ordinary entries. Null means the round cannot be attributed to an individual copy. */
+  in_round?: boolean | null;
   field_name: string;
   name: string;
   display_name?: string;
@@ -28,6 +30,8 @@ export type SavedFile = {
   report_id?: string;
   report_state?: 'pending' | 'failed' | 'unavailable';
 };
+export const identifiableInRound = (file: SavedFile) => file.in_round !== false && file.in_round !== null;
+
 export type Summary = {
   report_available?: boolean;
   report_pending?: boolean;
@@ -45,10 +49,11 @@ export type Summary = {
   checking_materials?: boolean;
   submission_basis: string;
   audit_points?: number;
+  charged_points?: number | null;
   can_submit: boolean;
   block: { code: string; message: string | null } | null;
   work_item?: { ended: boolean } | null;
-  writeback?: 'done' | 'pending' | 'failed' | null;
+  writeback?: 'done' | 'pending' | 'recovering' | 'partial' | 'configuration' | 'partial_failed' | 'failed' | null;
   estimate?: { per_file_seconds: { low: number; high: number } | null } | null;
   items_round?: string | null;
   voided?: { cause: 'materials' } | null;
@@ -161,7 +166,15 @@ function describe(shown: View, ...phrases: Phrase[]): View {
   return { ...shown, text: text + (shown.charge ?? ''), phrases: phrases.filter(part => part.text.length) };
 }
 
-const syncing = () => line('正在同步审核结果，无需重新提交。', { tone: 'muted', spinning: true });
+const delivery: Record<NonNullable<Summary['writeback']>, string> = {
+  done: '',
+  pending: '正在将结果写入飞书。',
+  recovering: '正在自动恢复写回，无需为此重新送审。',
+  partial: '部分结果已写入飞书，其余正在自动恢复，无需为此重新送审。',
+  configuration: '结果字段已变更，请空间管理员核对字段绑定。',
+  partial_failed: '部分结果已写入飞书，请空间管理员检查其余字段和写入权限。',
+  failed: '结果未写入飞书，请空间管理员检查结果字段和写入权限。',
+};
 const workItemEnded = ({ work_item, block }: Summary) => work_item?.ended || block?.code === 'work_item_ended';
 
 function ratings(counts: Summary['file_counts']) {
@@ -192,50 +205,61 @@ function auditStatus(summary: Summary, reports: Reports): View {
   if (summary.checking_materials && !summary.voided) return quiet('正在核对当前资料。', { spinning: true });
   if (summary.evidence_limited && !summary.voided) return quiet('当前账号无法核对本轮审核所依据的全部资料。', { action: start ?? again });
   if (preparing) return quiet('正在准备审核。', { spinning: true });
+  const paid = summary.charged_points;
+  const compared = reference_count ? `${reference_count} 份仅用于比对` : reference_count === 0 && materials?.references ? '本轮未使用比对资料' : '';
+  const payment = paid == null ? '' : paid === 0 ? '本轮未扣点' : `本轮已扣 ${paid.toLocaleString('zh-CN')} 点`;
+  const receipt = (text: string, extra: Partial<View>, audited = '') =>
+    describe(line('', extra), { text, emphasis: 'note' }, { text: [audited, compared, payment].filter(Boolean), emphasis: 'meta' });
   if (running(summary)) {
     if (filesChanged(summary)) return quiet('资料已变更，上一轮结束后可重新审核。', { spinning: true });
-    const about = duration(summary.estimate, count);
-    return quiet(`正在审核${count ? ` ${count} 份文件` : ''}${about ? `，${about}` : ''}。`, { spinning: true });
+    const active = audited_count ?? count;
+    const about = duration(summary.estimate, active);
+    return receipt(`正在审核${active ? ` ${active} 份文件` : ''}${about ? `，${about}` : ''}。`, { spinning: true, tone: 'muted' });
   }
 
   const changed = filesChanged(summary);
   if (changed && !start && block?.message) return line(block.message, { tone: 'warning' });
   if (changed) return line(start ? '资料已变更，可以发起新审核。' : '资料已变更，之前的审核结果已失效。', { tone: 'warning', action: start });
-  const partial = round?.outcome === 'incomplete' && round.id === summary.items_round;
-  if (round?.state === 'completed' && (partial || (conclusion && round.outcome === 'complete'))) {
-    const tag = !partial && conclusion ? { text: conclusion, color: conclusionColors[conclusion] } : null;
+  const written = writeback ? delivery[writeback] : '';
+  const needsAdmin = writeback === 'failed' || writeback === 'partial_failed' || writeback === 'configuration';
+  const incomplete = round?.outcome === 'incomplete' && round.id === summary.items_round;
+  if (round?.state === 'completed' && (incomplete || (conclusion && round.outcome === 'complete'))) {
+    const tag = !incomplete && conclusion ? { text: conclusion, color: conclusionColors[conclusion] } : null;
     const missing = round.missing_items ?? 0;
     const fixes = (round.supplier_items ?? 0) - missing;
     const { customer_pending: customer, technical_pending: technical } = summary;
     const categorized = customer != null && technical != null;
-    const context = [partial ? '' : `第 ${round.number} 轮`, audited_count == null ? '' : `${partial ? '送审' : '已检查'} ${audited_count} 份文件`,
-      reference_count ? `${reference_count} 份仅用于比对` : ''];
-    const written = writeback === 'pending' ? '正在将结果写入飞书。' : writeback === 'failed' ? '结果未写入飞书，请联系空间管理员。' : '';
-    const report = !partial && reports !== 'none' && summary.report_pending && !summary.report_available ? '正在生成整包报告。' : '';
+    const customerOnly = conclusion === '尚有未确定项' && !incomplete && !summary.file_counts?.incomplete && round.supplier_items === 0 && !missing && customer && technical === 0
+      && (summary.pending == null || summary.pending === customer);
+    const context = [incomplete ? '' : `第 ${round.number} 轮`,
+      audited_count == null ? '' : `${incomplete ? '送审' : '已检查'} ${audited_count} 份文件`, compared, payment];
+    const report = !incomplete && reports !== 'none' && summary.report_pending && !summary.report_available ? '正在生成整包报告。' : '';
     const detailsUnavailable = (fixes > 0 || missing > 0 || !!summary.pending || !!customer || !!technical) && summary.items_round !== round.id;
     const details = detailsUnavailable ? '暂时无法读取审核明细，请刷新。' : '';
     return describe(line('', {
       tag, ratings: ratings(summary.file_counts),
-      spinning: writeback === 'pending', tone: partial || writeback === 'failed' ? 'warning' : 'normal',
+      spinning: writeback === 'pending', tone: incomplete || needsAdmin ? 'warning' : 'normal',
       showItems: summary.items_round === round.id,
-      action: partial ? start : detailsUnavailable ? again : null,
+      action: incomplete ? start : detailsUnavailable ? again : null,
     }),
-    { text: partial ? `第 ${round.number} 轮未审完。暂无整包结论。` : '', emphasis: 'title' },
+    { text: incomplete ? `第 ${round.number} 轮未审完。暂无整包结论。` : '', emphasis: 'title' },
     { text: fixes ? (round.missing_items == null ? `整改意见 ${fixes} 项` : `需修改 ${fixes} 处`) : '', emphasis: 'decision', target: 'fixes' },
     { text: missing ? `需补交 ${missing} 份` : '', emphasis: 'decision', target: 'missing' },
     { text: categorized && customer ? `待客户裁决 ${customer} 项` : '', emphasis: 'decision', target: 'customer' },
+    { text: customerOnly ? '本轮无需整改' : '', emphasis: 'decision' },
     { text: categorized && technical ? `技术原因未完成 ${technical} 项` : '', emphasis: 'decision', target: 'technical' },
     { text: !categorized && summary.pending ? `核对项 ${summary.pending} 项` : '', emphasis: 'decision', target: 'checks' },
     { text: context.filter(Boolean), emphasis: 'meta' },
     { text: written + details + report, emphasis: 'note' });
   }
 
-  if (round?.settled === false && round.state === 'completed') return quiet('正在整理审核结果。', { spinning: true });
+  const submitted = audited_count == null ? '' : `送审 ${audited_count} 份文件`;
+  if (round?.settled === false && round.state === 'completed') return receipt('正在整理审核结果。', { spinning: true, tone: 'muted' }, submitted);
   if (round?.state === 'failed' || round?.outcome === 'incomplete') {
-    return line(`第 ${round.number} 轮未审完。`, { tone: 'warning', action: start });
+    return receipt(`第 ${round.number} 轮未审完。${written}`, { tone: 'warning', action: start }, submitted);
   }
-  if (writeback === 'pending') return syncing();
-  if (writeback === 'failed') return line('结果未写入飞书，请联系空间管理员。', { tone: 'warning' });
+  if (writeback === 'pending') return receipt('正在同步审核结果，无需重新提交。', { spinning: true, tone: 'muted' }, submitted);
+  if (written) return receipt(written, { tone: needsAdmin ? 'warning' : 'muted' }, submitted);
   if (code === 'audit_current') return quiet('当前资料已审核，暂时读不到审核结论。', { action: again });
   if (ended) return quiet('工作项已结束。');
   if (!start && code && code !== 'materials_empty') return quiet(block?.message || '当前无法发起审核。');
@@ -261,8 +285,10 @@ export function view(summary: Summary, { unconfirmed = false, reports = 'package
   if (shown.action && !shown.action.reload) {
     const cost = summary.audit_points;
     const sameScope = shown.showItems && summary.audited_count === summary.materials?.count
-      && (summary.reference_count ?? 0) === (summary.materials?.references ?? 0);
-    const charge = cost == null ? undefined : `${sameScope ? '按本轮范围重审' : '受理时'}最多扣除企业余额 ${cost.toLocaleString('zh-CN')} 点。`;
+      && (summary.reference_count ?? 0) === (summary.materials?.references ?? 0)
+      && !summary.materials?.entries?.some(file => !identifiableInRound(file));
+    const label = sameScope ? '按本轮范围重审' : shown.showItems || summary.charged_points != null ? '重新送审时' : '受理时';
+    const charge = cost == null ? undefined : `${label}最多扣除企业余额 ${cost.toLocaleString('zh-CN')} 点。`;
     return describe({ ...shown, charge }, ...shown.phrases ?? [{ text: shown.text, emphasis: 'note' as const }],
       { text: sameScope ? '' : submissionScope(summary.materials), emphasis: 'scope' });
   }
@@ -276,5 +302,5 @@ export function moving(summary: Summary, reports: Reports = 'package'): boolean 
   if (evidence_limited) return Boolean(voided && summary.block?.code === 'work_item_audit_in_progress');
   return running(summary) || round?.settled === false || writeback === 'pending'
     || (reports !== 'none' && !!summary.report_pending && !summary.report_available)
-    || (reports === 'all' && !!summary.materials?.entries?.some(file => file.report_state === 'pending'));
+    || (reports === 'all' && !!summary.materials?.entries?.some(file => identifiableInRound(file) && file.report_state === 'pending'));
 }

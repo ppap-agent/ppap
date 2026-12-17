@@ -121,7 +121,7 @@ export default function Submit({ at, reports, fullScreen, revision, summary, beh
     && ((summary.pending ?? 0) > 0 || summary.round?.supplier_items !== 0) ? summary.items_round : null;
   const entries = summary.materials?.entries;
   const files = entries?.length && behind !== 'failed' && !(at === 'control' && current)
-    ? { entries, refreshing: !!behind, completed: !!current, results: !behind && !!shown.ratings, download: reports === 'all' ? report : null }
+    ? { entries, refreshing: !!behind, quoting: !!action && !action.reload, results: !behind && !!shown.ratings, download: reports === 'all' ? report : null }
     : undefined;
   const command = button && <>
     {action && shown.charge && <span className="ppap-cost" id={chargeId}>{shown.charge}</span>}

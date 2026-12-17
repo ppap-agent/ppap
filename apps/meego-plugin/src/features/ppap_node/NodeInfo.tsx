@@ -5,7 +5,7 @@ import { toast } from '../../shared/feedback';
 import { onHost, request } from '../../hosted/client';
 import { evidenceUnavailable, lostAccess, refused, say } from '../../shared/ppap';
 import type { Face } from './Frame';
-import type { Round, SavedFile, fileLinks } from './status';
+import { identifiableInRound, type Round, type SavedFile, type fileLinks } from './status';
 
 function FileIcon({ name }: { name: string }) {
   if (/\.pdf$/i.test(name)) return <IconPdf className="ppap-red" />;
@@ -50,14 +50,14 @@ function FileResult({ file, download }: { file: SavedFile; download: Download | 
 export type Files = {
   entries: SavedFile[];
   refreshing: boolean;
-  completed: boolean;
+  quoting: boolean;
   results: boolean;
   download: Download | null;
 };
 
 export type FilePage = number | { source: string; link: string };
 
-export function SavedFiles({ entries, refreshing, completed, results, download, links, page, setPage }: Files & {
+export function SavedFiles({ entries, refreshing, quoting, results, download, links, page, setPage }: Files & {
   links: ReturnType<typeof fileLinks>; page: FilePage; setPage: (page: number) => void;
 }) {
   const list = useRef<HTMLElement>(null);
@@ -97,8 +97,9 @@ export function SavedFiles({ entries, refreshing, completed, results, download, 
     list.current?.scrollIntoView({ block: 'start' });
   }
   const references = entries.filter(file => file.reference).length;
-  const label = references === entries.length ? '仅比对文件' : references ? '送审与比对文件' : '送审文件';
-  const priced = !completed && entries.some(file => file.max_points != null);
+  const differs = entries.some(file => !identifiableInRound(file));
+  const label = differs ? '已保存文件' : references === entries.length ? '仅比对文件' : references ? '送审与比对文件' : '送审文件';
+  const priced = quoting && entries.some(file => file.max_points != null);
   return <section id="ppap-sources" ref={list} tabIndex={-1} className={`ppap-scope-files${results ? ' ppap-results' : ''}`}
     aria-label="已保存的资料" aria-busy={refreshing}>
     {entries.length > PAGE_SIZE && <div className="ppap-file-pages">
@@ -112,15 +113,17 @@ export function SavedFiles({ entries, refreshing, completed, results, download, 
         <span>文件总评</span><span>需处理条款</span>
         {download && <span className="ppap-file-report">单件报告</span>}
       </> : <><span>来源附件栏</span><span>资料用途</span></>}
-      {priced && <span className="ppap-file-limit">用点上限</span>}
+      {priced && <span className="ppap-file-limit">{results ? '重审上限' : '用点上限'}</span>}
     </div>
     <ul aria-label={label}>{entries.slice(start, end).map((file, i) => {
       const { name, display_name, reference, field_name, purpose, max_points, source_key } = file;
-      const targets = source_key && !reference && links.get(source_key);
+      const identifiable = identifiableInRound(file);
+      const targets = identifiable && source_key && !reference && links.get(source_key);
       return <li key={start + i}>
         <div className="ppap-source">
           <div className="ppap-original"><FileIcon name={name} /><div>
             <span>{display_name || name}</span>
+            {!identifiable && <div className="ppap-muted">{file.in_round === false ? '未计入本轮' : '无法逐份对应本轮结果'}</div>}
             {targets && <div className="ppap-file-links">
               {targets.map(({ id, label }) => <a key={id} id={`source-${id}`} href={`#${id}`}>{label}</a>)}
             </div>}
@@ -131,9 +134,9 @@ export function SavedFiles({ entries, refreshing, completed, results, download, 
             {purpose && <span>{purpose}</span>}
           </span>
         </div>
-        {results && <FileResult file={file} download={download} />}
+        {results && identifiable && <FileResult file={file} download={download} />}
         {priced && <span className="ppap-file-limit">
-          <span className="ppap-file-label">上限 </span>{max_points == null ? '待确认' : `${max_points.toLocaleString('zh-CN')} 点`}
+          <span className="ppap-file-label">{results ? '重审上限' : '上限'} </span>{max_points == null ? '待确认' : `${max_points.toLocaleString('zh-CN')} 点`}
         </span>}
       </li>;
     })}</ul>

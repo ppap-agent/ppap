@@ -22,7 +22,7 @@
 
 ## 开发 SOP
 
-先读负责的 Issue、[验收场景](README.md#5-验收)和直接相关的源码与测试。按需查[平台职责](../../docs/adr/0001-meego-constraints-in-native-concepts.md)、[审核决定](../../docs/adr/0003-meego-agent-driven-ppap-flow.md)和[飞书项目接口](../api/README.md#飞书项目)。
+先读负责的 Issue、[审核交付决策](ADR.md)、[验收场景](README.md#5-验收)和直接相关的源码与测试。评审现有设计时，先核对客户接入指南，指出哪项新事实改变了原有取舍。接口见[飞书项目接口](../api/README.md#飞书项目)。
 
 先验证有权使用资料的人能在同一工作项发起一次审核，核对用点、拿到完整结果，在原附件栏换件后重新送审。
 

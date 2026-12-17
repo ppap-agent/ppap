@@ -651,11 +651,16 @@ def round_summary(conn, tenant_id: str, object_ref: str, *, space: Space, visibl
     if row is None:
         return None, {"accepted": None, "opinion": None, "has_sheet": False, "writeback": None, "sources_visible": True, "changed": False}
     round_id = str(row["id"])
-    count, references = conn.execute(
-        """SELECT count(*) FILTER (WHERE role = 'target'), count(*) FILTER (WHERE role = 'reference')
-           FROM product.round_inputs WHERE round_id = %s""",
-        (round_id,),
-    ).fetchone()
+    # Keep unmatched ledger rows too. A partial, aggregate or external charge cannot prove an enterprise debit.
+    rows = conn.execute(
+        """SELECT i.file_version_id::text, i.role, u.ai_item_id, u.consumed_points, u.is_free_trial
+           FROM (SELECT file_version_id, role FROM product.round_inputs WHERE round_id = %(round)s) i
+           FULL JOIN (SELECT file_version_id, ai_item_id, consumed_points, is_free_trial FROM product.usage_events
+                      WHERE round_id = %(round)s AND tenant_id = %(tenant)s) u USING (file_version_id)""",
+        {"round": round_id, "tenant": tenant_id},
+    ).fetchall()
+    inputs = {role: {version for version, kind, *_ in rows if kind == role} for role in ("target", "reference")}
+    reconciled = all((role == "target" and trial and points == audit_usage_points(1)) or (role == "reference" and points is None) for _, role, _, points, trial in rows)
     accepted = kept_materials(conn, round_id, tenant_id=tenant_id, space=space)
     materials = accepted["materials"] if accepted else None
     finished = row["execution"] in {"completed", "failed"}
@@ -671,10 +676,12 @@ def round_summary(conn, tenant_id: str, object_ref: str, *, space: Space, visibl
         "supplier_items": opinion["counts"]["supplier"] if opinion else None,
         "missing_items": opinion.get("missing_items") if opinion else None,
         "settled": finished and (isinstance(opinion, dict) or (result is not None and result["status"] in {"succeeded", "cancelled", "failed"})),
-        "materials": {"count": count, "references": references},
+        "materials": {"count": len(inputs["target"]), "references": len(inputs["reference"])},
     }
     return summary, {
         "accepted": accepted,
+        "inputs": inputs,
+        "charges": [(item, points) for _, role, item, points, _ in rows if role == "target"] if reconciled else [],
         "opinion": opinion,
         "has_sheet": bool(result and result["has_sheet"]),
         "writeback": _writeback_state(result),
@@ -731,8 +738,18 @@ def _writeback_state(job: dict | None) -> str | None:
         return None
     if job["status"] == "succeeded":
         return "done"
-    if job["status"] == "failed" or job["result"].get("state") in {"failed", "waiting_writer"}:
+    result = job["result"]
+    failed = job["status"] == "failed"
+    if failed and result.get("reason") == "writeback_outputs_changed":
+        return "configuration"
+    # Checking the materials alone is not delivery. Count only confirmed output fields.
+    steps = job["payload"].get("steps", {})
+    if any((step := steps.get(role)) and step.get("digest") and step.get("state") in {"written", "unchanged"} for role in ("opinion", "checks")):
+        return "partial_failed" if failed else "partial"
+    if failed:
         return "failed"
+    if result.get("state") in {"waiting_writer", "unknown", "unavailable", "retry", "failed"}:
+        return "recovering"
     return "pending"
 
 
