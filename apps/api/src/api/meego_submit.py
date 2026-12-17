@@ -1,18 +1,8 @@
-"""Prepare each work item's submission as its submitter and charge the enterprise on acceptance.
+"""Prepare a submission under the submitter's rights. Charge only accepted audit targets.
 
-The API process holds the plugin's credentials, so it does this work: as the submitter it reads the attachment fields
-the space bound, imports and checks each file, prepares the work item's task with the space's customer (a later round
-re-audits the previous one), waits for the files to be read, applies the precheck and confirms. The field a file sits
-in says what it is: a file in a field bound to a document type is audited as that type, one in a field only compared
-against goes along as that kind and is neither audited nor charged, and no type is ever inferred. A file to compare
-against that cannot be read or does not pass the file check is left out and the rest goes on. A file to audit that
-cannot be read, or that does not pass the file check, ends the submission with the reason, naming the file: the rest
-is never audited without it. So does the same file put into two fields: nothing says which of them it belongs to.
-What the bound fields held when preparing started is kept with the submission, read or not: the round's conclusion
-speaks for the files of it that were audited.
-
-What it waits for (file checks and reading) is the Worker's; the preparation is taken up again until it can go on.
-Every step is idempotent, so a preparation whose process was lost is simply taken up again.
+Field bindings supply each file's role and type. Unreadable targets or required references block
+acceptance. Optional references can be omitted. Keep all source identities for change and access
+checks even when the audit uses only one copy. Preparation resumes as worker results arrive.
 """
 
 from __future__ import annotations
@@ -116,7 +106,7 @@ def optional_reference(file: Mapping) -> bool:
 
 
 def conflicting_fields(first: Mapping, second: Mapping) -> bool:
-    return first["field_key"] != second["field_key"] and not (optional_reference(first) and optional_reference(second))
+    return first["field_key"] != second["field_key"] and not (first["reference"] and second["reference"])
 
 
 def two_fields_reason(first: Mapping, second: Mapping) -> str:
@@ -226,11 +216,10 @@ class SubmissionPreparer:
             self._end(sid, "materials_empty")
         if problem := unsupported_attachments(customer.key, files):
             self._end(sid, "file_not_auditable", problem)
-        # A file to compare against that could not be fetched stays out for good, so every attempt prepares the same task.
         left_out = set(claimed.get("left_out") or [])
-        # Keep every source in the submission for permission and change checks. Import each attachment just once.
+        # A required use takes precedence when references share an attachment ID or the same bytes.
         by_uid: dict[str, dict] = {}
-        for file in files:
+        for file in sorted(files, key=optional_reference):
             listed_as = by_uid.setdefault(file["uid"], file)
             if conflicting_fields(listed_as, file):
                 self._end(sid, "file_in_two_fields", two_fields_reason(listed_as, file))
@@ -326,11 +315,10 @@ class SubmissionPreparer:
 
         task_id = submissions.part_id(sid, "task")
         with self.store._conn() as conn, conn.transaction():
-            previous = submissions.latest_round(conn, who.tenant_id, object_ref, finished=True, scope=chosen["scope"])
+            previous = submissions.latest_round(conn, who.tenant_id, object_ref, scope=chosen["scope"])
             submissions.close_other_drafts(conn, who.tenant_id, object_ref, task_id)
         body = {"request_id": task_id, "customer_preference": customer.key, "files": rows}
         if previous:
-            # A later round of the work item re-audits the previous one.
             body["predecessor_id"] = str(previous["id"])
         try:
             task = self.store.create_audit_task(who, body, meego_first_target=None if previous else object_ref, meego_first_scope=chosen["scope"], declared_types=declared)

@@ -3,6 +3,7 @@
 from uuid import uuid4
 
 import httpx
+import pytest
 from api.notifications import dispatch_meego_writeback
 from product.store import meego_writebacks
 
@@ -158,25 +159,55 @@ def test_node_results_survive_another_nodes_retry_and_withdraw_only_for_changed_
         assert space.charged() == before
 
 
-def test_late_withdrawal_cannot_clear_a_result_reassigned_to_another_node(auth_store_factory, monkeypatch):
+@pytest.mark.parametrize(("ng", "manual", "expected", "late"), [(0, None, "701", True), (1, None, "702", True), (1, "703", "703", True), (1, "701", "701", False)])
+def test_reassigning_a_conclusion_respects_its_last_delivery_and_manual_edits(auth_store_factory, monkeypatch, ng, manual, expected, late):
     with SplitSpace(auth_store_factory, monkeypatch) as space:
         # The older round will receive the field last. Acceptance order cannot identify its current owner.
-        retained = space.audit("check")
+        retained = space.audit("check", ng=ng)
         space.write_all()
         retired = space.audit("submit")
         space.write_all()
         before = space.charged()
         space.save("submit", None)
-        late = meego_writebacks.claim(space.api, "late")
-        assert late and late["round_id"] == retired and late["phase"] == meego_writebacks.MATERIALS
+        withdrawal = meego_writebacks.claim(space.api, "withdraw")
+        assert withdrawal and withdrawal["round_id"] == retired and withdrawal["phase"] == meego_writebacks.MATERIALS
+        if not late:
+            # A person can put back the same option after PPAP has withdrawn it.
+            meego_writebacks.finish(space.api, withdrawal, space.client.app.state.write_meego_round(withdrawal))
+            assert space.host.values["field_ppap"] is None
 
-        # The same select option now belongs to the other node.
+        # A conflicting option may still belong to the node whose withdrawal is pending.
+        if manual:
+            space.host.values["field_ppap"] = manual
         check = space.settings["check"]
         outputs = {**check["outputs"], "conclusion": output_bindings()["conclusion"]}
         space.save("check", {"customer": check["customer"], "type_fields": check["type_fields"], "outputs": outputs}, confirm=True)
         space.write_all()
-        assert space.host.values["field_ppap_2"] is None and space.host.values["field_ppap"] == "701"
-        meego_writebacks.finish(space.api, late, space.client.app.state.write_meego_round(late))
-        assert space.host.values["field_ppap"] == "701"
-        assert space.read("check")["items_round"] == retained
+        assert space.host.values["field_ppap_2"] is None and space.host.values["field_ppap"] == expected
+        if late:
+            meego_writebacks.finish(space.api, withdrawal, space.client.app.state.write_meego_round(withdrawal))
+            assert space.host.values["field_ppap"] == expected
+        shown = space.read("check")
+        assert shown["items_round"] == retained
+        if not manual:
+            assert shown["writeback"] == "done"
         assert space.charged() == before
+
+
+def test_other_node_waits_for_intake_without_receiving_its_receipt(auth_store_factory, monkeypatch):
+    with SplitSpace(auth_store_factory, monkeypatch) as space:
+        assert space.read("check")["can_submit"]
+        command = {"request_id": str(uuid4()), "expected_basis": space.read("submit")["submission_basis"]}
+        accepted = space.client.post(ITEM + "/submissions", params={"node_id": "submit"}, json=command, headers=space.supplier)
+        assert accepted.status_code == 202
+
+        def assert_waiting():
+            other = space.read("check")
+            assert not other["can_submit"] and other["block"]["code"] == "work_item_audit_in_progress"
+            assert other["submission"] is None and other["round"] is None
+
+        assert_waiting()
+        space.prepare()
+        assert_waiting()
+        space.finish_round(passed=True)
+        assert space.read("check")["can_submit"]

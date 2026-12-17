@@ -54,7 +54,7 @@ REASONS = {
     "meego_evidence_unavailable": "当前账号无法核对这份意见所依据的全部资料。",
     "materials_empty": "要审的栏里还没有文件，请先上传文件。",
     "work_item_ended": "工作项已结束，不能再提交。",
-    "work_item_audit_in_progress": "这个工作项正在审核，请等结果出来后再提交。",
+    "work_item_audit_in_progress": "这个工作项有正在处理的送审，请稍后再提交。",
     "submission_preparing": "上一次提交正在准备，请稍等片刻。",
     "usage_quota_unavailable": "暂时无法核实企业可用点数。本次未受理，未计点。请稍后重新提交。",
     "points_insufficient": "企业的 PPAP 点数不足，这次没有开始审核，请联系空间管理员。",
@@ -118,14 +118,17 @@ def close_other_drafts(conn, tenant_id: str, object_ref: str, task_id: str | Non
     )
 
 
-def in_flight(conn, tenant_id: str, object_ref: str) -> bool:
-    """A round of this work item is still being audited: nothing takes its place until it ends."""
+def in_flight(conn, tenant_id: str, object_ref: str, *, include_preparing: bool = False) -> bool:
+    """The summary also counts intake. Acceptance must not block on its own preparation."""
     return bool(
         conn.execute(
             """SELECT 1 FROM product.audit_rounds r JOIN product.round_writeback_targets w ON w.round_id = r.id
                WHERE r.tenant_id = %s AND w.provider = 'meego' AND w.object_kind = 'work_item' AND w.object_ref = %s
-                 AND r.execution NOT IN ('completed', 'failed') LIMIT 1""",
-            (tenant_id, object_ref),
+                 AND r.execution NOT IN ('completed', 'failed')
+               UNION ALL SELECT 1 FROM product.meego_submissions
+               WHERE %s AND tenant_id = %s AND object_ref = %s AND state = 'preparing'
+               LIMIT 1""",
+            (tenant_id, object_ref, include_preparing, tenant_id, object_ref),
         ).fetchone()
     )
 
@@ -691,7 +694,7 @@ def release(product, claimed: dict, *, done: bool = False, delay: timedelta = ti
 # What a work item shows ---------------------------------------------------------------
 
 
-def latest_round(conn, tenant_id: str, object_ref: str, *, scope: Mapping | None, finished: bool = False) -> dict | None:
+def latest_round(conn, tenant_id: str, object_ref: str, *, scope: Mapping | None) -> dict | None:
     """Select the latest round of this scope; its number still counts all scopes of the work item."""
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
@@ -701,7 +704,6 @@ def latest_round(conn, tenant_id: str, object_ref: str, *, scope: Mapping | None
                      JOIN product.meego_submissions s ON s.round_id = r.id AND s.state = 'accepted'
                 WHERE r.tenant_id = %s AND w.provider = 'meego' AND w.object_kind = 'work_item' AND w.object_ref = %s
                   AND s.contract->'scope' = %s
-                  {"AND r.execution IN ('completed', 'failed')" if finished else ""}
                 ORDER BY r.created_at DESC, r.id DESC LIMIT 1""",
             (tenant_id, object_ref, Jsonb(scope) if scope else None),
         )

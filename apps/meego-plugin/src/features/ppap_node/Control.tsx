@@ -6,7 +6,7 @@ import { onHost, request, supportsDownloads } from '../../hosted/client';
 import { lostAccess, PpapError, refused, say } from '../../shared/ppap';
 import { AuditDetails } from './Items';
 import { Frame, type Face, type Layout } from './Frame';
-import Submit from './Submit';
+import Submit, { type PendingSubmissions } from './Submit';
 import { moving, view, type Summary } from './status';
 import './style.css';
 
@@ -31,6 +31,8 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
   const [screen, setScreen] = useState<Screen>({ kind: 'loading' });
   const [submitting, setSubmitting] = useState(false);
   const node = useRef<string>();
+  // Switching nodes unmounts the form displaying the submission, but does not settle its receipt.
+  const pending = useRef<PendingSubmissions>(new Map());
   const [behind, setBehind] = useState<Face['behind']>(false);
   const shown = useRef(false);
   // Something of the work item was refused to this person: the refusal stays until the control is opened again.
@@ -53,6 +55,10 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
         return;
       }
       if (at === 'tab') node.current = summary.node_id ?? undefined;
+      const previous = pending.current.get(summary.node_id);
+      if (previous && (previous.expected_basis !== summary.submission_basis || previous.request_id === summary.submission?.request_id)) {
+        pending.current.delete(summary.node_id);
+      }
       shown.current = true;
       setBehind(false);
       // Reread native checks on explicit refresh and on changes to delivery or report visibility.
@@ -135,7 +141,11 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
     }} />;
   if (screen.kind !== 'ready') {
     const retry = screen.kind === 'error' && (screen.retry || !!node.current) &&
-      <Button type="tertiary" block={at === 'mobile'} onClick={reopen}>刷新</Button>;
+      <Button type="tertiary" block={at === 'mobile'} onClick={() => {
+        if (denied.current || !screen.retry) return reopen();
+        setScreen({ kind: 'loading' });
+        void load();
+      }}>刷新</Button>;
     return <>{picker}<Frame at={at} action={at === 'mobile' && retry}>
       <div className="ppap-submit">
         {screen.kind === 'loading' ? <div className="ppap-status" role="status" aria-label="正在读取"><Spin />正在读取审核信息…</div>
@@ -157,5 +167,5 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
     </Frame>;
   }
   return <>{picker}<Submit key={summary.node_id} at={at} reports={reports} revision={revision} summary={summary} behind={behind} reload={load}
-    busy={submitting} setBusy={setSubmitting} fullScreen={fullScreen} patch={patch} onRefused={refuse} /></>;
+    pending={pending.current} busy={submitting} setBusy={setSubmitting} fullScreen={fullScreen} patch={patch} onRefused={refuse} /></>;
 }

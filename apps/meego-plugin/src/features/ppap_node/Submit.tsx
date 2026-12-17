@@ -1,5 +1,6 @@
 import { Button } from '@douyinfe/semi-ui';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useId } from 'react';
+import type { Input } from '../../shared/channel';
 import { toast } from '../../shared/feedback';
 import { request } from '../../hosted/client';
 import { evidenceUnavailable, explain, lostAccess, PpapError, refused, say } from '../../shared/ppap';
@@ -11,13 +12,14 @@ import { REFRESH, view, type Reports, type Submission, type Summary } from './st
 
 type Props = Face & {
   reports: Reports;
+  pending: PendingSubmissions;
   busy: boolean;
   setBusy: (busy: boolean) => void;
   /** Show what a command answered before the summary is read again. */
   patch: (change: (summary: Summary) => Summary) => void;
 };
 type Receipt = { submission: Submission };
-type SubmitCommand = { request_id: string; expected_basis: string };
+export type PendingSubmissions = Map<Summary['node_id'], Input<'submit'>>;
 
 async function readBack(id: string): Promise<Receipt | null> {
   try {
@@ -29,41 +31,28 @@ async function readBack(id: string): Promise<Receipt | null> {
   }
 }
 
-export default function Submit({ at, reports, busy, setBusy, fullScreen, revision, summary, behind, reload, patch, onRefused }: Props) {
-  const [doubt, setDoubt] = useState(false);
-  // Check a missing receipt by its original request id. A newer submission or changed selection supersedes it.
-  const unconfirmed = useRef<{ command: SubmitCommand; before: string | null } | null>(null);
-  useEffect(() => {
-    const pending = unconfirmed.current;
-    if (!pending) return;
-    const latest = summary.submission?.request_id ?? null;
-    if ((latest && latest !== pending.before) || pending.command.expected_basis !== summary.submission_basis) {
-      unconfirmed.current = null;
-      setDoubt(false);
-    }
-  }, [summary]);
-
+export default function Submit({ at, reports, pending, busy, setBusy, fullScreen, revision, summary, behind, reload, patch, onRefused }: Props) {
+  const node = summary.node_id;
+  const again = pending.get(node);
+  const doubt = !!again && !busy;
   const shown = view(summary, { unconfirmed: doubt, reports });
 
   async function submit() {
-    if (busy || (unconfirmed.current && !doubt)) return;
-    const again = unconfirmed.current;
-    const command: SubmitCommand = again?.command ?? {
+    if (busy || pending.get(node) !== again) return;
+    const command = again ?? {
       request_id: crypto.randomUUID(),
       expected_basis: summary.submission_basis,
     };
     const id = command.request_id;
-    const pending = again ?? { command, before: summary.submission?.request_id ?? null };
-    unconfirmed.current = pending;
+    pending.set(node, command);
     // Still this request's to settle: a summary read meanwhile did not already show what became of it.
-    const open = () => unconfirmed.current?.command.request_id === id;
+    const open = () => pending.get(node) === command;
     setBusy(true);
     try {
       let receipt = again ? await readBack(id) : null;
       if (!receipt) {
         if (!summary.can_submit || !command.expected_basis || command.expected_basis !== summary.submission_basis || !open()) {
-          unconfirmed.current = null;
-          setDoubt(false);
+          pending.delete(node);
           return;
         }
         try {
@@ -71,7 +60,7 @@ export default function Submit({ at, reports, busy, setBusy, fullScreen, revisio
           if (!receipt.submission) throw new Error('Missing audit submission receipt');
         } catch (error) {
           if (refused(error)) {
-            unconfirmed.current = null;
+            pending.delete(node);
             throw error;
           }
           receipt = await readBack(id);
@@ -80,28 +69,21 @@ export default function Submit({ at, reports, busy, setBusy, fullScreen, revisio
             // sentence (Feishu Project could not be read just now, say) is what the person needs.
             const said = explain(error);
             if (said) {
-              if (open()) unconfirmed.current = null;
-              setDoubt(false);
+              pending.delete(node);
               toast('error', said);
-            } else if (open()) setDoubt(true);
+            }
             return;
           }
         }
       }
-      unconfirmed.current = null;
-      setDoubt(false);
+      pending.delete(node);
       const known = receipt.submission;
       if (known.state === 'blocked') toast('error', known.reason || '这次审核未开始。');
       else toast('success', '已收到本次提交');
-      patch(previous => previous.submission_basis === command.expected_basis && (previous.submission?.request_id ?? null) === pending.before
-        ? { ...previous, submission: known } : previous);
+      patch(previous => previous.submission_basis === command.expected_basis ? { ...previous, submission: known } : previous);
     } catch (error) {
       if (lostAccess(error)) onRefused(say(error), evidenceUnavailable(error));
-      else if (open()) setDoubt(true);
-      else if (refused(error)) {
-        setDoubt(false);
-        toast('error', say(error));
-      }
+      else if (!open() && refused(error)) toast('error', say(error));
     } finally {
       setBusy(false);
       void reload();

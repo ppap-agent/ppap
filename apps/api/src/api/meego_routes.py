@@ -392,7 +392,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             submission = submissions.latest(conn, seen.space, ref, visible, scope=scope)
             latest, facts = submissions.round_summary(conn, tenant, ref, space=seen.space, visible=visible, basis=basis, scope=scope)
             accepted = facts["accepted"]
-            running = in_flight(conn, tenant, ref)
+            preparing = (submission or {}).get("state") == "preparing"
+            busy = preparing or in_flight(conn, tenant, ref, include_preparing=True)
             same = (accepted or {}).get("round_id") == (latest or {}).get("id")
             limited = not same or not facts["sources_visible"]
             voided = bool(same and accepted and accepted["voided"])
@@ -419,9 +420,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 (not listed["bound_field_keys"], "no_bound_fields"),
                 (bool(listed.get("missing_reference")), "missing_reference"),
                 (not count, "materials_empty"),
-                (running, "work_item_audit_in_progress"),
+                (busy, "submission_preparing" if preparing else "work_item_audit_in_progress"),
                 (current, "audit_current"),
-                ((submission or {}).get("state") == "preparing", "submission_preparing"),
             ]
             code = next((name for active, name in reasons if active), None)
             specific = {"unsupported_attachment_format": format_problem, "missing_reference": listed.get("missing_reference")}
@@ -469,7 +469,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 charges = facts["charges"]
                 if charges and {item for item, _ in charges} == {store.settings.feishu_ai_item_id.strip()}:
                     result["charged_points"] = sum(points for _, points in charges)
-            if running or (submission or {}).get("state") == "preparing":
+            if busy:
                 estimate = audit_duration_estimate(conn, tenant)
                 if estimate and estimate["per_file_seconds"]:
                     result["estimate"] = estimate
@@ -868,7 +868,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
         def baseline(current: str | None) -> str | None:
             if steps.delivery:
-                return None
+                if current is None:
+                    return None
+                with store._conn() as conn:
+                    return meego_writebacks.rebind_baseline(conn, job["round_id"], steps.outputs["conclusion"]["field_key"])
             if opened.get("steps", {}).get("clear", {}).get("state") in {"written", "unchanged"}:
                 return None
             if "before" in opened:

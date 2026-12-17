@@ -421,10 +421,12 @@ def delivery_lock(store, round_id: str):
         yield row
 
 
-def _owns_conclusion(conn, round_id: str, key: str) -> bool:
-    """A select option has no round number. Only its last actual recipient may clear it."""
-    row = conn.execute(
-        """SELECT s.round_id::text FROM product.meego_submissions original
+def _last_conclusion(conn, round_id: str, key: str) -> tuple[str, str] | None:
+    """A select option has no round number. Its most recent delivery identifies the round and option."""
+    return conn.execute(
+        """SELECT s.round_id::text, COALESCE(j.payload #> '{delivery,outputs,conclusion,options}', s.contract #> '{outputs,conclusion,options}')
+                                      ->> (j.payload #>> '{opinion,conclusion}')
+           FROM product.meego_submissions original
            JOIN product.meego_submissions s ON s.object_ref = original.object_ref AND s.meego_tenant_key = original.meego_tenant_key
            JOIN engine.jobs j ON j.tenant_id = s.tenant_id AND j.payload->>'object_ref' = s.object_ref AND j.payload->>'round_id' = s.round_id::text
            WHERE original.round_id = %s AND s.state = 'accepted' AND j.kind = 'meego_writeback' AND j.payload->>'phase' = 'result'
@@ -433,7 +435,17 @@ def _owns_conclusion(conn, round_id: str, key: str) -> bool:
            ORDER BY COALESCE((j.payload #>> '{steps,conclusion,delivered_at}')::timestamptz, s.created_at) DESC LIMIT 1""",
         (round_id, key),
     ).fetchone()
-    return row is not None and row[0] == round_id
+
+
+def rebind_baseline(conn, round_id: str, key: str) -> str | None:
+    """A reassigned field may still hold another node's result while its withdrawal waits."""
+    prior = _last_conclusion(conn, round_id, key)
+    if not prior or prior[0] == round_id:
+        return None
+    withdrawal = jobs_of(conn, prior[0], phases=(MATERIALS,))[MATERIALS]
+    if withdrawal and ("cleared" in withdrawal["payload"] or "clear_conclusion" in withdrawal["payload"].get("steps", {})):
+        return None
+    return prior[1]
 
 
 def delivered(conn, round_id: str, outputs: dict) -> dict:
@@ -447,8 +459,10 @@ def delivered(conn, round_id: str, outputs: dict) -> dict:
         for role in ("opinion", "checks"):
             if steps.get(role, {}).get("digest"):
                 delivered[role] = steps[role]
-        if phase == RESULT and steps.get("conclusion", {}).get("state") in {"written", "unchanged"} and _owns_conclusion(conn, round_id, outputs["conclusion"]["field_key"]):
-            delivered["conclusion"] = outputs["conclusion"]["options"].get(payload["opinion"]["conclusion"])
+        if phase == RESULT and steps.get("conclusion", {}).get("state") in {"written", "unchanged"}:
+            owner = _last_conclusion(conn, round_id, outputs["conclusion"]["field_key"])
+            if owner and owner[0] == round_id:
+                delivered["conclusion"] = owner[1]
     return delivered
 
 

@@ -2563,13 +2563,19 @@ def test_only_unsupported_targets_block_the_entire_submission_before_import(auth
 
 
 @pytest.mark.parametrize("same_uid", [False, True])
-def test_two_reference_fields_freeze_duplicate_content_once_without_charging_for_it(auth_store_factory, monkeypatch, same_uid):
-    with FormSpace(auth_store_factory, monkeypatch) as space:
+@pytest.mark.parametrize(("target", "reference"), [(CONTROL_PLAN, "图纸"), ("E09", "T17")])
+def test_two_reference_fields_freeze_duplicate_content_once_without_charging_for_it(auth_store_factory, monkeypatch, same_uid, target, reference):
+    from product.store.suites import SuiteStore
+
+    class ComparisonSpace(FormSpace):
+        SUITES = ("UAES:U08", "UAES:U15", "UAES:U17")
+
+    with ComparisonSpace(auth_store_factory, monkeypatch) as space:
         space.configure(
             [
-                {"field_key": "field_files", "type_code": CONTROL_PLAN, "reference": False},
+                {"field_key": "field_files", "type_code": target, "reference": False},
                 {"field_key": "field_drawing", "type_code": "图纸", "reference": True},
-                {"field_key": "field_other", "type_code": "图纸", "reference": True},
+                {"field_key": "field_other", "type_code": reference, "reference": True},
             ]
         )
         drawing = space.host.attachments["field_drawing"][0]
@@ -2584,7 +2590,9 @@ def test_two_reference_fields_freeze_duplicate_content_once_without_charging_for
         space.write_all()
         rid = space.finish_round(passed=True)
         space.write_all()
-        assert sorted(row["role"] for row in space.api.get_round(rid)["inputs"]) == ["reference", "target"]
+        frozen = SuiteStore(space.seed.settings, space.seed.objects, role="worker").read_snapshot(rid, space.tenant_id)
+        assert [row.document_type for row in frozen.inputs if row.role == "reference"] == [reference]
+        assert len(frozen.targets) == 1
         result = space.summary()
         assert result["audit_conclusion"] == "符合" and result["reference_count"] == 1
         assert result["charged_points"] == 500 and result["materials"]["references"] == 2
@@ -2598,6 +2606,12 @@ def test_two_reference_fields_freeze_duplicate_content_once_without_charging_for
         hidden = space.summary()
         assert hidden["evidence_limited"] and "charged_points" not in hidden
         assert all("in_round" not in entry for entry in hidden["materials"]["entries"])
+        del space.host.hidden[space.supplier_key]
+        # The old bytes remain in the drawing field. A new counterpart still changes the basis.
+        space.host.attachments["field_other"] = [{**duplicate, "uid": "replacement"}]
+        assert space.client.post(EVENTS, json=materials_event("new-reference", field="field_other")).status_code == 200
+        space.write_all()
+        assert space.host.values["field_ppap"] is None and space.charged() == (rounds, usage)
 
 
 def test_a_file_to_audit_that_cannot_be_read_or_sits_in_two_fields_ends_the_submission_naming_it(auth_store_factory, monkeypatch):
