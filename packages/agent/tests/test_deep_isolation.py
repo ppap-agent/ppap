@@ -60,7 +60,6 @@ class GatewayGrantTests(unittest.TestCase):
                 mode = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["input"]
                 dispatched.append(mode)
                 received_ids.append(self.headers.get("X-Client-Request-Id", ""))
-                clock[0] = 102.0
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Transfer-Encoding", "chunked")
@@ -89,8 +88,20 @@ class GatewayGrantTests(unittest.TestCase):
         serving = threading.Thread(target=provider.serve_forever, daemon=True)
         serving.start()
 
+        # The provider can read the entire request before the sender returns from
+        # request(). Advance each phase on the gateway thread at its own I/O boundary.
+        class TimedConnection(http.client.HTTPConnection):
+            def request(self, *args, **kwargs) -> None:
+                super().request(*args, **kwargs)
+                clock[0] += 0.5
+
+            def getresponse(self) -> http.client.HTTPResponse:
+                response = super().getresponse()
+                clock[0] += 1.5
+                return response
+
         def upstream(*_args, **_kwargs):
-            return http.client.HTTPConnection("127.0.0.1", provider.server_address[1], timeout=2)
+            return TimedConnection("127.0.0.1", provider.server_address[1], timeout=2)
 
         modes = ["complete", "before_chunk", "before_usage", "after_usage", "missing_usage"]
         try:
@@ -186,8 +197,8 @@ class GatewayGrantTests(unittest.TestCase):
                                         "prepare_ms": 0,
                                         "connect_ms": 0,
                                         "dispatch_ms": 0,
-                                        "write_ms": 0,
-                                        "wait_headers_ms": 2_000,
+                                        "write_ms": 500,
+                                        "wait_headers_ms": 1_500,
                                         "wait_body_ms": 3_000 if expected else 29_000,
                                         **({"read_ms": 26_000} if expected else {}),
                                         "headers_ms": 2_000,
