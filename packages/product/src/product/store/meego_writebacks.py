@@ -20,12 +20,13 @@ KIND = "meego_writeback"
 OPEN = "open"
 RESULT = "result"
 MATERIALS = "materials"
-PHASES = (OPEN, RESULT, MATERIALS)
+REPORT = "report"
+PHASES = (OPEN, RESULT, MATERIALS, REPORT)
 # Retry missing write access as well as transient failures, even when no plugin page is open.
 LONGEST_WAIT = timedelta(hours=1)
 MAX_WRITERS = 8
 _TARGET = "w.provider = 'meego' AND w.object_kind = 'work_item'"
-_KNOWN_PHASE = f"payload->>'phase' IN ('{OPEN}', '{RESULT}', '{MATERIALS}')"
+_KNOWN_PHASE = f"payload->>'phase' IN ('{OPEN}', '{RESULT}', '{MATERIALS}', '{REPORT}')"
 
 
 def work_item_rounds(tenant: str, meego_tenant: str, object_ref: str) -> str:
@@ -52,6 +53,34 @@ def _insert(conn, tenant_id: str, round_id: str, object_ref: str, phase: str) ->
 def queue_open(conn, tenant_id: str, round_id: str, object_ref: str) -> None:
     """In the transaction that accepts a submission's round: say on the work item that the round is under way."""
     _insert(conn, tenant_id, round_id, object_ref, OPEN)
+    # A new round can precede its predecessor's change notification. Retire only that installation's receipts.
+    for (prior,) in conn.execute(
+        """SELECT p.round_id FROM engine.jobs j JOIN product.meego_submissions p ON p.tenant_id=j.tenant_id AND p.round_id::text=j.payload->>'round_id'
+           JOIN product.meego_submissions s
+             ON (p.tenant_id,p.plugin_id,p.meego_tenant_key,p.object_ref) = (s.tenant_id,s.plugin_id,s.meego_tenant_key,s.object_ref)
+           WHERE s.round_id = %s AND p.round_id <> s.round_id AND p.state = 'accepted'
+             AND j.tenant_id=%s AND j.kind=%s AND j.payload->>'object_ref'=%s AND j.payload->>'phase'=%s AND j.payload->>'attachment' IS NOT NULL""",
+        (round_id, tenant_id, KIND, object_ref, REPORT),
+    ).fetchall():
+        wake_report(conn, str(prior), withdraw=True)
+
+
+def wake_report(conn, round_id: str, *, withdraw: bool = False) -> None:
+    """Reconcile the PDF separately from the result. Preserve an in-flight writer's receipt."""
+    conn.execute(
+        """UPDATE engine.jobs SET
+               status = CASE WHEN status = 'leased' THEN status ELSE 'queued' END,
+               lease_until = CASE WHEN status = 'leased' THEN lease_until END,
+               payload = payload || CASE WHEN status = 'leased' THEN '{"again":true}'::jsonb ELSE '{}'::jsonb END,
+               updated_at = now()
+           WHERE id = %s AND kind = %s AND (NOT %s OR payload->>'attachment' IS NOT NULL)""",
+        (job_id(round_id, REPORT), KIND, withdraw),
+    )
+
+
+def queue_report(conn, job: dict) -> None:
+    _insert(conn, job["tenant_id"], job["round_id"], job["object_ref"], REPORT)
+    wake_report(conn, job["round_id"])
 
 
 def queue_void(conn, tenant_id: str, round_id: str, *, asked: str | None = None) -> None:
@@ -83,6 +112,7 @@ def queue_void(conn, tenant_id: str, round_id: str, *, asked: str | None = None)
     if taken is None:
         # Being carried out now. ON CONFLICT locked its row until this transaction ends, so it cannot end unmarked.
         conn.execute(f"""UPDATE engine.jobs SET payload = payload || %s WHERE id = %s AND kind = '{KIND}'""", (Jsonb({"again": True, **({"asked": asked} if asked else {})}), job))
+    wake_report(conn, round_id, withdraw=True)
 
 
 def _event_rounds(store, plugin_id: str, event_key: str, space, work_item_ids: list[str], only: str, params: tuple = ()) -> int:
@@ -186,7 +216,7 @@ def claim(store, worker_ident: str) -> dict | None:
         )
         row = conn.execute(
             f"""SELECT id, tenant_id, payload, attempt FROM engine.jobs WHERE kind = '{KIND}' AND {_KNOWN_PHASE} AND status IN ('queued', 'leased')
-               AND (lease_until IS NULL OR lease_until < now()) ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1""",
+               AND (lease_until IS NULL OR lease_until < now()) ORDER BY (payload->>'phase' = '{REPORT}'), created_at, id FOR UPDATE SKIP LOCKED LIMIT 1""",
         ).fetchone()
         if row is None:
             return None
@@ -265,10 +295,10 @@ def record_admin(store, space, user_id: str, user_key: str) -> None:
             f"""UPDATE engine.jobs j SET status='queued', lease_until=NULL, updated_at=now()
                 FROM product.meego_submissions s JOIN product.audit_rounds r ON r.id=s.round_id
                 WHERE j.tenant_id=s.tenant_id AND j.kind='{KIND}' AND s.state='accepted'
-                  AND j.payload->>'round_id'=s.round_id::text AND j.payload->>'phase' IN ('{OPEN}', '{RESULT}', '{MATERIALS}')
+                  AND j.payload->>'round_id'=s.round_id::text AND j.payload->>'phase' IN ('{OPEN}', '{RESULT}', '{MATERIALS}', '{REPORT}')
                   AND s.tenant_id=%s AND s.plugin_id=%s AND s.meego_tenant_key=%s AND split_part(s.object_ref,'/',1)=%s
                   AND ((j.status='queued' AND j.result->>'state'='waiting_writer' AND j.lease_until IS NOT NULL)
-                    OR (j.status='failed' AND NOT {_superseded("j", "r")}))""",
+                    OR (j.status='failed' AND (j.payload->>'attachment' IS NOT NULL OR NOT {_superseded("j", "r")})))""",
             space.key,
         )
 

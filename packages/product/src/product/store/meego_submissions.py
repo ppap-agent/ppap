@@ -37,7 +37,6 @@ from product.store.meego_writebacks import (
 )
 
 KIND = "meego_submission"
-OUTPUT_KEYS = ("conclusion", "opinion", "checks", "feedback")
 # Only time spent on preparation consumes its budget. Registration still uses the original submission time.
 PREPARATION_LIMIT = timedelta(hours=6)
 PREPARATION_LEASE = timedelta(minutes=10)
@@ -219,7 +218,7 @@ def _space_settings(conn, space: Space, type_key: str, template_id: str = "") ->
         "customer": cfg["customer"],
         "scope": _scope(template_id, cfg["node_id"]),
         "revision": cfg["revision"],
-        "outputs": {key: cfg["outputs"][key] for key in OUTPUT_KEYS},
+        "outputs": cfg["outputs"],
         "type_fields": _ordered(cfg["customer"], [row for row in rows if row["field_key"] is not None]),
     }
 
@@ -245,8 +244,8 @@ def _identifier(value: object) -> bool:
     return isinstance(value, str) and 0 < len(value) <= 200 and value.strip() == value and chr(0) not in value
 
 
-def _check_outputs(outputs: object, fields: Sequence[Mapping], sources: set[str]) -> None:
-    if not isinstance(outputs, dict) or set(outputs) != set(OUTPUT_KEYS):
+def _check_outputs(outputs: object, fields: Sequence[Mapping], sources: set[str], audited: set[str]) -> None:
+    if not isinstance(outputs, dict) or outputs.keys() - {"report"} != {"conclusion", "opinion", "checks", "feedback"}:
         raise SettingsRefused("invalid_space_settings", _INVALID)
     conclusion, feedback = outputs["conclusion"], outputs["feedback"]
     if not isinstance(conclusion, dict) or set(conclusion) != {"field_key", "options"} or not isinstance(feedback, dict):
@@ -254,7 +253,7 @@ def _check_outputs(outputs: object, fields: Sequence[Mapping], sources: set[str]
     options = conclusion["options"]
     if not isinstance(options, dict) or set(options) != {"PASS", "NG", "UNKNOWN"} or not all(_identifier(v) for v in options.values()):
         raise SettingsRefused("invalid_space_settings", "请为每种审核结论选择对应的选项。")
-    if feedback.keys() - sources:
+    if feedback.keys() - audited:
         raise SettingsRefused("invalid_feedback_source", "只能给已绑定的送审栏配置整改意见。")
     text = [outputs["opinion"], outputs["checks"], *feedback.values()]
     destinations = [conclusion["field_key"], *text]
@@ -263,6 +262,12 @@ def _check_outputs(outputs: object, fields: Sequence[Mapping], sources: set[str]
     if len(set(destinations)) != len(destinations):
         raise SettingsRefused("field_bound_twice", "每个结果字段只能对应一种用途。")
     available = {field["field_key"]: field for field in fields}
+    if "report" in outputs:
+        report = outputs["report"]
+        if not _identifier(report) or available.get(report, {}).get("type") != "multi_file":
+            raise SettingsRefused("invalid_output_field", "请为整包报告选择可用的附件栏。")
+        if report in sources:
+            raise SettingsRefused("field_bound_twice", "整包报告不能写入送审或比对资料栏。")
     choice = available.get(conclusion["field_key"], {})
     if choice.get("type") != "select" or any(available.get(key, {}).get("type") != "multi_text" for key in text):
         raise SettingsRefused("invalid_output_field", "结果字段已停用、已删除或类型不符，请重新选择。")
@@ -300,7 +305,7 @@ def _checked_settings(settings: object, catalog: Sequence[Mapping], output_catal
             audited[code] = key
     if not audited:
         raise SettingsRefused("invalid_space_settings", "请至少选择一个送审栏。")
-    _check_outputs(settings["outputs"], output_catalog, set(audited.values()))
+    _check_outputs(settings["outputs"], output_catalog, sources, set(audited.values()))
     return customer.id, rows, settings["outputs"]
 
 
@@ -392,7 +397,11 @@ def read_current(product, space: Space, item: WorkItemRef, client: MeegoClient, 
     chosen = space_settings(product, space, kind, template) if scopes else None
     if chosen is None:
         return None, {"name": "", "files": [], "visible_sources": set(), "bound_field_keys": [], "watch_field_keys": [], "others": [], "ended": False, "audit_fields_available": False}
-    return chosen, read_bound(client, user_key, item, chosen, row=row)
+    listed = read_bound(client, user_key, item, chosen, row=row)
+    if report := chosen["outputs"].get("report"):
+        listed["others"] = [field for field in listed["others"] if field["field_key"] != report]
+        listed["watch_field_keys"] = [key for key in listed["watch_field_keys"] if key != report]
+    return chosen, listed
 
 
 def read_bound(client: MeegoClient, user_key: str, item: WorkItemRef, chosen: dict, *, row: dict | None = None) -> dict:

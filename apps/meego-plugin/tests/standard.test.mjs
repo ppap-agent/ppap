@@ -15,6 +15,7 @@ const plan = {
   output_catalog: [
     { ...field('quality', 'select'), options: ['ok', 'bad', 'manual'].map(option) },
     ...['feedback', 'review', 'issues'].map(key => field(key, 'multi_text')),
+    ...['cp', 'file', 'report'].map(key => field(key, 'multi_file')),
   ],
 };
 const outputs = {
@@ -50,6 +51,15 @@ test('writeback needs separate compatible destinations and three distinct option
     { conclusion: { ...outputs.conclusion, options: { ...outputs.conclusion.options, UNKNOWN: 'bad' } } },
     { conclusion: { ...outputs.conclusion, options: { ...outputs.conclusion.options, PASS: 'stale' } } },
   ]) assert.ok(problem(plan, { ...uaes, outputs: { ...outputs, ...change } }));
+});
+
+test('a report can use a dedicated attachment outside the input node but cannot become an audit or comparison input', () => {
+  const withReport = report => ({ ...uaes, outputs: { ...outputs, report } });
+  const next = withReport('report');
+  assert.equal(problem(plan, next), '');
+  assert.ok(sameInputs(uaes, next));
+  assert.ok(!same(uaes, next));
+  for (const key of ['cp', 'file', 'review', 'missing']) assert.ok(problem(plan, withReport(key)));
 });
 
 test('a read-back must match the complete binding, including node and option identity', () => {

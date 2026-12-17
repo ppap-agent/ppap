@@ -1,9 +1,10 @@
 import httpx
 import pytest
 from product.meego import MeegoClient
-from product.meego_configuration import MeegoConfiguration, catalog
+from product.meego_configuration import MeegoConfiguration, catalog, output_catalog
 from product.meego_fields import active_options
 from product.settings import Settings
+from product.store import meego_submissions as submissions
 
 
 @pytest.mark.parametrize("change", ["disable", "ambiguous", "id-collision", "no-id", "unknown-enabled", "none"])
@@ -50,6 +51,7 @@ def test_only_active_native_attachments_are_eligible_regardless_of_title_or_alia
         {"field_key": "four", "field_type_key": "multi_file", "is_obsoleted": True},
     ]
     assert {field["field_key"] for field in catalog(fields)} == {"one", "two"}
+    assert {field["field_key"] for field in output_catalog(fields) if field["type"] == "multi_file"} == {"one", "two"}
 
 
 def test_the_selected_node_bounds_inputs_not_outputs_and_missing_nodes_never_widen_the_scope():
@@ -83,10 +85,34 @@ def test_the_selected_node_bounds_inputs_not_outputs_and_missing_nodes_never_wid
     assert configuration.prepare("story", scope=partial)["catalog"] == []
     result = configuration.prepare("story", scope={**partial, "node_id": "state_1"})
     assert [f["field_key"] for f in result["catalog"]] == ["field_plan"]
-    assert {f["field_key"] for f in result["output_catalog"]} == {"field_conclusion", "field_opinion", "field_checks"}
+    assert {f["field_key"] for f in result["output_catalog"]} == {f["field_key"] for f in definitions}
     assert configuration.prepare("story", scope={**partial, "node_id": "state_3"})["catalog"] == []
     with pytest.raises(ValueError, match="invalid_scope"):
         configuration.prepare("story", scope={**partial, "node_id": "unknown"})
+
+
+def test_report_requires_a_dedicated_attachment_and_does_not_change_the_audit_inputs():
+    fields = [*form_fields(), *attachments({"field_report": "整包报告"})]
+    inputs = [{"field_key": "field_plan", "type_code": "T11", "reference": False}, {"field_key": "field_drawing", "type_code": "图纸", "reference": True}]
+    outputs = {
+        "conclusion": {"field_key": "field_conclusion", "options": {"PASS": "opt_0", "NG": "opt_1", "UNKNOWN": "opt_2"}},
+        "opinion": "field_opinion",
+        "checks": "field_checks",
+        "feedback": {},
+    }
+
+    def checked(**extra):
+        settings = {"customer": "uaes", "type_fields": inputs, "outputs": {**outputs, **extra}}
+        return submissions._checked_settings(settings, catalog(fields), output_catalog(fields))
+
+    assert checked() == ("uaes", inputs, outputs)
+    assert checked(report="field_report") == ("uaes", inputs, {**outputs, "report": "field_report"})
+    for key in ("field_plan", "field_drawing"):
+        with pytest.raises(submissions.SettingsRefused, match="field_bound_twice"):
+            checked(report=key)
+    for key in ("field_opinion", "missing", "", None):
+        with pytest.raises(submissions.SettingsRefused, match="invalid_output_field"):
+            checked(report=key)
 
 
 def test_installation_access_requires_both_provider_records(monkeypatch):

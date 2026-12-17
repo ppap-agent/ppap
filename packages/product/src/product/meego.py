@@ -25,8 +25,9 @@ from product.logs import emit
 from product.settings import MeegoConfigurationInstallation, Settings
 
 TIMEOUT = httpx.Timeout(20.0)
-DOWNLOAD_TIMEOUT = httpx.Timeout(60.0, connect=20.0)
+FILE_TIMEOUT = httpx.Timeout(60.0, connect=20.0)
 MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 
 
 # Feishu Project's own answers that this person may not do this: /b/helpcenter/1p8d7djs/5aueo3jr (10301 the operator has
@@ -301,16 +302,19 @@ class MeegoClient:
             raise MeegoError("meego_auth_failed")
         return {"X-Plugin-Token": self.plugin_token(), "X-User-Key": user_key, "x-auth-mode": "1"}
 
-    def _post(self, path: str, body: dict, user_key: str, stage: str) -> dict:
+    def _post(self, path: str, body: dict, user_key: str, stage: str, *, write: bool = False, file: tuple[str, bytes, str] | None = None) -> dict:
         headers = self.person_headers(user_key)
         try:
-            response = self.http.post(self.base + path, json=body, headers=headers, timeout=TIMEOUT)
+            if file is None:
+                response = self.http.post(self.base + path, json=body, headers=headers, timeout=TIMEOUT)
+            else:
+                response = self.http.post(self.base + path, data=body, files={"file": file}, headers=headers, timeout=FILE_TIMEOUT)
         except (httpx.ConnectError, httpx.ConnectTimeout):
             # Never sent: Feishu Project could not be reached, which says nothing about this person's rights.
             raise MeegoError("meego_unavailable") from None
         except httpx.HTTPError:
             raise MeegoError(f"meego_{stage}_failed", unknown=True) from None
-        return self._json(response, stage)
+        return self._json(response, stage, write=write)
 
     def exchange_code(self, code: str, *, allowed_statuses: tuple[str, ...] | None = None) -> MeegoUser:
         """Exchange a host auth code issued to this client's plugin for the person it names."""
@@ -476,11 +480,32 @@ class MeegoClient:
                 return space.allows_type(item.work_item_type_key) and (since is None or (created_at >= since and self.installed(space)))
         return False
 
+    def attachments(self, user_key: str, item: WorkItemRef, field_key: str) -> list[Attachment]:
+        return _attachments(self.field_values(user_key, item, [field_key])[field_key])
+
+    def upload_file(self, user_key: str, item: WorkItemRef, field_key: str, name: str, content: bytes, content_type: str = "application/pdf") -> None:
+        """Append one file. The receipt gives no UID, so the caller must read the field back."""
+        # source: lpm ai docs "添加附件 请求体 file field_key" (47zp0n7n). An empty file can yield a false success.
+        if not field_key.strip() or not name.strip() or not content:
+            raise MeegoError("meego_upload_failed", refusal="request")
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise MeegoError("file_too_large", refusal="request")
+        path = f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/{item.work_item_id}/file/upload"
+        self._post(path, {"field_key": field_key}, user_key, "upload", write=True, file=(name, content, content_type))
+
+    def delete_file(self, user_key: str, item: WorkItemRef, field_key: str, uid: str) -> None:
+        """Remove only the attachment identified by its opaque UID in the specified field."""
+        # source: lpm ai docs "删除附件 uuids 请求示例" (lhvqwtl0).
+        if not field_key.strip() or not isinstance(uid, str) or not uid.strip():
+            raise MeegoError("meego_delete_failed", refusal="request")
+        body = {"project_key": item.project_key, "work_item_id": item.work_item_id, "field_key": field_key, "uuids": [uid]}
+        self._post("/open_api/file/delete", body, user_key, "delete", write=True)
+
     def download(self, user_key: str, item: WorkItemRef, uid: str) -> bytes:
         headers = {**self.person_headers(user_key), "Content-Type": "application/json"}
         url = f"{self.base}/open_api/{item.project_key}/work_item/{item.work_item_type_key}/{item.work_item_id}/file/download"
         try:
-            with self.http.stream("POST", url, json={"uuid": uid}, headers=headers, timeout=DOWNLOAD_TIMEOUT) as response:
+            with self.http.stream("POST", url, json={"uuid": uid}, headers=headers, timeout=FILE_TIMEOUT) as response:
                 if not response.is_success or "json" in response.headers.get("content-type", "").lower():
                     response.read()
                     self._json(response, "download")
@@ -523,7 +548,7 @@ class MeegoClient:
         return str(value) if value not in (None, "") else None
 
     def field_values(self, user_key: str, item: WorkItemRef, field_keys: Sequence[str]) -> dict[str, object]:
-        """What the named fields of this work item hold now, as Feishu Project returns each; None for one that holds nothing."""
+        """A missing field and an explicit null both yield None. Use work_item_row when field visibility matters."""
         payload = self._post(f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/query", {"work_item_ids": [int(item.work_item_id)], "fields": list(field_keys)}, user_key, "work_item")
         row = _item_row(payload, item)
         read = {field.get("field_key"): field.get("field_value") for field in row["fields"] if isinstance(field, dict)}

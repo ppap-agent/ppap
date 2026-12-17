@@ -48,6 +48,7 @@ _TARGETS = {
     "notice": "写入「PPAP 审核意见」",
     "checks": "写入「PPAP 核对项」",
     "checks_notice": "写入「PPAP 核对项」",
+    "report": "更新本轮整包报告",
 }
 
 
@@ -160,6 +161,55 @@ class Steps:
         if len(matches) != 1 or matches[0].get("is_obsoleted") or matches[0]["field_type_key"] != kind:
             raise MeegoError("meego_output_invalid", refusal="request", platform=30009)
         return matches[0]
+
+    def report(self, user_key: str, receipt: dict | None, remember: Callable[[dict | None], None], *, number: int, content: bytes | None) -> dict:
+        """Only a verified upload belongs to us. Save intent before sending: upload has no UID in its response."""
+        key = self.outputs.get("report") if content is not None else None
+        digest = hashlib.sha256(content).hexdigest() if content is not None else None
+
+        def locate(record: dict) -> str | None:
+            files = self.client.attachments(user_key, self.item, record["field"])
+            if uid := record.get("uid"):
+                return uid if any(f["uid"] == uid for f in files) else None
+            matches = [f["uid"] for f in files if f["name"] == record["name"]]
+            if len(matches) != 1:
+                return None
+            body = self.client.download(user_key, self.item, matches[0])
+            return matches[0] if hashlib.sha256(body).hexdigest() == record["sha256"] else None
+
+        if receipt:
+            self._field(user_key, receipt["field"], "multi_file")
+            uid = locate(receipt)
+            if not uid and not receipt.get("uid"):
+                return {"state": "unknown"}
+            if uid and (receipt["field"], receipt["sha256"]) == (key, digest):
+                remember({**receipt, "uid": uid})
+                return {"state": "unchanged"}
+            if uid:
+                known = {**receipt, "uid": uid}
+                remember(known)
+                removed = _settle(lambda: self.client.delete_file(user_key, self.item, known["field"], uid), lambda: not locate(known))
+                if removed == "unknown":
+                    return {"state": "unknown"}
+            remember(None)
+
+        if not key or content is None:
+            return {"state": "withheld"}
+        self._field(user_key, key, "multi_file")
+        # A per-upload suffix distinguishes this intent from manual copies, even of the same PDF.
+        name = f"PPAP-第{number}轮-整包审核报告-{uuid.uuid4().hex[:10]}.pdf"
+        pending = {"field": key, "name": name, "sha256": digest}
+        remember(pending)
+        try:
+            self.client.upload_file(user_key, self.item, key, name, content)
+        except MeegoError as exc:
+            if not exc.unknown:
+                remember(None)
+                raise
+        if not (uploaded := locate(pending)):
+            return {"state": "unknown"}
+        remember({**pending, "uid": uploaded})
+        return {"state": "written"}
 
     def _result_field(self, user_key: str) -> dict:
         return self._field(user_key, self.outputs["conclusion"]["field_key"], "select")

@@ -729,7 +729,12 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if not locked:
                 return {"state": "retry", "reason": "writeback_in_progress"}
             state = meego_writebacks.round_state(store, tenant_id, round_id)
-            if state is None or state["object_ref"] != item.object_ref() or not state["latest"]:
+            if state is None or state["object_ref"] != item.object_ref():
+                return {"state": "not_writable", "reason": "writeback_older_round"}
+            if phase == meego_writebacks.REPORT:
+                with meego_writebacks.delivery_lock(store, round_id) as (voided, delivery):
+                    return sync_report(job, client, item, plan, state, voided, delivery)
+            if not state["latest"]:
                 return {"state": "not_writable", "reason": "writeback_older_round"}
             if phase == meego_writebacks.OPEN and state["finished"]:
                 return {"state": "not_writable", "reason": "round_finished"}
@@ -739,6 +744,62 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 freeze_result(job, plan, state)
             with meego_writebacks.delivery_lock(store, round_id) as (voided, delivery):
                 return deliver(job, client, item, plan, state["number"], voided, delivery)
+
+    def sync_report(job: dict, client: MeegoClient, item: WorkItemRef, plan: dict, state: dict, voided: bool, delivery: dict | None) -> dict:
+        """Generate no new report here. Only publish the same PDF the current round may serve."""
+        tenant, rid = job["tenant_id"], job["round_id"]
+        space = Space(tenant, plan["plugin_id"], plan["meego_tenant_key"], item.project_key)
+        steps = Steps(client, item, rid, job["phase"], plan["contract"], delivery)
+
+        def remember(receipt: dict | None) -> None:
+            meego_writebacks.note(store, job, {"attachment": receipt})
+
+        def sync(user: str) -> dict:
+            def put(content: bytes | None) -> dict:
+                return steps.report(user, job.get("attachment"), remember, number=state["number"], content=content)
+
+            if voided or not state["latest"] or not steps.outputs.get("report"):
+                return put(None)
+
+            def check():
+                settings, listed = submissions.read_current(store, space, item, client, user)
+                read = steps.materials(plan["materials"], settings, listed)
+                if read["changed"]:
+                    with store._conn() as conn, conn.transaction():
+                        submissions.void(conn, rid)
+                        meego_writebacks.queue_void(conn, tenant, rid, asked=read["basis"])
+                return settings, listed, read
+
+            settings, listed, read = check()
+            if read["changed"] or read["paused"]:
+                return put(None)
+            with store._conn() as conn:
+                latest, facts = submissions.round_summary(conn, tenant, item.object_ref(), space=space, visible=listed["visible_sources"], basis=read["basis"])
+                if not latest or latest["id"] != rid or latest["outcome"] != "complete" or facts["accepted"]["voided"]:
+                    return put(None)
+                if not facts["sources_visible"]:
+                    raise MeegoError("meego_evidence_unavailable", refusal="permission")
+                reports = current_reports(conn, Seen(plan["reader"], client, user, item, space, settings, listed), latest, facts)
+            if not reports:
+                raise MeegoError("meego_report_unavailable", refusal="permission")
+            pdf = reports.package
+            if not pdf:
+                return {"state": "pending" if reports.pending else "unavailable"}
+            content = store.audit_report_pdf(plan["reader"], pdf.reference, pdf.artifact_id)[1]
+            result = put(content)
+            if result["state"] == "written":
+                # The attachment event can arrive before the upload response or after the tab is closed.
+                after = check()[2]
+                if after["changed"] or after["paused"]:
+                    return put(None)
+            return result
+
+        receipts: dict = {}
+        result = run([("report", sync)], plan["writers"], receipts, lambda _: None)
+        status = receipts.get("report", {}).get("state")
+        if status in {"pending", "unavailable"}:
+            return {"state": "retry" if status == "pending" else "failed", "reason": "report_" + status}
+        return result
 
     def freeze_result(job: dict, plan: dict, state: dict) -> None:
         """The result belongs to the round, even when its native delivery must wait."""
@@ -818,7 +879,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             meego_writebacks.note(store, job, {"delivery": confirmation, "pending_delivery": None, "steps": receipts, "baseline": None})
             steps = Steps(client, item, round_id, phase, contract, confirmation, remember_text=remember_text)
         actions = opening_steps(job, steps, number) if phase == meego_writebacks.OPEN else result_steps(job, steps, number, plan, recheck)
-        return run(actions, plan["writers"], receipts, save)
+        result = run(actions, plan["writers"], receipts, save)
+        if result["state"] == "written" and phase == meego_writebacks.RESULT and steps.outputs.get("report") and job["opinion"]["conclusion"] != "INCOMPLETE":
+            with store._conn() as conn, conn.transaction():
+                meego_writebacks.queue_report(conn, job)
+        return result
 
     def opening_steps(job: dict, steps: Steps, number: int) -> list:
         def remember(value: str | None) -> str | None:

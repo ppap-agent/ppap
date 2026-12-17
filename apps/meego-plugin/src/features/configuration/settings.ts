@@ -9,6 +9,7 @@ export type Outputs = {
   conclusion: { field_key: string; options: Record<Verdict, string> };
   opinion: string;
   checks: string;
+  report?: string;
   feedback: Record<string, string>;
 };
 export type Settings = { customer: string; type_fields: Input[]; outputs: Outputs };
@@ -23,7 +24,7 @@ export type Plan = {
   nodes: Option[];
   configured_scopes: SavedScope[];
   catalog: Field[];
-  output_catalog: (Field & { type: 'multi_text' | 'select'; options?: Option[] })[];
+  output_catalog: (Field & { type: 'multi_text' | 'select' | 'multi_file'; options?: Option[] })[];
   settings: (Settings & SavedScope) | null;
 };
 
@@ -49,15 +50,15 @@ export function sameInputs(a: Settings, b: Settings) {
 }
 
 export function same(a: Settings, b: Settings) {
-  function values({ checks, opinion, feedback, conclusion }: Outputs) {
+  function values({ checks, opinion, report, feedback, conclusion }: Outputs) {
     const { PASS, NG, UNKNOWN } = conclusion.options;
-    return JSON.stringify([checks, opinion, conclusion.field_key, PASS, NG, UNKNOWN, Object.entries(feedback).sort()]);
+    return JSON.stringify([checks, opinion, report, conclusion.field_key, PASS, NG, UNKNOWN, Object.entries(feedback).sort()]);
   }
   return sameInputs(a, b) && values(a.outputs) === values(b.outputs);
 }
 
 export function problem(plan: Plan, draft: Settings): string {
-  const { customer, type_fields: rows, outputs: { conclusion, checks, opinion, feedback } } = draft;
+  const { customer, type_fields: rows, outputs: { conclusion, checks, opinion, report, feedback } } = draft;
   const standard = plan.customers.find(c => c.code === customer);
   if (!standard) return '请选择审核标准。';
   if (rows.some(row => !row.field_key || !row.type_code)) return '请选择附件栏和资料用途，或移除空行。';
@@ -78,6 +79,9 @@ export function problem(plan: Plan, draft: Settings): string {
   if (new Set(targets).size !== targets.length) return '审核意见、核对项和每个附件栏的反馈必须写入不同的字段。';
   if (targets.some(key => !plan.output_catalog.some(f => f.type === 'multi_text' && f.field_key === key)))
     return '部分结果字段不可用，请重新选择富文本字段。';
+  if (report !== undefined && !plan.output_catalog.some(f => f.type === 'multi_file' && f.field_key === report))
+    return '报告附件栏不可用，请重新选择或改为仅在插件下载。';
+  if (rows.some(row => row.field_key === report)) return '报告附件栏不能同时接收送审或比对资料。';
   if (Object.keys(feedback).some(key => !audited.some(row => row.field_key === key)))
     return '附件旁反馈只适用于已选择的送审资料。';
   return '';

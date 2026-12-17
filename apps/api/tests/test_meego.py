@@ -548,7 +548,8 @@ def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type(auth_stor
         assert index["space"]["name"] == "测试空间" and index["settings"] is None and "token" not in index
         assert (index["catalog"], host.scope_reads) == ([], [])
         preview = client.post(path, json=story).json()
-        assert preview["output_catalog"] == [] and preview["settings"] is None
+        assert preview["settings"] is None
+        assert {field["field_key"] for field in preview["output_catalog"] if field["type"] == "multi_file"} == {"f_plan", "f_material", "f_drawing", "f_other"}
 
 
 def test_explicit_bindings_are_scoped_versioned_and_never_derived_from_titles(auth_store_factory):
@@ -588,6 +589,10 @@ def test_explicit_bindings_are_scoped_versioned_and_never_derived_from_titles(au
         refused("type_not_in_customer", customer="li", type_fields=[plan, drawing])
         refused("invalid_space_settings", type_fields=[drawing])
         refused("field_bound_twice", outputs={**outputs, "opinion": outputs["checks"]})
+        refused("field_bound_twice", outputs={**outputs, "report": "f_plan"})
+        refused("field_bound_twice", type_fields=[plan, drawing], outputs={**outputs, "report": "f_drawing"})
+        refused("invalid_output_field", outputs={**outputs, "report": "f_gone"})
+        refused("invalid_output_field", outputs={**outputs, "report": outputs["opinion"]})
         refused("invalid_feedback_source", type_fields=[plan, drawing], outputs={**outputs, "feedback": {"f_drawing": "feedback"}})
         conclusion = outputs["conclusion"]
         wrong_option = {**conclusion, "options": {**conclusion["options"], "PASS": "missing"}}
@@ -601,8 +606,10 @@ def test_explicit_bindings_are_scoped_versioned_and_never_derived_from_titles(au
         host.definitions[0]["field_name"] = "会议纪要"
         assert client.post(path, json=story).json()["settings"] == saved
         refused("settings_changed")
-        revised = client.post(path, json={**save, "expected_revision": saved["revision"], "settings": chosen}).json()["settings"]
+        report = {**chosen, "outputs": {**outputs, "report": "f_other"}}
+        revised = client.post(path, json={**save, "expected_revision": saved["revision"], "settings": report}).json()["settings"]
         assert revised["type_fields"] == [plan] and revised["revision"] > saved["revision"]
+        assert client.post(path, json=story).json()["settings"]["outputs"] == report["outputs"]
         host.definitions[0]["field_key"] = "replacement"
         save["expected_revision"] = revised["revision"]
         refused("field_not_attachment")
@@ -825,12 +832,15 @@ class NativeSpace:
         feedback: dict | None = None,
         checks: str = "field_checks",
         opinion: str = "field_opinion",
+        report: str | None = None,
         confirm_delivery: bool = False,
         scope: dict | None = None,
     ) -> dict:
         self.acting(self.admin_key)
         rows = [{"field_key": "field_files", "type_code": CONTROL_PLAN, "reference": False}] if type_fields is None else type_fields
         outputs = output_bindings(opinion=opinion, checks=checks, feedback=feedback)
+        if report is not None:
+            outputs["report"] = report
         path = "/integrations/meego/configuration"
         body = {"code": "good-code", "plugin_id": CUSTOMER_PLUGIN, "project_key": "A", "work_item_type_key": "story", "scope": scope or {"kind": "work_item"}}
         current = self.client.post(path, json={**body, "operation": "read"}).json()["settings"]

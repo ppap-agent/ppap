@@ -1,5 +1,8 @@
 """Audit inputs and results in the selected native attachment node."""
 
+import json
+from email import policy
+from email.parser import BytesParser
 from io import BytesIO
 from urllib.parse import unquote
 from zipfile import ZipFile
@@ -7,15 +10,18 @@ from zipfile import ZipFile
 import httpx
 import pytest
 
-from apps.api.tests.test_meego import ITEM, WrittenSpace, workbook_bytes
+from apps.api.tests.test_meego import EVENTS, ITEM, WrittenSpace, materials_event, workbook_bytes
 
 
 class NodeSpace(WrittenSpace):
     explanation = ""
 
-    def configure(self, type_fields=None):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         self.host.definitions.append({"field_key": "explanation", "field_type_key": "text", "field_name": "变更说明"})
-        return super().configure(type_fields, scope={"kind": "node", "template_id": "10", "node_id": "submit"})
+
+    def configure(self, type_fields=None, **options):
+        return super().configure(type_fields, scope={"kind": "node", "template_id": "10", "node_id": "submit"}, **options)
 
     def route(self, request):
         path = request.url.path
@@ -33,6 +39,57 @@ class NodeSpace(WrittenSpace):
                 item.update(template_id=10, workflow_infos={"workflow_nodes": [{"id": "submit", "state_key": "submit", "status": 2, "fields": form}]})
             return httpx.Response(200, json=payload)
         return response
+
+
+class ReportSpace(NodeSpace):
+    """A native output outside the submission node. Upload appends a file but returns no attachment ID."""
+
+    lose_upload_receipt = False
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.host.definitions.append({"field_key": "field_report", "field_type_key": "multi_file", "field_name": "审核交付"})
+        self.reports = self.host.attachments["field_report"] = []
+        self.uploads = 0
+
+    def route(self, request):
+        path = request.url.path
+        if path in ("/open_api/A/work_item/story/42/file/upload", "/open_api/file/delete"):
+            assert request.headers["X-User-Key"] == self.admin_key
+            if refused := self.host.locked_among(["field_report"]) or self.host.write(request, "field_report"):
+                return refused
+            if path.endswith("/upload"):
+                message = BytesParser(policy=policy.default).parsebytes(b"Content-Type: " + request.headers["Content-Type"].encode() + b"\r\n\r\n" + request.content)
+                parts = {part.get_param("name", header="content-disposition"): part for part in message.iter_parts()}
+                assert parts["field_key"].get_content() == "field_report"
+                part = parts["file"]
+                data = part.get_content()
+                self.uploads += 1
+                uid = f"receipt-{self.uploads}"
+                self.contents[uid] = data
+                self.reports.append({"uid": uid, "name": part.get_filename(), "size": len(data), "type": part.get_content_type()})
+                if self.lose_upload_receipt:
+                    self.lose_upload_receipt = False
+                    raise httpx.ReadTimeout("upload succeeded but reply lost", request=request)
+            else:
+                body = json.loads(request.content)
+                assert (body["project_key"], body["work_item_id"], body["field_key"]) == ("A", "42", "field_report")
+                self.reports[:] = [f for f in self.reports if f["uid"] not in body["uuids"]]
+            return httpx.Response(200, json={"err_code": 0})
+
+        response = super().route(request)
+        if path.endswith("/work_item/story/query") and not self.reports and response.status_code == 200:
+            data = response.json()
+            for item in data["data"]:
+                item["fields"] = [field for field in item["fields"] if field["field_key"] != "field_report"]
+            return httpx.Response(200, json=data)
+        return response
+
+    def package(self, rid):
+        self.acting(self.supplier_key)
+        response = self.client.get(ITEM + "/report", params={"round_id": rid}, headers=self.supplier)
+        assert response.status_code == 200 and response.content.startswith(b"%PDF-")
+        return response.content
 
 
 def test_audit_uses_node_attachments_without_needing_a_completed_form(auth_store_factory, monkeypatch):
@@ -135,6 +192,92 @@ def test_node_report_is_bound_to_the_work_item_inputs_and_native_checks(auth_sto
             assert space.client.get(url, headers=space.supplier).status_code == 403
 
 
+def test_native_report_survives_lost_receipt_then_retires_only_its_own_file_on_replacement(auth_store_factory, monkeypatch):
+    with ReportSpace(auth_store_factory, monkeypatch) as space:
+        space.configure(report="field_report")
+        space.lose_upload_receipt = True
+        first = space.written_round(ng=1, reports=True)
+        [file] = space.reports
+        assert space.uploads == 1 and space.contents[file["uid"]] == space.package(first)
+        charged = space.charged()
+
+        # A person's copy has the same title and content. No open plugin is needed to withdraw our upload.
+        manual = {**file, "uid": "manual"}
+        space.contents["manual"] = space.contents[file["uid"]]
+        space.reports.append(manual)
+        space.host.files[0]["uid"] = "replacement"
+        space.contents["replacement"] = workbook_bytes(part="P-2")
+        assert space.client.post(EVENTS, json=materials_event("replaced")).status_code == 200
+        space.write_all()
+        assert space.reports == [manual] and not space.host.values.get("field_ppap")
+        assert space.client.get(ITEM + "/report", params={"round_id": first}, headers=space.supplier).status_code in {403, 409}
+        assert space.charged() == charged
+
+        space.reports.remove(manual)
+        second = space.written_round(passed=True, reports=True)
+        [current] = space.reports
+        assert current["uid"] != file["uid"] and space.contents[current["uid"]] == space.package(second)
+        assert space.uploads == 2 and space.charged()[0] == 2
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_native_report_waits_for_the_pdf_and_skips_a_round_replaced_while_rendering(auth_store_factory, monkeypatch, replaced):
+    with ReportSpace(auth_store_factory, monkeypatch) as space:
+        space.configure(report="field_report")
+        space.submit_round()
+        space.write_all()
+        rid = space.finish_round(unable=1, reports=None)
+        charged = space.charged()
+        # The independent attachment delivery may wait. Do not fast-forward every retry before the PDF exists.
+        for _ in range(4):
+            if not space.writeback():
+                break
+        assert space.host.values["field_ppap"] == "703" and space.summary()["report_pending"]
+        assert not space.uploads
+        if replaced:
+            space.host.files[0]["uid"] = "replacement"
+        space.finish_reports(render=True)
+        space.write_all()
+        if replaced:
+            assert not space.uploads
+        else:
+            [file] = space.reports
+            assert space.contents[file["uid"]] == space.package(rid)
+        assert space.charged() == charged
+
+
+def test_native_report_backfill_and_unbinding_reuse_only_the_current_result(auth_store_factory, monkeypatch):
+    with ReportSpace(auth_store_factory, monkeypatch) as space:
+        rid = space.written_round(passed=True, reports=True)
+        package, charged = space.package(rid), space.charged()
+        assert not space.uploads
+        space.configure(report="field_report", confirm_delivery=True)
+        space.write_all()
+        [file] = space.reports
+        assert space.contents[file["uid"]] == package
+        space.configure(report=None, confirm_delivery=True)
+        space.write_all()
+        assert not space.reports and space.package(rid) == package
+        assert space.host.values["field_ppap"] == "701" and space.charged() == charged
+
+
+def test_native_report_withdrawal_resumes_after_permission_is_restored(auth_store_factory, monkeypatch):
+    with ReportSpace(auth_store_factory, monkeypatch) as space:
+        space.configure(report="field_report")
+        rid = space.written_round(passed=True, reports=True)
+        charged = space.charged()
+        space.host.reject_requests["field_report"] = (10301, "Check Token Perm Failed")
+        space.host.files[0]["uid"] = "changed"
+        assert space.client.post(EVENTS, json=materials_event("changed")).status_code == 200
+        for _ in range(4):
+            space.writeback()
+        assert len(space.reports) == 1 and not space.host.values.get("field_ppap")
+        assert space.client.get(ITEM + "/report", params={"round_id": rid}, headers=space.supplier).status_code in {403, 409}
+        space.host.reject_requests.clear()
+        space.write_all()
+        assert not space.reports and space.uploads == 1 and space.charged() == charged
+
+
 def test_report_can_finish_after_delivery_only_for_the_authorized_round(auth_store_factory, monkeypatch):
     with NodeSpace(auth_store_factory, monkeypatch) as space:
         rid = space.written_round(unable=1, reports=None)
@@ -183,7 +326,8 @@ def test_bundle_waits_for_every_expected_pdf_and_keeps_a_failed_one_out_of_downl
 
 
 def test_incomplete_round_keeps_verified_file_results_but_offers_no_download(auth_store_factory, monkeypatch):
-    with NodeSpace(auth_store_factory, monkeypatch) as space:
+    with ReportSpace(auth_store_factory, monkeypatch) as space:
+        space.configure(report="field_report")
         files = space.host.files
         files.append({**files[0], "uid": "other", "name": "另一份计划.xlsx"})
         space.contents["other"] = workbook_bytes(part="P-2")
@@ -209,6 +353,7 @@ def test_incomplete_round_keeps_verified_file_results_but_offers_no_download(aut
         assert shown["file_counts"] == {"passed": 1, "failed": 0, "conditional": 0, "pending": 0, "incomplete": 1}
         assert {entry["result"]["conclusion"] for entry in shown["materials"]["entries"]} == {"PASS", "未取得完整结果"}
         assert not shown["report_available"] and not shown["bundle_available"] and not shown["report_pending"]
+        assert not space.uploads
         assert all("report_id" not in entry for entry in shown["materials"]["entries"])
         assert space.client.get(ITEM + "/report?round_id=" + rid + "&report_id=bundle", headers=space.supplier).status_code == 409
 
@@ -256,8 +401,6 @@ class EnterpriseSpace(NodeSpace):
     """The registered enterprise pays directly. The administrator only configures the form and output fields."""
 
     def route(self, request):
-        import json
-
         response = super().route(request)
         path = request.url.path
         if path.endswith("/template_detail/10"):

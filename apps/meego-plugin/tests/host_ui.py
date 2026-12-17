@@ -1534,6 +1534,7 @@ CUSTOMERS = [
 CATALOG = [
     {"field_key": "selected", "name": "项目控制文件", "type": "attachment"},
     {"field_key": "homonym", "name": "控制计划", "type": "attachment"},
+    {"field_key": "report", "name": "审核报告", "type": "attachment"},
 ]
 OUTPUTS = {
     "conclusion": {"field_key": "review", "options": {"PASS": "ok", "NG": "no", "UNKNOWN": "check"}},
@@ -1546,6 +1547,7 @@ DESTINATIONS = [
     {"field_key": "supplier", "type": "multi_text", "name": "供应商意见"},
     {"field_key": "quality", "type": "multi_text", "name": "评审依据"},
     {"field_key": "feedback", "type": "multi_text", "name": "就地整改"},
+    *(field | {"type": "multi_file"} for field in CATALOG),
 ]
 NODE = {"kind": "node", "template_id": "mechanical", "node_id": "upload"}
 
@@ -1720,11 +1722,25 @@ def test_delivery_to_new_fields_needs_consent_for_the_exact_bindings(browser, di
         expect(save).to_be_disabled()
         ui(page).get_by_text("补写到所选字段", exact=False).click()
         expect(consent).to_be_checked()
+        report = "本轮整包报告（可选）"
+        chosen(page, report).click()
+        expect(ui(page).get_by_role("option", name="项目控制文件")).to_have_count(0)
+        ui(page).get_by_role("option", name="审核报告").click()
+        expect(consent).not_to_be_checked()
+        expect(ui(page).get_by_role("region", name="未接入的附件栏")).not_to_contain_text("审核报告")
+        ui(page).get_by_text("补写到所选字段", exact=False).click()
         save.click()
         expect(edit).to_be_visible()
         assert api.requests[-1]["confirm_delivery"] is True and api.requests[-1]["expected_revision"] == 3
+        assert api.saved["outputs"]["report"] == "report"
+        expect(ui(page).get_by_text("审核报告", exact=True)).to_be_visible()
         edit.click()
         expect(consent).not_to_be_checked()
+        pick(page, report, "仅在插件下载")
+        save.click()
+        expect(edit).to_be_visible()
+        assert "report" not in api.saved["outputs"]
+        edit.click()
         ui(page).get_by_text("补写到所选字段", exact=False).click()
         expect(consent).to_be_checked()
         pick(page, "审核标准", "蔚来")
