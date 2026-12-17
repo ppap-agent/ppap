@@ -23,11 +23,12 @@ from product.files import FileVersion
 from product.identity import PROVIDER_MEEGO, Principal
 from product.meego import MeegoClient, MeegoError, WorkItemRef, sources_visible
 from product.meego_feedback import attachment_names, identify_originals, source_keys
-from product.meego_writeback import basis_key
+from product.meego_writeback import basis_key, remaining_materials
 from product.store.meego_writebacks import (
     RESULT,
     bound_of,
     checks_receipt,
+    input_versions,
     jobs_of,
     kept_materials,
     queue_open,
@@ -727,7 +728,7 @@ def latest_round(conn, tenant_id: str, object_ref: str, *, scope: Mapping | None
         return cur.fetchone()
 
 
-def round_summary(conn, tenant_id: str, object_ref: str, *, space: Space, visible: set[tuple[str, str]], basis: str, scope: Mapping | None) -> tuple[dict | None, dict]:
+def round_summary(conn, tenant_id: str, object_ref: str, *, space: Space, listed: Mapping, basis: str, scope: Mapping | None) -> tuple[dict | None, dict]:
     """Return a public summary and separate private facts for the caller's visibility and delivery checks."""
     row = latest_round(conn, tenant_id, object_ref, scope=scope)
     if row is None:
@@ -745,6 +746,8 @@ def round_summary(conn, tenant_id: str, object_ref: str, *, space: Space, visibl
     reconciled = all((role == "target" and trial and points == audit_usage_points(1)) or (role == "reference" and points is None) for _, role, _, points, trial in rows)
     accepted = kept_materials(conn, round_id, tenant_id=tenant_id, space=space)
     materials = accepted["materials"] if accepted else None
+    if materials:
+        materials = remaining_materials(materials, listed, inputs["target"] | inputs["reference"])
     finished = row["execution"] in {"completed", "failed"}
     result = jobs_of(conn, round_id)[RESULT] if finished else None
     payload = result["payload"] if result else {}
@@ -767,15 +770,13 @@ def round_summary(conn, tenant_id: str, object_ref: str, *, space: Space, visibl
         "opinion": opinion,
         "has_sheet": bool(result and result["has_sheet"]),
         "writeback": _writeback_state(result),
-        "sources_visible": sources_visible(materials, visible),
+        "sources_visible": sources_visible(materials, listed["visible_sources"]),
         "changed": accepted is not None and materials is not None and basis_key(accepted["customer"], materials, accepted["contract"]["scope"]) != basis,
         "checks_receipt": checks_receipt(payload, accepted, row["number"]),
     }
 
 
-def round_items(
-    conn, tenant_id: str, object_ref: str, visible: set[tuple[str, str]], files: Sequence[Mapping], *, customer: str | None, scope: Mapping | None = None, space: Space | None = None
-) -> dict:
+def round_items(conn, tenant_id: str, object_ref: str, listed: Mapping, *, customer: str | None, scope: Mapping | None = None, space: Space | None = None) -> dict:
     """List frozen supplier items for the current inputs if the caller can see every original."""
     empty: dict = {"state": "none", "round": None, "groups": []}
     row = latest_round(conn, tenant_id, object_ref, scope=scope)
@@ -786,9 +787,11 @@ def round_items(
     if accepted is None or accepted["voided"]:
         return empty
     materials = accepted["materials"]
-    if not sources_visible(materials, visible):
+    files = listed["files"]
+    kept = remaining_materials(materials, listed, input_versions(conn, round_id)) if materials else None
+    if not kept or not sources_visible(kept, listed["visible_sources"]):
         return {**empty, "state": "unavailable"}
-    if basis_key(accepted["customer"], materials, accepted["contract"]["scope"]) != basis_key(customer, files, scope):
+    if basis_key(accepted["customer"], kept, accepted["contract"]["scope"]) != basis_key(customer, files, scope):
         return empty
     result = jobs_of(conn, round_id, with_sheet=True)[RESULT]
     payload = result["payload"] if result else {}

@@ -391,7 +391,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         format_problem = unsupported_attachments(standard.key, files) if standard else ""
         with store._conn() as conn, conn.transaction():
             submission = submissions.latest(conn, seen.space, ref, visible, scope=seen.visible_scope)
-            latest, facts = submissions.round_summary(conn, tenant, ref, space=seen.space, visible=visible, basis=basis, scope=seen.visible_scope)
+            latest, facts = submissions.round_summary(conn, tenant, ref, space=seen.space, listed=listed, basis=basis, scope=seen.visible_scope)
             accepted = facts["accepted"]
             preparing = (submission or {}).get("state") == "preparing"
             running = (latest or {}).get("state") == "running"
@@ -571,7 +571,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         tenant, ref = seen.principal.tenant_id, seen.item.object_ref()
         chosen = seen.settings or {}
         with store._conn() as conn:
-            listed = submissions.round_items(conn, tenant, ref, seen.listed["visible_sources"], seen.listed["files"], customer=chosen.get("customer"), scope=seen.visible_scope, space=seen.space)
+            listed = submissions.round_items(conn, tenant, ref, seen.listed, customer=chosen.get("customer"), scope=seen.visible_scope, space=seen.space)
             if listed["round"] and listed["round"]["id"] != requested:
                 return refuse("submission_changed", 409)
             listed["checks_state"] = "none"
@@ -608,9 +608,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return refuse("report_unavailable", 403, "当前账号不能读取本轮报告。")
         with store._conn() as conn:
             basis = basis_key(settings["customer"], seen.listed["files"], settings["scope"])
-            latest, facts = submissions.round_summary(
-                conn, seen.principal.tenant_id, seen.item.object_ref(), space=seen.space, visible=seen.listed["visible_sources"], basis=basis, scope=settings["scope"]
-            )
+            latest, facts = submissions.round_summary(conn, seen.principal.tenant_id, seen.item.object_ref(), space=seen.space, listed=seen.listed, basis=basis, scope=settings["scope"])
             if not latest or latest["id"] != round_id or latest["outcome"] != "complete":
                 return refuse("submission_changed", 409, "请刷新后查看当前轮次。")
             reports = current_reports(conn, seen, latest, facts)
@@ -744,7 +742,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return digest
             return original[key]
 
-        steps = Steps(client, item, round_id, phase, contract, delivery, remember_text=remember_text)
+        steps = Steps(client, item, round_id, phase, contract, delivery, versions=plan["versions"], remember_text=remember_text)
         receipts = dict(job.get("steps") or {})
 
         def save(done: dict) -> None:

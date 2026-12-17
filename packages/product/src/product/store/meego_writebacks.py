@@ -279,6 +279,10 @@ def close_open(store, round_id: str) -> dict:
     return row[0] if row else {}
 
 
+def input_versions(conn, round_id: str) -> set[str]:
+    return {row[0] for row in conn.execute("SELECT file_version_id::text FROM product.round_inputs WHERE round_id = %s", (round_id,))}
+
+
 def kept_materials(conn, round_id: str, *, tenant_id: str | None = None, space=None) -> dict | None:
     """The accepted basis and its validity. A former installation cannot provide originals to the current one."""
     with conn.cursor(row_factory=dict_row) as cur:
@@ -386,6 +390,7 @@ def plan(store, tenant_id: str, round_id: str) -> dict | None:
             "reader": reader,
             "writers": writers,
             "materials": head["materials"],
+            "versions": input_versions(conn, round_id),
         }
 
 

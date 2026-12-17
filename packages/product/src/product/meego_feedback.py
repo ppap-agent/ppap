@@ -214,8 +214,8 @@ def attachment_entries(
         entry = {key: file[key] for key in ("name", "field_name", "reference")}
         entry["purpose"] = input_type(standard, file["type_code"])["name"]
         entry["max_points"] = 0 if file["reference"] else AUDIT_COST_PER_FILE
-        if "display_name" in file:
-            entry["display_name"] = original.get("display_name") or file["display_name"]
+        if label := original.get("display_name") or file.get("display_name"):
+            entry["display_name"] = label
         version = original.get("file_version_id")
         if inputs is not None:
             used = inputs["reference" if file["reference"] else "target"]

@@ -68,6 +68,13 @@ def basis_key(customer: str | None, files: Sequence[Mapping], scope: Mapping | N
     return hashlib.sha256(json.dumps([customer, scope, material_selection(files)], sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:32]
 
 
+def remaining_materials(frozen: Sequence[Mapping], listed: Mapping, versions: set[str] | None) -> Sequence[Mapping]:
+    """Ignore only deletions of unused attachments in readable fields. Keep the receipt intact for file numbering."""
+    if not versions or not versions.issubset(file.get("file_version_id") for file in frozen):
+        return frozen
+    return [file for file in frozen if file.get("file_version_id") in versions or file["field_key"] not in listed["bound_field_keys"] or (file["field_key"], file["uid"]) in listed["visible_sources"]]
+
+
 def void_text(number: int) -> str:
     """The heading in the opinion and checks after the audit basis changes."""
     return f"审核依据在第 {number} 轮之后改过，需要重新提交"
@@ -119,10 +126,22 @@ def _plain(value: object) -> str:
 class Steps:
     """The writes of one round to one work item, each as one person (``user_key``) through the plugin's client."""
 
-    def __init__(self, client, item: WorkItemRef, round_id: str, phase: str, contract: Mapping, delivery: Mapping | None = None, *, remember_text: Callable[[str, str], str] | None = None):
+    def __init__(
+        self,
+        client,
+        item: WorkItemRef,
+        round_id: str,
+        phase: str,
+        contract: Mapping,
+        delivery: Mapping | None = None,
+        *,
+        versions: set[str] | None = None,
+        remember_text: Callable[[str, str], str] | None = None,
+    ):
         original: dict[str, str] = {}
         self._remember_text = remember_text or (lambda key, digest: original.setdefault(key, digest))
         self.contract = contract
+        self.versions = versions
         self.delivery = delivery
         self.outputs = delivery["outputs"] if delivery else contract["outputs"]
         self._catalogs: dict[str, list[dict]] = {}
@@ -142,6 +161,7 @@ class Steps:
         if not listed["audit_fields_available"] or any(file["field_key"] in omitted for file in kept):
             # A writer's limited view cannot invalidate the round.
             raise MeegoError("meego_audit_fields_unavailable", refusal="permission")
+        kept = remaining_materials(kept, listed, self.versions)
         basis = basis_key(current["customer"], listed["files"], current["scope"])
         return {
             "state": "checked",
@@ -175,7 +195,7 @@ class Steps:
         bound = {row["field_key"]: row for row in self.contract["type_fields"]}
         try:
             listed = self.client.work_item_files(reader_key, self.item, bound, scope=self.contract["scope"])
-            if not sources_visible(materials, listed["visible_sources"]):
+            if not sources_visible(remaining_materials(materials, listed, self.versions), listed["visible_sources"]):
                 return False
             held = self.client.field_values(reader_key, self.item, list(expected))
         except MeegoError:

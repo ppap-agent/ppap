@@ -2652,7 +2652,7 @@ def test_a_file_to_audit_that_cannot_be_read_or_sits_in_two_fields_ends_the_subm
 
         # The same content twice in one field is one file to audit: audited and charged once, and counted once for the
         # result. The drawing nobody can open is left out and holds nothing up.
-        host.files.append({"uid": "plan-copy", "name": "供应商资料-副本.xlsx", "size": "1KB", "type": "application/vnd.ms-excel"})
+        host.files.append({**host.files[0], "uid": "plan-copy"})
         space.contents["plan-copy"] = good
         space.submit_round()
         rounds, usage = space.charged()
@@ -2661,7 +2661,7 @@ def test_a_file_to_audit_that_cannot_be_read_or_sits_in_two_fields_ends_the_subm
         assert running["audited_count"] == 2 and running["reference_count"] == 0
         assert running["charged_points"] == 1000 and running["audit_points"] == 1500
         space.write_all()
-        round_id = space.finish_round(unable=1)
+        round_id = space.finish_round(unable=1, reports=True)
         space.write_all()
         inputs = {item["original_filename"]: item["role"] for item in space.api.get_round(round_id)["inputs"]}
         assert inputs == {"供应商资料-终版.xlsx": "target", "IMG_0001.png": "target"}
@@ -2669,10 +2669,37 @@ def test_a_file_to_audit_that_cannot_be_read_or_sits_in_two_fields_ends_the_subm
         shown = space.summary()
         assert shown["pending"] == 2 and shown["charged_points"] == 1000
         omitted = [entry for entry in shown["materials"]["entries"] if "in_round" in entry]
-        assert {entry["name"] for entry in omitted} == {"供应商资料-副本.xlsx", "A-100.xlsx"}
+        assert {entry["name"] for entry in omitted} == {"供应商资料-终版.xlsx", "A-100.xlsx"}
         for entry in omitted:
             assert entry["in_round"] is False
             assert entry.keys().isdisjoint({"source_key", "result", "report_id", "report_state", "file_version_id"})
+
+        # Remove the unused copy, then the unreadable optional drawing. Neither supplied evidence.
+        [plan] = [entry for entry in shown["materials"]["entries"] if entry["field_name"] == "控制计划" and entry.get("source_key")]
+        delivered, details = dict(host.values), space.items(round_id)
+        download = ITEM + "/report?round_id=" + round_id
+        report = client.get(download, headers=space.supplier).content
+        assert details["checks_state"] == "shown" and report.startswith(b"%PDF-")
+        for field, attachments, references in (("field_files", host.files, 1), ("field_drawing", host.attachments["field_drawing"], 0)):
+            attachments.pop(0)
+            assert client.post(EVENTS, json=materials_event("remove-" + field, field=field)).status_code == 200
+            space.write_all()
+            current = space.summary()
+            assert current["materials"]["references"] == references and current["audit_points"] == 1000
+            assert plan in current["materials"]["entries"]
+            assert current["voided"] is None and current["audit_conclusion"] == shown["audit_conclusion"]
+            assert current["items_round"] == round_id and current["report_available"] and current["charged_points"] == 1000
+            assert host.values == delivered and space.items(round_id) == details
+            assert client.get(download, headers=space.supplier).content == report
+
+        # The remaining plan was actually audited. Removing it must still withdraw the delivery.
+        host.files.clear()
+        assert client.post(EVENTS, json=materials_event("remove-original")).status_code == 200
+        space.write_all()
+        changed = space.summary()
+        assert changed["voided"] == {"cause": "materials"} and host.values["field_ppap"] is None
+        assert changed["items_round"] is None and not changed["report_available"]
+        assert space.charged() == (rounds, usage)
 
 
 def test_uaes_trial_assembly_requires_a_readable_free_psw_only_when_submitted(auth_store_factory, monkeypatch):
