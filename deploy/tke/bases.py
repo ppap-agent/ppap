@@ -101,6 +101,8 @@ def build(root, prefix):
                     break
                 if attempt == 3:
                     sys.exit("base image " + level + " failed to build")
+                # Match the release build: bypass an unavailable mirror without changing any pinned digest.
+                command = [part.replace(MIRROR, "docker-image://docker.io/library/") for part in command]
                 time.sleep(20)
             digest = json.loads(Path("/tmp/ppap-base.json").read_text())["containerimage.digest"]
             assert re.match(r"sha256:[0-9a-f]{64}$", digest)
