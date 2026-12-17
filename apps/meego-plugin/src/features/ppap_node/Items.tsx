@@ -111,8 +111,7 @@ type Details = Pick<Face, 'at' | 'revision' | 'summary' | 'behind' | 'onRefused'
 };
 type Read = 'reading' | 'failed' | { items: RoundItems; checksRevision: number };
 
-// A reread hides the previous sheet. Keep the keyboard position only for the same
-// numbered opinion in this round and only while the reader has not moved on.
+// Keep the same file or opinion in view across a reread or reflow, until the reader moves on.
 function useReadingPosition(refreshing: boolean, read: Read) {
   const { ref, minHeight } = useReadingHeight<HTMLDivElement>(refreshing);
   const mark = useRef<{ id: string; label: string | null }>();
@@ -129,12 +128,12 @@ function useReadingPosition(refreshing: boolean, read: Read) {
       heading.classList.toggle('ppap-tall', height > 176);
       heading.parentElement?.style.setProperty('--ppap-heading-height', height > 176 ? '0px' : height + 'px');
     };
-    const observer = new ResizeObserver(entries => entries.forEach(({ target }) => measure(target)));
-    const realign = () => {
+    const observer = new ResizeObserver(entries => {
+      for (const { target } of entries) if (target !== node) measure(target);
       const active = document.activeElement;
       if (active && node.contains(active) && active.id === mark.current?.id) active.scrollIntoView();
-    };
-    window.addEventListener('resize', realign);
+    });
+    observer.observe(node);
     node.querySelectorAll('h4').forEach(heading => {
       measure(heading);
       observer.observe(heading);
@@ -145,10 +144,10 @@ function useReadingPosition(refreshing: boolean, read: Read) {
       target.focus({ preventScroll: true });
       target.scrollIntoView();
     }
-    return () => { stop(); observer.disconnect(); window.removeEventListener('resize', realign); };
+    return () => { stop(); observer.disconnect(); };
   }, [ref, refreshing, read]);
   return { ref, minHeight, remember: (target: HTMLElement) => {
-    mark.current = target.matches('.ppap-number, .ppap-related a') ? { id: target.id, label: target.textContent } : undefined;
+    mark.current = target.matches('h4, .ppap-number, .ppap-related a') ? { id: target.id, label: target.textContent } : undefined;
   } };
 }
 

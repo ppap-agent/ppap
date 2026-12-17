@@ -929,7 +929,7 @@ def test_file_directory_links_to_the_correct_round_items_and_back(browser, dist)
         second.update(source_key="b", file="原件.xlsx", field_name="控制计划")
         related.update(source_key="c", field_name="PFMEA")
         entries = [{"name": group["file"], "field_name": group["field_name"], "source_key": group["source_key"], "reference": False} for group in (second, first, related)]
-        entries[2:2] = [{"name": f"原件-{n}.xlsx", "field_name": "其他资料", "reference": False} for n in range(16)]
+        entries[2:2] = [{"name": f"原件-{n}-自动装配线关键工序测量系统分析记录与零件检验标准客户确认版.xlsx", "field_name": "其他资料", "reference": False} for n in range(16)]
         case.summary.update(materials={"count": len(entries), "entries": entries}, audited_count=len(entries), pending=1)
         check = {"kind": "check", "number": "2-S1", "location": "第 9 页", "check": "核对控制计划"}
         case.items.update(checks_state="shown", check_groups=[dict(second, key="c1", kind="check", rows=[check])])
@@ -943,6 +943,11 @@ def test_file_directory_links_to_the_correct_round_items_and_back(browser, dist)
             source.press("Enter")
             heading = section.get_by_role("heading", name=re.compile("控制计划"))
             expect(heading).to_be_focused()
+            expect(heading).to_be_in_viewport()
+            expect(section.get_by_text(number, exact=True).first).to_be_in_viewport()
+            previous = card.bounding_box()["width"]
+            page.set_viewport_size({"width": 375 if number == "2-2" else 900, "height": 720})
+            eventually(page, lambda: card.bounding_box()["width"] != previous)
             expect(heading).to_be_in_viewport()
             expect(section.get_by_text(number, exact=True).first).to_be_in_viewport()
             heading.get_by_role("link", name="返回文件目录").click()
