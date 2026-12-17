@@ -73,9 +73,9 @@ from audit.proofs import (
     PlanStudy,
     PointOutcome,
     ReadFailure,
-    ReadScope,
     RuleGap,
     StudyCoverage,
+    TargetCheckpoint,
     TargetDefect,
     Undetermined,
     UnreadGap,
@@ -1483,7 +1483,7 @@ def gauge_capability(read: MsaFacts, selection: GaugeCapability) -> ClauseProof:
     other = [fact for fact in requirement if isinstance(fact, Read) and fact.raw != minimum]
     unread = [fact for fact in requirement if isinstance(fact, Unread)]
     outcomes: list[PointOutcome] = []
-    checks: list[ClauseProof] = []
+    targets: list[TargetCheckpoint] = []
     notes: list[str] = []
     if other:
         reported = "、".join(str(fact.raw) for fact in other)
@@ -1496,7 +1496,7 @@ def gauge_capability(read: MsaFacts, selection: GaugeCapability) -> ClauseProof:
         present = {index.field for index in indices if index.value is not None}
         absent = [label for label in selection.fields if label not in present]
         if absent:
-            sources = tuple(dict.fromkeys(site for index in indices for site in (index.label, *index.missing)))
+            sources = tuple(dict.fromkeys(site for index in indices for site in (*index.labels, *index.missing)))
             if read.doc.path.suffix.lower() == ".pdf":
                 outcomes.append(_gap(f"{where}/values", "Cg与Cgk实测值", f"未能确认同一评定区的{'、'.join(absent)}实测值", sources))
             else:
@@ -1517,17 +1517,16 @@ def gauge_capability(read: MsaFacts, selection: GaugeCapability) -> ClauseProof:
             for index in indices
             if index.value is not None
         ]
-        checks.extend(pair)
-        if not absent and all(check.status in {"PASS", "NG"} for check in pair):
+        for check in pair:
+            outcomes.extend(check.outcomes)
+            targets.extend(check.target_checks)
+        if ratings and not absent and all(check.status in {"PASS", "NG"} for check in pair):
             acceptable = all(check.status == "PASS" for check in pair)
+            outcomes.append(Met(point_id=f"{where}/rating", witnesses=tuple(rating.source for rating in ratings), summary="已核对同组原判与实测达标情况"))
             for rating in ratings:
                 if rating.raw != acceptable:
                     notes.append(f"登记冲突：{where}判定栏标“{rating.source.excerpt}”，与实测值{'不' if rating.raw else ''}达标矛盾，以实测值为准")
-    if outcomes:
-        checks.append(table_proof(read, outcomes))
-    reviewed = len(requirement) + sum(len(group.ratings) for group in groups)
-    scope = ReadScope(total=reviewed, checked=reviewed, searched_sources=read.searched_sources()) if reviewed and not outcomes else None
-    return proof_all(*checks, notes=tuple(notes), scope=scope)
+    return ClauseProof.from_points(outcomes, read.searched_sources(), notes=notes, target_checks=tuple(targets))
 
 
 def _kappa_values(report: Report) -> str:

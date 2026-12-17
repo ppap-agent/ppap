@@ -175,6 +175,69 @@ def test_native_cgk_table_requires_readable_values_on_the_original_page(tmp_path
         assert not found(outcome, ScopeDefect, TargetDefect)
 
 
+@pytest.mark.parametrize(
+    ("cgk", "rating", "break_page", "expected"),
+    [("1.33", "不合格。", False, "PASS"), ("1.32", "合格。", False, "NG"), ("1.6", "合格。", True, "UNABLE")],
+)
+def test_cgk_pdf_subscripts_and_merged_measurements_belong_to_one_assessment(tmp_path, cgk, rating, break_page, expected):
+    import fitz
+
+    path = tmp_path / "study.pdf"
+    studies = [("g =", "1.50", ""), ("gk =", cgk, rating)]
+    with fitz.open() as pdf:
+        for rows in [studies[:1], studies[1:]] if break_page else [studies]:
+            page = pdf.new_page()
+            bottom = 60 + 80 * len(rows)
+            for x in (20, 140, 320, 420):
+                page.draw_line((x, 20), (x, bottom))
+            page.draw_line((220, 20), (220, 60))  # The measured values span two columns.
+            for y in range(20, bottom + 1, 40):
+                page.draw_line((20, y), (420, y))
+            page.insert_text((32, 45), "Capability Index")
+            for i, (subscript, value, printed) in enumerate(rows):
+                y = 125 + 80 * i
+                page.insert_text((32, y - 40), "C")
+                page.insert_text((32, y), subscript)
+                page.insert_text((160, y), value)
+                if printed:
+                    page.insert_text((330, y), printed, fontname="china-s")
+        pdf.save(path)
+    result = clause_5(path)
+    assert result.status == expected
+    comparisons = [item for item in result.proof.outcomes if item.kind == "met" and (item.point_id or "").endswith("/rating")]
+    if break_page:
+        assert not comparisons and found(result, UnreadGap)
+        return
+    (comparison,) = comparisons
+    assert [s.excerpt for s in comparison.witnesses] == [rating]
+    assert any("登记冲突" in note for note in result.proof.notes)
+    sources = result.evidence.sources
+    assert len({s.locator for s in sources if s.excerpt == "C"}) == 2
+    assert {"g=", "gk=", "1.50", cgk} <= {"".join(s.excerpt.split()) for s in sources}
+    assert {t.field for t in result.proof.target_checks} == {"Cg", "Cgk"}
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        ([["甲", "C"], [None, "g =", 1.5], ["乙", "C"], [None, "gk =", 1.6]], "NG"),
+        ([[None, "C"], ["甲", "g =", 1.5], [None, "C"], ["乙", "gk =", 1.6]], "NG"),
+        ([["C"], ["g =", 1.5], ["C"], ["gk =", None, "合格"]], "NG"),
+        ([["C"], ["g =", 1.5], ["C"], ["gk =", 1.6, "合格"], ["要求：Cg、Cgk ≥ 1.67"]], "UNABLE"),
+        ([["C"], ["g =", 1.5], ["C"], ["gk =", "〔看不清〕", "合格"]], "UNABLE"),
+        ([["C"], ["g =", 1.5], ["C"], ["gk =", 1.6], ["其他研究"], ["判定", "NG"]], "PASS"),
+        ([["Cg", 1.5], ["Cgk", 1.6], ["判定标准", "NG"]], "PASS"),
+    ],
+)
+def test_cgk_does_not_confirm_a_rating_without_comparable_operands_in_its_group(tmp_path, rows, expected):
+    result = clause_5(source(tmp_path, "study", [("能力指数", rows)]))
+    assert result.status == expected
+    assert not any(item.kind == "met" and (item.point_id or "").endswith("/rating") for item in result.proof.outcomes)
+    assert not any("登记冲突" in note for note in result.proof.notes)
+    if expected == "UNABLE":
+        assert result.proof.scope.checked < result.proof.scope.total
+
+
 def test_each_plan_has_to_pass_once_when_another_has_no_outgoing_inspection(tmp_path):
     target = source(tmp_path, "measurement", [("说明", [["研究资料"]])])
     inactive = source(tmp_path, "plan-one", [("控制计划", [["零件号", "F123456789"], ["工序名称/操作描述", "评价/测量技术"], ["铆接", "人工"]])])

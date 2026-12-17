@@ -267,7 +267,7 @@ _STUDY_LAYOUT = (
 @dataclass(frozen=True)
 class GaugeIndex:
     field: Literal["Cg", "Cgk"]
-    label: EvidenceSource
+    labels: tuple[EvidenceSource, ...]
     value: Read[str] | Unread | None  # None only for a label with no result.
     missing: tuple[EvidenceSource, ...] = ()
 
@@ -279,7 +279,11 @@ class GaugeBlock(NamedTuple):
 
 
 _INDEX_LIMIT = re.compile(r"cgk?(?:均)?(?:应|须)?(?:不低于|大于等于|>=?|≥|=|:)?([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?![\d./-])")
-_INDEX_RATING = {"是": True, "yes": True, "是yes": True, "ok": True, "否": False, "no": False, "否no": False, "ng": False}
+_INDEX_RATING = {"是": True, "yes": True, "是yes": True, "ok": True, "合格": True, "否": False, "no": False, "否no": False, "ng": False, "不合格": False}
+
+
+def _index_rating(text: str | None) -> bool | None:
+    return _INDEX_RATING.get(_c(text).rstrip("。.!！"))
 
 
 class ListedFeature(NamedTuple):
@@ -1141,23 +1145,25 @@ class MsaFacts(TableRead):
                         self.feature_places.setdefault((where, name, special, gauge), []).append((*identity, *places))
         return rows, parts, sheets
 
-    def _index_value(self, ws: Any, row: int, col: int, field: Literal["Cg", "Cgk"], label: EvidenceSource, owner: int | None = None) -> GaugeIndex:
+    def _index_value(self, ws: Any, row: int, col: int, field: Literal["Cg", "Cgk"], labels: tuple[EvidenceSource, ...], owner: int | None = None) -> GaugeIndex:
         cell = ws.cell(row, col)
         if not _text(cell.value) or cell.data_type == "e":
             missing = () if self.doc.path.suffix.lower() == ".pdf" else tuple(self.facts.cite(ws, row, c) for c in (owner, col) if c)
-            return GaugeIndex(field, label, None, missing)
+            return GaugeIndex(field, labels, None, missing)
         source = self.facts.cite(ws, row, col)
-        return GaugeIndex(field, label, Read(source.excerpt, source))
+        return GaugeIndex(field, labels, Read(source.excerpt, source))
 
-    def _gauge_index(self, ctx: RuleContext, ws: Any, grid: dict, row: int, column: int, field: Literal["Cg", "Cgk"]) -> tuple[GaugeIndex, int]:
+    def _gauge_index(self, ctx: RuleContext, ws: Any, grid: dict, start_row: int, row: int, column: int, field: Literal["Cg", "Cgk"]) -> tuple[GaugeIndex, int]:
         """A result can follow its own label or occupy the neighbouring value cell."""
-        label = self.facts.cite(ws, row, column)
+        labels = tuple(self.facts.cite(ws, r, column) for r in range(start_row, row + 1))
+        label = labels[-1]
+        expected = _c(field) if start_row == row else _c(field)[1:]
         name = re.split(r"[:：=]", label.excerpt, maxsplit=1)[0].strip()
-        inline = inline_field_value(label.excerpt, name) if _c(name) == _c(field) else None
+        inline = inline_field_value(label.excerpt, name) if _c(name) == expected else None
         if inline:
-            return GaugeIndex(field, label, Read(inline, label, inline_label=name)), column
-        if _c(label.excerpt) not in {_c(field), _c(field) + "="}:
-            return GaugeIndex(field, label, Unread("无法从原标签定位指数值", label)), column
+            return GaugeIndex(field, labels, Read(inline, label, inline_label=name)), column
+        if _c(label.excerpt) not in {expected, expected + "="}:
+            return GaugeIndex(field, labels, Unread("无法从原标签定位指数值", label)), column
         merged = ctx.ops.get_detailed_merge_info(ws, row, column)
         start = (merged.max_col if merged else column) + 1
         # A separate equals sign can bridge spacer columns. With no such
@@ -1167,36 +1173,49 @@ class MsaFacts(TableRead):
             following = following[1:]
         elif following and following[0][0] != start:
             if decimal_value(following[0][1]) is not None:
-                return GaugeIndex(field, label, Unread("空格后的数值未能对应到本指数", label)), column
+                return GaugeIndex(field, labels, Unread("空格后的数值未能对应到本指数", label)), column
             following = []
         if not following:
-            return GaugeIndex(field, label, None), column
+            return GaugeIndex(field, labels, None), column
         col, _ = following[0]
-        return self._index_value(ws, row, col, field, label), col
+        return self._index_value(ws, row, col, field, labels), col
 
-    def _index_ratings(self, ws: Any, grid: dict, row: int, column: int, word: str) -> Iterator[Read[bool]]:
+    def _index_ratings(self, ws: Any, grid: dict, row: int, column: int, end: int) -> Iterator[Read[bool]]:
         """A literal rating or the marked option. A printed list of unmarked options proves neither."""
+        # A horizontal form prints the result just after the pair. A vertical form may instead
+        # put a named rating field on the next line, aligned with the index labels.
+        word = _c(grid.get((row, end + 1)))
+        if (rating := _index_rating(word)) is not None:
+            if _index_rating(grid.get((row, end + 2))) is None:
+                yield Read(rating, self.facts.cite(ws, row, end + 1))
+            return
+        if re.split(r"[:=]", word, maxsplit=1)[0] in {"判定", "是否合适"}:
+            column = end + 1
+        else:
+            word = _c(grid.get((row + 1, column)))
+            if re.split(r"[:=]", word, maxsplit=1)[0] not in {"判定", "是否合适"} or self.facts.page_of(ws, row + 1, column) != self.facts.page_of(ws, row, end):
+                return
+            row += 1
         label = self.facts.cite(ws, row, column)
-        if (rating := _INDEX_RATING.get(re.split(r"[:=]", word)[-1])) is not None:
+        if (rating := _index_rating(re.split(r"[:=]", word)[-1])) is not None:
             yield Read(rating, label)
             return
         marks = self.right(grid, row, column, gap=8)
-        if len(marks) == 1 and (rating := _INDEX_RATING.get(_c(marks[0][1]))) is not None:
+        if len(marks) == 1 and (rating := _index_rating(marks[0][1])) is not None:
             yield Read(rating, self.facts.cite(ws, row, marks[0][0]), label)
         for (c, mark), (col, value) in zip(marks, marks[1:]):
-            if c + 1 == col and _c(mark) in ("x", "√", "✓", "✔", "×", "■", "☑") and (rating := _INDEX_RATING.get(_c(value))) is not None:
+            if c + 1 == col and _c(mark) in ("x", "√", "✓", "✔", "×", "■", "☑") and (rating := _index_rating(value)) is not None:
                 self.cite(ws, row, c)
                 yield Read(rating, self.facts.cite(ws, row, col), label)
 
     def cgk_blocks(self, ctx: RuleContext) -> tuple[list[GaugeBlock], list[Read[Decimal] | Unread]]:
-        """Each row owns its indices and rating. An isolated rating needs a unique assessment."""
+        """Only neighbouring indices and ratings in one assessment may be paired."""
         groups: list[GaugeBlock] = []
         requirement: list[Read[Decimal] | Unread] = []
         for ws in ctx.workbook.worksheets if ctx.workbook is not None else ():
             grid = self.grid(ctx, ws)
-            first_group = len(groups)
-            ratings: dict[tuple[int, int], tuple[Read[bool], ...]] = {}
-            indices: dict[tuple[int, int], tuple[GaugeIndex, int]] = {}
+            # Label start -> observation and bottom right of its value. A PDF subscript can occupy a separate row.
+            indices: dict[tuple[int, int], tuple[GaugeIndex, int, int]] = {}
             rows = sorted({row for row, _ in grid})
             below = dict(zip(rows, rows[1:]))
             above = dict(zip(rows[1:], rows))
@@ -1214,12 +1233,16 @@ class MsaFacts(TableRead):
                 label = re.split(r"[:=]", word, maxsplit=1)[0]
                 if (row, column) in headings:
                     continue
+                start = row
+                if label in {"g", "gk"} and "=" in word and _c(grid.get((row - 1, column))) == "c" and self.facts.page_of(ws, row - 1, column) == self.facts.page_of(ws, row, column):
+                    start = row - 1
+                    label = "c" + label
                 if word in {"cg", "cgk"} and {word, _c(grid.get((row, column + 1)))} == {"cg", "cgk"}:
                     # Two adjacent column headings bind the operands of each data row.
                     headings.add((row, column + 1))
                     cg, cgk = (column, column + 1) if word == "cg" else (column + 1, column)
                     left, right = self.facts.cite(ws, row, cg), self.facts.cite(ws, row, cgk)
-                    start = len(groups)
+                    before = len(groups)
                     declared = column + 2
                     rating_label = None
                     if _c(grid.get((row, declared))) in {"判定", "是否合适"}:
@@ -1235,17 +1258,19 @@ class MsaFacts(TableRead):
                             decimal_value(grid[r, c]) is not None or _c(grid[r, c]) in _PLACEHOLDERS or grid[r, c] == UNREADABLE or ws.cell(r, c).data_type == "e" for c in (cg, cgk) if c in written
                         ):
                             break
-                        pair = self._index_value(ws, r, cg, "Cg", left, key), self._index_value(ws, r, cgk, "Cgk", right, key)
-                        rating = _INDEX_RATING.get(_c(grid.get((r, declared))))
+                        pair = self._index_value(ws, r, cg, "Cg", (left,), key), self._index_value(ws, r, cgk, "Cgk", (right,), key)
+                        rating = _index_rating(grid.get((r, declared)))
                         bound = (Read(rating, self.facts.cite(ws, r, declared), rating_label),) if rating_label and rating is not None else ()
                         groups.append(GaugeBlock(f"“{ws.title}”{ref(r, column)}", pair, bound))
-                    if len(groups) == start:
+                    if len(groups) == before:
                         reason = "未定位到指数表头下的实测值行"
-                        groups.append(GaugeBlock(f"“{ws.title}”{ref(row, column)}", (GaugeIndex("Cg", left, Unread(reason, left)), GaugeIndex("Cgk", right, Unread(reason, right)))))
+                        groups.append(GaugeBlock(f"“{ws.title}”{ref(row, column)}", (GaugeIndex("Cg", (left,), Unread(reason, left)), GaugeIndex("Cgk", (right,), Unread(reason, right)))))
                 elif label in {"cg", "cgk"}:
                     if (row, column) in methods and word == "cgk":
                         continue
-                    indices[row, column] = self._gauge_index(ctx, ws, grid, row, column, "Cg" if label == "cg" else "Cgk")
+                    index, col = self._gauge_index(ctx, ws, grid, start, row, column, "Cg" if label == "cg" else "Cgk")
+                    merged = ctx.ops.get_detailed_merge_info(ws, row, col)
+                    indices[start, column] = index, row, merged.max_col if merged else col
                 elif "要求" in word and ("cg" in word or _c(grid.get((row, column + 1))).startswith("cg")):
                     role = column if "cg" in word else column + 1
                     if role != column:
@@ -1264,10 +1289,8 @@ class MsaFacts(TableRead):
                         requirement.append(Read(Decimal(match[1]), self.facts.cite(ws, row, adjacent), printed))
                     else:
                         requirement.append(Unread("未能确认要求行所指的 Cg/Cgk 阈值", printed))
-                elif label == "判定" or "是否合适" in label:
-                    ratings[row, column] = tuple(self._index_ratings(ws, grid, row, column, word))
             used = set()
-            for site, (first, end) in indices.items():
+            for site, (first, value_row, end) in indices.items():
                 if site in used:
                     continue
                 row, column = site
@@ -1277,19 +1300,26 @@ class MsaFacts(TableRead):
                 last = site
                 prior = above.get(row, 0)
                 separate_headings = (prior, column) in grid and (prior, end + 1) in grid and (prior, column) not in indices
-                for other in ((below.get(row, 0), column), (row, end + 1)):
+                for other in ((below.get(value_row, 0), column), (row, end + 1)):
                     if other[0] == row and separate_headings:
                         continue
-                    if other not in used and other in indices and (second := indices[other][0]).field != first.field:
-                        block = (first, second)
-                        last = other
-                        used.add(other)
-                        break
-                following = ratings.pop((last[0], indices[last][1] + 1), ())
+                    if other in used or other not in indices or (second := indices[other][0]).field == first.field:
+                        continue
+                    if self.facts.page_of(ws, *site) != self.facts.page_of(ws, *other):
+                        continue
+                    if other[0] != row:
+                        # Two named studies can be stacked with no blank row or repeated heading.
+                        first_name = _c(grid.get((row, column - 1)) or grid.get((value_row, column - 1)))
+                        second_name = _c(grid.get((other[0], column - 1)) or grid.get((indices[other][1], column - 1)))
+                        if first_name and second_name and first_name != second_name:
+                            continue
+                    block = (first, second)
+                    last = other
+                    used.add(other)
+                    break
+                _, r, c = indices[last]
+                following = tuple(self._index_ratings(ws, grid, r, column, c)) if len(block) == 2 else ()
                 groups.append(GaugeBlock(f"“{ws.title}”{ref(row, column)}", block, following))
-            if ratings and len(groups) == first_group + 1:
-                isolated = tuple(rating for options in ratings.values() for rating in options)
-                groups[-1] = groups[-1]._replace(ratings=(*groups[-1].ratings, *isolated))
         return groups, requirement
 
     def list_rows(self, ctx: RuleContext, item: Any) -> list[ListedFeature] | None:
