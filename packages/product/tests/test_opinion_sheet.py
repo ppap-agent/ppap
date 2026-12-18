@@ -144,7 +144,7 @@ def test_one_missing_document_across_files_is_one_item_under_the_missing_documen
     sheet = opinion(round, files)
 
     plan, chart, missing = sheet.sheet.groups
-    # Groups follow the files' order; the same field in two files is two obligations (INV-05). A PDF is located to its
+    # Groups follow the files' order; the same field in two files is two obligations. A PDF is located to its
     # page.
     assert [(group.key, group.kind, group.document, group.file, group.count) for group in (plan, chart, missing)] == [
         ("g1", "file", "控制计划", "控制计划.xlsx", 1),
@@ -153,12 +153,12 @@ def test_one_missing_document_across_files_is_one_item_under_the_missing_documen
     ]
     assert plan.rows == (Row("1-1", "工作表「CP」B2", "“件号”没有填写", "需要：“件号”填写实际内容。", "《控制计划》第 1 条"),)
     assert chart.rows == (Row("1-2", "第 2 页", "“件号”没有填写", "需要：“件号”填写实际内容。", "《过程流程图》第 1 条"),)
-    # The same document for the same part is one obligation (INV-07), only under the missing documents: no place, no
+    # The same document for the same part is one obligation, only under the missing documents: no place, no
     # basis and no 「另见」 in the files that reported it.
     # It says which documents need it, by type, no clause cited, and the file the part number was read from (the point's
     # source): both checks read it from the control plan, so the flow chart is not said to write it.
     assert missing.rows == (Row("1-3", "", "缺少零件号 L120-01 的《潜在过程失效模式及后果分析》（《控制计划》《过程流程图》要用到；控制计划.xlsx 写的零件号是 L120-01）", "补交。", ""),)
-    # It fixes both clauses (INV-01): what the package report counts behind it, never shown in the records.
+    # It fixes both clauses: what the package report counts behind it, never shown in the records.
     assert project_round(number=1, customer="UAES", **bundle(round, files)).findings["1-3"] == (("plan", "CP:1"), ("chart", "PFD:1"))
     assert sheet.markdown.split(LEAD)[0] == "**PPAP 第 1 轮意见 · 需修改 3 处（改 2 处、补交 1 份文件）**\n\n控制计划 1 处 · 过程流程图 1 处 · 缺少的文件 1 份\n\n"
     assert "**缺少的文件 · 1 份**\n\n1-3）缺少零件号 L120-01 的《潜在过程失效模式及后果分析》（《控制计划》《过程流程图》要用到；控制计划.xlsx 写的零件号是 L120-01） → 补交。\n" in sheet.markdown
@@ -1079,7 +1079,7 @@ def proof_source(fid, ref, excerpt=""):
 
 
 def test_a_proven_defect_the_opinion_cannot_list_leaves_its_clause_marked_unfinished():
-    """INV-04: the supplier is never told a clause needs less than its proof found."""
+    """The supplier is never told a clause needs less than its proof found."""
     from audit.models import EvidenceSource
     from audit.proofs import NonEmptyExpect, TargetDefect
 
@@ -1094,10 +1094,10 @@ def test_a_proven_defect_the_opinion_cannot_list_leaves_its_clause_marked_unfini
         return items(opinion(round, [file_row("plan", "CP.xlsx", "控制计划")]))
 
     both = rows([cell("plan", "A2"), cell("plan", "D5")])
-    assert [row.problem for row in both] == ["“件号”没有填写", "“频次”没有填写"] and not any("本条还有其他要求" in row.fix for row in both)
+    assert [row.problem for row in both] == ["「件号」未填写", "「频次」未填写"] and not any("本条还有其他要求" in row.fix for row in both)
     # The frozen round kept no evidence row for the second place: nothing authorizes showing that defect.
     (only,) = rows([cell("plan", "A2")])
-    assert only.problem == "“件号”没有填写" and "本条还有其他要求" in only.fix
+    assert only.problem == "「件号」未填写" and "本条还有其他要求" in only.fix
 
 
 def test_an_unlocated_gap_never_borrows_a_sibling_points_pages():
@@ -1316,7 +1316,7 @@ def test_a_proved_defect_reaches_the_opinion_in_the_projections_words_and_a_gap_
         )
     )
     sheet = opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划")])
-    assert items(sheet) == [Row("1-1", "工作表「CP」B2", "“件号”没有填写", "需要：“件号”填写实际内容。", "《控制计划》第 1 条")]
+    assert items(sheet) == [Row("1-1", "工作表「CP」B2", "「件号」未填写", "请补充填写有效的「件号」。", "《控制计划》第 1 条")]
     # What the checker could not decide says what to look at; without it, the clause alone. Neither is a supplier item.
     assert [(check.location, check.check) for check in sheet.sheet.checks] == [("工作表「CP」C3", "请规则负责人澄清「颜色相近」：按哪一级色差判断？"), ("", "核对《控制计划》第 3 条")]
     assert [check.category for check in sheet.sheet.checks] == ["rule", "customer"]
@@ -1376,7 +1376,7 @@ def test_a_resolved_dependent_waits_on_its_prerequisite_and_an_unresolved_one_st
 
     resolved = run("part")
     (row,) = items(resolved)
-    assert row.fix == "需要：“件号”填写实际内容。改好后将一并重新核对《控制计划》第 2 条。" and resolved.sheet.checks == ()
+    assert row.fix == "请补充填写有效的「件号」。改好后将一并重新核对《控制计划》第 2 条。" and resolved.sheet.checks == ()
     loose = run("other")
     assert [check.check for check in loose.sheet.checks] == ["前提尚未确认，本项暂不能完成核对；前提明确后重新检查本项。"]
 
@@ -1453,8 +1453,8 @@ def test_ng_clause_with_both_supplier_defect_and_sqe_gap_emits_both_lists():
     round = proved(frozen([target("plan", "控制计划", [("CP:1", "须写明件号并由负责人签字")])], [result("plan", "CP:1", "NG", sources=[a], points=[defect, unread])]))
     built = opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划")])
     assert built.conclusion == "NG"
-    assert [row.problem for row in items(built)] == ["“件号”没有填写"]
-    assert [(check.check, check.category) for check in built.sheet.checks] == [("未能核对签署栏签字：扫描页模糊未核实。", "technical")]
+    assert [row.problem for row in items(built)] == ["「件号」未填写"]
+    assert [(check.check, check.category) for check in built.sheet.checks] == [("待核实「签署栏签字」：扫描页模糊未核实。", "technical")]
 
 
 def test_a_shared_rule_name_keeps_the_document_type_of_the_selected_customer():

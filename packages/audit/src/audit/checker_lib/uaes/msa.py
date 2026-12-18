@@ -255,12 +255,12 @@ class StudyLayout(ModelObservation):
 
 
 _STUDY_LAYOUT = (
-    "检查完整工作表。有放大图时，它与全图是同一张表，以放大图核对身份栏。"
+    "检查完整工作表。有放大图时，它与全图是同一张表，以放大图核对身份栏与底部汇总区。"
     "逐字照录零件号值 part_number 和第一个评价者栏标题 appraiser_heading（保留标题文字，不能只填组号或人名）。"
     "从表头、表体、图形、备注中逐一摘录实际量具名称 gauge_names 和所判的具体特性或尺寸 measured_features。"
     "零件名、表单编号、分析方法、评价者、通用试验结果类别和统计量均不能替代这两种原文。没有写的文字字段填空串，列表填空数组。"
-    "不需要抄录每次试验的数值。只有完整看清研究对象的标识与所有可能补充说明的区域才填 complete，"
-    "相关区域遮挡、截断、模糊、含混或有多份研究均填 uncertain。"
+    "不需要抄录每次试验的数值。单元格列宽导致的常规结论套话、交叉统计表或辅助列文字局部截断（宿主已读取单元格完整原文）不影响完整度；"
+    "只要看清研究对象的标识区、备注区及所有图形且未见多份研究即填 complete，标识区或图形遮挡、模糊、含混或有多份研究填 uncertain。"
 )
 
 
@@ -1057,15 +1057,25 @@ class MsaFacts(TableRead):
             return None
         # Numeric trial grids can make the identifying fields illegible at sheet scale.
         # Keep the full view and enlarge the part and appraiser fields together.
-        top_heading = min(headings)
-        bottom = max(top_heading[0], *(row for _ws, row, _col in report.identity_cells)) + 1
-        detail = None
+        top_headings = [row for row, _col in headings if row <= 25] or [min(headings)[0]]
+        bottom = max(*top_headings, *(row for _ws, row, _col in report.identity_cells)) + 1
+        zooms: list[str] = []
         if bottom * 2 < extent[0]:
             right = max(col for row, col in grid if row <= bottom)
             right = max([right, *(merged.max_col for merged in ws.merged_cells.ranges if merged.min_row <= bottom)])
-            detail = f"A1:{ref(bottom, right)}"
+            zooms.append(f"A1:{ref(bottom, right)}")
+            footer_rows = sorted({row for (row, _col), val in grid.items() if row > bottom and len(re.sub(r"[\d.\-+%\s]+", "", val)) >= 2})
+            if footer_rows and footer_rows[0] > bottom + 10:
+                f_min, f_max = footer_rows[0], max([footer_rows[-1], *(merged.max_row for merged in ws.merged_cells.ranges if merged.min_row >= footer_rows[0])])
+                f_right = max([*(col for row, col in grid if f_min <= row <= f_max), *(merged.max_col for merged in ws.merged_cells.ranges if merged.min_row >= f_min)])
+                if f_max - f_min + 1 > 36:
+                    mid = (f_min + f_max) // 2
+                    zooms.append(f"A{f_min}:{ref(mid, f_right)}")
+                    zooms.append(f"A{mid + 1}:{ref(f_max, f_right)}")
+                else:
+                    zooms.append(f"A{f_min}:{ref(f_max, f_right)}")
         cache[version] = None
-        reading = survey.read_sheet(doc, ws.title, f"A1:{ref(*extent)}", _STUDY_LAYOUT, StudyLayout, detail=detail)
+        reading = survey.read_sheet(doc, ws.title, f"A1:{ref(*extent)}", _STUDY_LAYOUT, StudyLayout, detail=zooms or None)
         if reading is None:
             return None
         layout, frame = reading
@@ -1868,10 +1878,11 @@ class MsaFacts(TableRead):
         characteristic = [value for _, _, value in parameter_cells]
         report.parameter_units, report.limit_units = located([*unit_places["parameter"], *common]), located([*unit_places["limit"], *common])
         report.study_cells = tuple(dict.fromkeys((ws, r, c) for r, c, _ in (*parameter_cells, *limit_cells, *unit_places["parameter"], *unit_places["limit"], *common)))
-        report.studied = tuple(v for v in characteristic if _c(v) not in _PLACEHOLDERS)
+        outcome_scales = {"go/no-go", "go/nogo", "gonogo", "ok/ng", "okng", "pass/fail", "passfail"}
+        report.studied = tuple(v for v in characteristic if _c(v) not in _PLACEHOLDERS and _c(v) not in outcome_scales)
         report.observations["feature"] = [(v, (ws, r, c)) for r, c, v in parameter_cells if v in report.studied]
         limits = [value for _, _, value in limit_cells]
-        report.limits = tuple(v for v in limits if _c(v) not in _PLACEHOLDERS)
+        report.limits = tuple(v for v in limits if _c(v) not in _PLACEHOLDERS and _c(v) not in outcome_scales)
         characteristic += limits
         id_labels = {compact(label) for label in resources.PART_NUMBER_FIELDS}
         name_labels = {compact(label) for label in resources.PART_NAME_AS_NUMBER_FIELDS}
@@ -2207,6 +2218,13 @@ def characteristic_match(name: str, requirement: str, report: Report, *, unique_
     alone cannot identify a feature; unresolved specs and duplicate identities stay open."""
     written = {_c(v) for v in report.studied if _c(v) and _c(v) not in _PLACEHOLDERS}
     if not written:
+        if (
+            report.names
+            and not report.limits
+            and (report.parameter_sources or report.limit_sources)
+            and all(_c(str(src.text)) in _PLACEHOLDERS for src in (*report.parameter_sources, *report.limit_sources))
+        ):
+            return False
         return None
     if _other_feature(name, requirement, report.studied):
         return False

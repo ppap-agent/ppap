@@ -320,3 +320,42 @@ def test_batch_projection_updates_with_observed_pace_and_partial_last_wave(monke
         pace.completed(16)
         pace.completed(17)
     assert estimates == [160, 150, 45]
+
+
+def test_round_runtime_reuses_identical_text_observations_across_clauses_while_preserving_clause_receipts(monkeypatch):
+    calls = []
+
+    def respond(task, *, prompt, **kwargs):
+        calls.append((task, prompt))
+        return SimpleNamespace(output={key: {"state": "accept"} for key in json.loads(prompt)})
+
+    monkeypatch.setattr(ai, "run_json", respond)
+    store = {}
+
+    def cache_text_observation(key, operation):
+        if key not in store:
+            store[key] = operation()
+        return store[key]
+
+    shared_runtime = SimpleNamespace(allow_model_tools=True, cache_text_observation=cache_text_observation)
+    clause_a = ClauseExecution("CP:7", None)
+    clause_b = ClauseExecution("CP:8", None)
+    with bind_runtime(shared_runtime):
+        for clause in (clause_a, clause_b):
+            token = active_clause.set(clause)
+            try:
+                assert _studies(["客户特批通过"]) == {("conclusion", "客户特批通过"): "accept"}
+            finally:
+                active_clause.reset(token)
+
+    assert len(calls) == 1
+    assert len(clause_a.text_readings) == len(clause_b.text_readings) == 1
+    assert clause_a.text_readings == clause_b.text_readings
+    # Host ProofChecker replay of clause_b without any live model call must still verify cleanly.
+    replay_b = ClauseExecution("CP:8", None, supplied=FrozenObservations(tuple(clause_b.text_readings), ()))
+    token = active_clause.set(replay_b)
+    try:
+        with bind_runtime(SimpleNamespace(allow_model_tools=False)):
+            assert _studies(["客户特批通过"]) == {("conclusion", "客户特批通过"): "accept"}
+    finally:
+        active_clause.reset(token)

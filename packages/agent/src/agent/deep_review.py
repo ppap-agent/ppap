@@ -685,8 +685,17 @@ def stage_review(
             if gap.merge_scope != "clause" and gap.sources:
                 shared.setdefault(gap, []).append(clause)
     # A common fact can be read once, but each clause still has its own predicate and receipt.
+    priority_clauses = [
+        clause
+        for clause, act in sorted(
+            options.items(),
+            key=lambda pair: (0 if pair[1].get("unread") else (1 if ("observations" in pair[1] or pair[1].get("discovery")) else (2 if "amend_evidence" in pair[1] else 3)),),
+        )
+        if len(act) > 1
+    ]
     plan = {
         "clauses": options,
+        "priority_clauses": priority_clauses,
         "shared_reads": [{"clauses": ids, "point_id": gap.point_id} for gap, ids in shared.items() if len(ids) > 1],
     }
     (stage / "review-plan.json").write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")

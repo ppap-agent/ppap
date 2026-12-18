@@ -900,6 +900,8 @@ class AuditDiagnosticAction(TypedDict):
     """An evidenced next step, not a new verdict or an edit inferred from the first source."""
 
     point_id: str
+    point_ids: NotRequired[list[str]]
+    occurrence_count: NotRequired[int]
     kind: str
     action_kind: Literal["complete_field", "verify", "blocked", "supply", "reread", "clarify", "review"]
     problem: str

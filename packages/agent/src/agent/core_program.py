@@ -223,6 +223,7 @@ def run_audit_manifest(inputs: Path, work: Path, credentials: Path) -> None:
                 on_read_estimate=lambda seconds: _write_progress(work, Progress(phase="checking", read_seconds_left=seconds)),
             ),
             unavailable_sources=unavailable,
+            recover_gaps=job.analysis_mode == "standard" and job.allow_model_calls and grant is not None,
             on_task=lambda index: report("check", index),
             on_finished=lambda index: report("check", index, ended=True),
             on_clause=lambda index, count: report("check", index, clauses=count),

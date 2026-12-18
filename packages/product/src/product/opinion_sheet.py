@@ -1,6 +1,6 @@
 """The 审核意见 of one finished round: a pure projection of its frozen result (#389).
 
-No model call, no checker run and no document read (INV-11, INV-14): the same frozen inputs give the same text. It also
+No model call, no checker run and no document read: the same frozen inputs give the same text. It also
 decides the round's one conclusion for 「PPAP 审核结论」:
 
 - a failed round or a blocking read interruption leaves the conclusion blank. A partial result keeps verified items;
@@ -17,7 +17,7 @@ reader needs to judge, numbered ``k-Sn``. Within a file items follow their place
 page; paragraph before table), not their level. An item is numbered in the file that raised it (the first, when several
 did) with that file's places first; every other audited file it raised or has a place in says 「另见」. Supplier items
 are only the verified diagnostic actions (``documents.diagnostic_actions``, which words their ``problem`` and ``fix``
-itself), merged by their obligation key (INV-05, INV-07; a level is neither shown nor used to sort: the package
+itself), merged by their obligation key (a level is neither shown nor used to sort: the package
 report shows each finding's own); an NG clause without one keeps its own item with the checker's words and the static
 ``GENERIC_FIX``, never a clause sentence sliced into a fix or a fix read back from prose. Beyond that only what is certainly one thing is merged: a missing document by its exact name and part number,
 and a batch-level finding across files of one type (by typed ``ProofPoint`` signature on the shared original places or
@@ -398,18 +398,20 @@ def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _I
                 sources = action.get("sources", ())
                 row.add("files", [round.name(fid)]).add("fids", [fid]).add("locations", round.places(fid, sources)).add("sites", round.sites(sources))
                 row.add("texts", [_clean(action["problem"])]).add("actions", [_clean(action["fix"])])
-                sig, batch_key = _point_signature(action, points.get(str(action.get("point_id"))), is_v2=is_v2)
-                if sig:
-                    row.add("signatures", [sig])
-                if batch_key and row.batch_key is None:
-                    row.batch_key = batch_key
+                pids = [str(pid) for pid in (action.get("point_ids") or (action.get("point_id"),)) if pid]
+                for pid in pids:
+                    sig, batch_key = _point_signature(action, points.get(pid), is_v2=is_v2)
+                    if sig:
+                        row.add("signatures", [sig])
+                    if batch_key and row.batch_key is None:
+                        row.batch_key = batch_key
+                    owners[(fid, clause, pid)] = row
                 if doc_name := action.get("missing_document"):
                     part_num = _clean(action.get("part_number"))
                     row.missing = True
                     row.document = row.document or (str(doc_name), part_num)
                     if part_num:
                         row.add("part_files", [str(source.get("file_version_id")) for source in sources if isinstance(source, dict) and source.get("file_version_id")])
-                owners[(fid, clause, str(action.get("point_id")))] = row
                 rows.append(row)
             if actions and not diagnostic_is_complete(check):
                 # A document to hand in is handed in whole and never says it.
@@ -426,7 +428,7 @@ def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _I
             if finding.get("status") == "NG":
                 text = _clean(finding.get("suggestions")) or "不符合条款要求"
                 order = (round.index[fid], len(audit["checks"]))
-                # A result that names no clause is still one of the file's findings (INV-01).
+                # A result that names no clause is still one of the file's findings.
                 items.append(round.item(fid, texts=[text], actions=[GENERIC_FIX], order=order, findings=[(fid, "")]))
     return sorted(items, key=lambda item: item.order), owners
 
@@ -444,7 +446,8 @@ def _asked_reread(action: dict, questions: list[dict]) -> bool:
     """A pending question already asks the SQE to resolve this same located gap."""
     if action.get("kind") != "unread_gap" or not (sources := action.get("sources")):
         return False
-    sites = [(q["file_version_id"], q["locator"]) for q in questions if q.get("file_version_id") and q.get("locator") and q.get("field") == action.get("point_id")]
+    pids = {str(pid) for pid in (action.get("point_ids") or (action.get("point_id"),)) if pid}
+    sites = [(q["file_version_id"], q["locator"]) for q in questions if q.get("file_version_id") and q.get("locator") and q.get("field") in pids]
     return all((s.get("file_version_id"), s.get("locator")) in sites for s in sources)
 
 
@@ -493,11 +496,12 @@ def _undecided(round: _Round, owners: dict[tuple[str, str, str], _Item]) -> tupl
                 interruption = round.item(fid, actions=[f"{clause} {check['scope_notice']}"], bases=[basis], findings=found)
                 failed_reads = {pid for pid, point in points.items() if point.get("kind") == "unread_gap" and point.get("failure")}
                 for gap in gaps:
-                    if gap.get("point_id") in failed_reads:
+                    gap_pids = {str(pid) for pid in (gap.get("point_ids") or (gap.get("point_id"),)) if pid}
+                    if gap_pids & failed_reads:
                         sources = gap.get("sources", ())
                         interruption.add("locations", round.places(fid, sources)).add("sites", round.sites(sources))
                 technical.append(interruption)
-                gaps = [gap for gap in gaps if gap.get("point_id") not in failed_reads]
+                gaps = [gap for gap in gaps if not ({str(pid) for pid in (gap.get("point_ids") or (gap.get("point_id"),)) if pid} & failed_reads)]
                 if not any(prompts) and not gaps:
                     continue
             elif outcome not in {"UNABLE", "uncovered"} and not (outcome == "NG" and (any(prompts) or gaps)):
@@ -527,11 +531,12 @@ def _undecided(round: _Round, owners: dict[tuple[str, str, str], _Item]) -> tupl
                             sources = check.get("evidence", ())
                         row.add("files", [round.name(fid)]).add("fids", [fid]).add("locations", round.places(fid, sources)).add("sites", round.sites(sources))
                         row.add("actions", [_clean(action["instruction"])]).add("bases", [basis]).add("findings", found)
-                        sig, batch_key = _point_signature(action, points.get(str(action.get("point_id"))), is_v2=is_v2)
-                        if sig:
-                            row.add("signatures", [sig])
-                        if batch_key and row.batch_key is None:
-                            row.batch_key = batch_key
+                        for pid in action.get("point_ids") or (action.get("point_id"),):
+                            sig, batch_key = _point_signature(action, points.get(str(pid)), is_v2=is_v2)
+                            if sig:
+                                row.add("signatures", [sig])
+                            if batch_key and row.batch_key is None:
+                                row.batch_key = batch_key
                 else:
                     row = round.item(fid, actions=[basis.check()], bases=[basis], findings=found)
                     sources = check.get("evidence", ())
@@ -546,7 +551,13 @@ def _undecided(round: _Round, owners: dict[tuple[str, str, str], _Item]) -> tupl
                 shared = (question["field"], question["prompt"]) if shares_batch_answer(question) else None
                 parts.setdefault(shared, []).append((question, prompt))
             for shared, part in parts.items():
-                row = round.item(fid, actions=[prompt for _question, prompt in part], bases=[basis], batch_question=shared, findings=found)
+                raw_prompts = [prompt for _question, prompt in part]
+                unique_prompts = list(dict.fromkeys(raw_prompts))
+                if is_v2 and len(part) > 3 and len(unique_prompts) > 3:
+                    shown_prompts = [f"共 {len(part)} 处待确认（如：{unique_prompts[0]}；{unique_prompts[1]}等）"]
+                else:
+                    shown_prompts = raw_prompts
+                row = round.item(fid, actions=shown_prompts, bases=[basis], batch_question=shared, findings=found)
                 # A question says where to look: its own place, not every cell the checker read on the way.
                 asked = [question for question, _prompt in part if place_label(question.get("locator"))]
                 sources = asked if is_v2 or asked else [*check.get("evidence", ()), *questions]
@@ -565,7 +576,7 @@ def _undecided(round: _Round, owners: dict[tuple[str, str, str], _Item]) -> tupl
 
 
 def _absorb(kept: _Item, other: _Item, *, words: bool = True) -> None:
-    """``other`` is the same thing as ``kept``: one item, every file, place and clause of both kept (INV-01)."""
+    """``other`` is the same thing as ``kept``: one item, every file, place and clause of both kept."""
     kept.add("files", other.files).add("fids", other.fids).add("locations", other.locations).add("sites", other.sites).add("signatures", other.signatures)
     kept.add("bases", other.bases).add("rechecks", other.rechecks).add("part_files", other.part_files).add("unfinished", other.unfinished).add("findings", other.findings)
     if words:
@@ -574,14 +585,14 @@ def _absorb(kept: _Item, other: _Item, *, words: bool = True) -> None:
 
 
 def _same_across_files(round: _Round, items: list[_Item]) -> list[_Item]:
-    """Items that are certainly one thing, as one item (INV-07): Schema v2 ``ClauseProof`` items merge strictly by their
+    """Items that are certainly one thing, as one item: Schema v2 ``ClauseProof`` items merge strictly by their
     typed ``ProofPoint`` signature (plus ``batch_key`` or shared original ``places``), while legacy unpointed/v1 items
-    keep their read-only wording+places identity (INV-13). The same obligation on each file's own places is as many
+    keep their read-only wording+places identity. The same obligation on each file's own places is as many
     things as places, each counted; a check whose only words are the clause's fallback (``_Basis.check``) says nothing of
     its own and is never merged. Items of one file are never merged here: two places in one file are two things unless
     the checker says otherwise (its obligation key). A shared text question or batch clarification is one item across the
     files raising it, wherever each puts it. A file of a merged item with no place of its own in it is named in its
-    location (INV-04)."""
+    location."""
     kinds: dict[tuple, list[_Item]] = {}
     for item in items:
         fallback = item.actions == [basis.check() for basis in item.bases]
@@ -613,7 +624,7 @@ def _same_across_files(round: _Round, items: list[_Item]) -> list[_Item]:
 
 
 def _same_document(items: list[_Item]) -> list[_Item]:
-    """Documents to hand in, each once: the same document name and the same part number, exactly (INV-05, INV-07). The
+    """Documents to hand in, each once: the same document name and the same part number, exactly. The
     first keeps its words; the others add the clauses that need it."""
     kept: dict[tuple[str, str], _Item] = {}
     merged = []

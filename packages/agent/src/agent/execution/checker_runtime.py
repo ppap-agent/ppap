@@ -73,6 +73,18 @@ class CheckerRuntime:
                 raise
         return self._cache[key]
 
+    def cache_text_observation(self, key: Any, operation: Callable[[], Any]) -> Any:
+        """Reuse identical successful text-model observations across clauses in one round without caching per-clause deadline errors."""
+        if key not in self._cache:
+            self._cache[key] = operation()
+        return self._cache[key]
+
+    def cache_image_observation(self, key: Any, operation: Callable[[], Any]) -> Any:
+        """Reuse identical successful vision-model observations across clauses and suite targets in one round without caching deadline errors."""
+        if key not in self._cache:
+            self._cache[key] = operation()
+        return self._cache[key]
+
     def load_workbook_auto(self, file_ref: FileRef) -> Any:
         if Path(file_ref.location).suffix.lower() == ".pdf":
             raise ReadAbort(Decision.UNABLE, "PDF 必须提供本次文件的 PdfSpec")

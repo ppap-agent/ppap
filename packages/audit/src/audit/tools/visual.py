@@ -73,12 +73,16 @@ def original_region_pixels(path: Path, key: tuple, render: Callable[[], tuple[by
         return render()
     cache = source.rendered_regions
     if key in cache:
-        return cache[key]
+        pixels = cache.pop(key)
+        cache[key] = pixels
+        return pixels
     pixels = render()
-    # At most four immutable views of at most 4 MiB each, per target.
+    # At most 12 immutable views of at most 4 MiB each, capped at 16 MiB total per target.
     if len(pixels[0]) <= 4 * 1024 * 1024:
-        if len(cache) >= 4:
-            del cache[next(iter(cache))]
+        total = sum(len(entry[0]) for entry in cache.values())
+        while cache and (len(cache) >= 12 or total + len(pixels[0]) > 16 * 1024 * 1024):
+            oldest = next(iter(cache))
+            total -= len(cache.pop(oldest)[0])
         cache[key] = pixels
     return pixels
 
@@ -209,6 +213,24 @@ def transcribe(
             inputs = images
 
         def response(instructions: str):
+            import copy
+            import hashlib
+            import json
+
+            from documents.model_access import ModelUnavailable, current_model_access
+
+            from audit.engine.runtime import get_runtime
+
+            rt = get_runtime()
+            cache_fn = getattr(rt, "cache_image_observation", None)
+            if callable(cache_fn):
+                try:
+                    model_id = json.dumps(current_model_access("vision").identity(), sort_keys=True)
+                except ModelUnavailable:
+                    model_id = ""
+                img_hashes = tuple(hashlib.sha256(img).hexdigest() for img in inputs)
+                key = ("image_obs", model_id, img_hashes, instructions, json.dumps(response_schema, sort_keys=True, ensure_ascii=False))
+                return copy.deepcopy(cache_fn(key, lambda: copy.deepcopy(_request_image(inputs, instructions, response_schema))))
             return _request_image(inputs, instructions, response_schema)
 
     from jsonschema import Draft202012Validator

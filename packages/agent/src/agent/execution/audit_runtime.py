@@ -22,18 +22,102 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from audit.checker_core import ExecutionSnapshot, checker_digest, proof_text_reader, validate_results
-from audit.clauses import Clause
+from audit.checker_core import ExecutionSnapshot, checker_digest, proof_result_fields, proof_text_reader, validate_results
+from audit.clauses import Clause, inspect_original, inspection_kind, verify_plan
 from audit.contracts import AuditInput, AuditResultItem, EvidenceDiagnostic, ExecutionDiagnostic, GroupContextInput, RuleInput
 from audit.engine.runtime import bind_clause_deadline, bind_runtime
 from audit.models import Locator, PdfBlock, PdfCell, PdfPage
-from audit.proofs import BoundObligation
+from audit.proofs import BoundObligation, ClauseProof, RiskScores, UnreadGap
 
 from agent.execution.checker_runtime import CheckerRuntime, verification_runtime
 from agent.execution.checkpoints import ReceiptUnknown, Steps
 from agent.execution.secure_files import OriginalFiles
 
 MAX_RESULT_BYTES = 16 * 1024 * 1024
+_NON_RECOVERABLE_GAPS = frozenset({"model-unavailable", "reference-unavailable", "unsupported-format"})
+_MAX_GAP_RECOVERY_SECONDS = 60.0
+_MIN_VISUAL_RECOVERY_SECONDS = 30.0
+_MIN_TABLE_RECOVERY_SECONDS = 5.0
+
+
+def _recoverable_unread_points(proof: ClauseProof) -> set[str]:
+    return {point.point_id for point in proof.proof_points() if isinstance(point, UnreadGap) and point.point_id not in _NON_RECOVERABLE_GAPS}
+
+
+def _recover_clause_gaps(
+    item: AuditResultItem,
+    *,
+    check: Clause,
+    original: Any,
+    group: GroupContextInput,
+    audit_at: datetime,
+    rule_text: str,
+    allow_model_tools: bool,
+    remaining_seconds: float,
+    target_id: str,
+    clause_id: str,
+    tracker: Any,
+) -> AuditResultItem:
+    """Bounded Stage 2 targeted gap recovery for unresolved layout/visual UnreadGaps."""
+    from documents.model_access import ModelUnavailable, current_model_access
+    from documents.model_calls import model_call_scope
+
+    baseline = item.proof
+    if baseline is None or item.status == "ERR":
+        return item
+    unresolved = _recoverable_unread_points(baseline)
+    if not unresolved:
+        return item
+    plan = check.criteria_at(audit_at, original.path.suffix)
+    if isinstance(plan, RiskScores):
+        return item
+    kind = inspection_kind(plan, baseline, original.path)
+    if not kind:
+        return item
+    has_model = False
+    if allow_model_tools:
+        try:
+            current_model_access("vision" if kind == "visual" else "text")
+            has_model = True
+        except ModelUnavailable:
+            has_model = False
+    if kind == "visual" and (not has_model or remaining_seconds < _MIN_VISUAL_RECOVERY_SECONDS):
+        return item
+    if kind == "table" and remaining_seconds < _MIN_TABLE_RECOVERY_SECONDS:
+        return item
+    budget = min(_MAX_GAP_RECOVERY_SECONDS, remaining_seconds)
+    try:
+        with _clause_deadline(budget), model_call_scope(stage="gap_recovery", target=target_id, clause=clause_id):
+            recovered = inspect_original(plan, original, group, rule_text, baseline)
+    except ClauseTimeout:
+        if has_model:
+            tracker.record_unreported_usage()
+        return item
+    except Exception:
+        return item
+    if recovered is None or recovered.status == "ERR":
+        return item
+    remaining_gaps = _recoverable_unread_points(recovered)
+    more_checked = baseline.scope is not None and recovered.scope is not None and recovered.scope.checked > baseline.scope.checked
+    if recovered.status == baseline.status and len(remaining_gaps) >= len(unresolved) and not more_checked:
+        return item
+    with verification_runtime():
+        verified = verify_plan(plan, original, group, rule_text, recovered)
+    if verified is None:
+        return item
+    fields = proof_result_fields(
+        verified,
+        source_format=original.path.suffix.lower().lstrip("."),
+        clause_id=clause_id,
+        prepared=item.evidence,
+    )
+    return AuditResultItem(
+        clause_id=clause_id,
+        classification=item.classification,
+        item=item.item,
+        priority=item.priority,
+        **fields,
+    )
 
 
 class AuditRunError(RuntimeError):
@@ -134,6 +218,7 @@ def run_audit(
     audit_at: datetime | None = None,
     clause_timeout: float = 120,
     unavailable_sources: frozenset[str] = frozenset(),
+    recover_gaps: bool = False,
     on_task: Callable[[int], None] = lambda _index: None,
     on_finished: Callable[[int], None] = lambda _index: None,
     on_clause: Callable[[int, int], None] = lambda _index, _count: None,
@@ -218,12 +303,28 @@ def run_audit(
                             results.append(saved)
                             on_clause(index, len(results))
                             continue
+                        clause_started = time.monotonic()
                         try:
                             # A model call made here is recorded as serving this file's clause (#360).
                             with _clause_deadline(clause_timeout), model_call_scope(target=target.file_version_id, clause=clause):
                                 item = check(original, group, category=rule_row.get("category") or "规则审核", priority=rule_row.get("priority") or "P0")
                             if item is None:
                                 item = _error(clause, "checker_missing_result")
+                            elif recover_gaps:
+                                remaining = max(0.0, clause_timeout - (time.monotonic() - clause_started) - 2.0)
+                                item = _recover_clause_gaps(
+                                    item,
+                                    check=check,
+                                    original=original,
+                                    group=group,
+                                    audit_at=audit_at,
+                                    rule_text=rule_row.get("rule_to_check") or "",
+                                    allow_model_tools=bool(runtime.allow_model_tools),
+                                    remaining_seconds=remaining,
+                                    target_id=target.file_version_id,
+                                    clause_id=clause,
+                                    tracker=tracker,
+                                )
                         except ClauseTimeout:
                             item = _error(clause, "checker_clause_timeout_external_usage_unknown")
                         except Exception as exc:
@@ -342,6 +443,7 @@ def run_audit_process(
     model_grant: dict[str, str] | None = None,
     allow_model_tools: bool = True,
     unavailable_sources: frozenset[str] = frozenset(),
+    recover_gaps: bool = False,
 ) -> dict[str, Any]:
     """Local test harness only; production must use the existing ContainerRuntime.
 
@@ -369,6 +471,7 @@ def run_audit_process(
             "clause_timeout": clause_timeout,
             "allow_model_tools": allow_model_tools,
             "unavailable_sources": sorted(unavailable_sources),
+            "recover_gaps": recover_gaps,
         }
         request = root / "input.json"
         request.write_text(json.dumps(payload), encoding="utf-8")
@@ -447,6 +550,7 @@ def _main() -> None:
             clause_timeout=payload["clause_timeout"],
             runtime=CheckerRuntime(allow_model_tools=payload.get("allow_model_tools", True)),
             unavailable_sources=frozenset(payload.get("unavailable_sources", ())),
+            recover_gaps=bool(payload.get("recover_gaps", False)),
         )
     output.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
 

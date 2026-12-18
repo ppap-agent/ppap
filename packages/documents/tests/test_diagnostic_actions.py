@@ -115,7 +115,7 @@ def test_a_batch_point_is_one_obligation_whichever_clause_states_it():
         assert keyed("part", "CP:7", merge_scope=scope) == keyed("part", "CP:8", merge_scope=scope) != []
     assert keyed("part", "CP:7", merge_scope="clause") != keyed("part", "CP:8", merge_scope="clause")
     assert keyed("part", "CP:7") != keyed("part", "CP:8")
-    # Historical Schema v1 persisted findings without merge_scope keep their batch: obligation key (INV-13),
+    # Historical Schema v1 persisted findings without merge_scope keep their batch: obligation key,
     # while explicit merge_scope="clause" overrides any legacy id prefix.
     assert keyed("batch:part", "CP:7") == keyed("batch:part", "CP:8") != []
     assert keyed("batch:part", "CP:7", merge_scope="clause") != keyed("batch:part", "CP:8", merge_scope="clause")
@@ -159,10 +159,15 @@ def test_v2_non_empty_target_defect_words_problem_fix_and_instruction_once():
     cell_a = src("a", "B2")
     row = proof_check(target_point(cell_a, {"kind": "non_empty"}), sources=[cell_a])
     (blank,) = project_v2(row)
-    assert (blank["action_kind"], blank["problem"], blank["fix"], blank["instruction"]) == ("complete_field", "“件号”没有填写", "需要：“件号”填写实际内容。", "在所示原件位置写明件号。")
+    assert (blank["action_kind"], blank["problem"], blank["fix"], blank["instruction"]) == (
+        "complete_field",
+        "「件号」未填写",
+        "请补充填写有效的「件号」。",
+        "请在所示原件位置补充填写有效的「件号」。",
+    )
     assert blank["sources"] == [cell_a] and blank["obligation_key"] == ["missing_required_field", "CP:1", "件号", "a", "p"]
     row = proof_check(target_point(cell_a, {"kind": "non_empty"}, actual="NA"), sources=[cell_a])
-    assert project_v2(row)[0]["problem"] == "“件号”写为「NA」，视为未填有效值"
+    assert project_v2(row)[0]["problem"] == "「件号」填为「NA」，属无效占位（视为未填有效值）"
     # A point of another file's cell is not this file's field to fill.
     assert project_v2(proof_check(target_point(src("b", "B2"), {"kind": "non_empty"}), sources=[src("b", "B2")]), visible=("a", "b")) == []
 
@@ -171,8 +176,8 @@ def test_v2_in_set_in_bounds_and_equals_target_defects():
     cell_a, rule_cell = src("a", "B2", "红"), src("a", "C3", "蓝")
     (in_set,) = project_v2(proof_check(target_point(cell_a, {"kind": "in_set", "allowed": ["蓝", "绿"]}, actual="红"), sources=[cell_a]))
     assert (
-        in_set["problem"] == "件号为「红」，不在条款允许值（「蓝」、「绿」）内"
-        and in_set["fix"] == "依据原始记录核实件号。填写有误时更正该栏，实际结果不符合条款时先整改并复核。"
+        in_set["problem"] == "「件号」为「红」，不在条款允许值（「蓝」、「绿」）内"
+        and in_set["fix"] == "请依据原始记录核实「件号」（允许值：「蓝」、「绿」）：填写有误时更正该栏，实际结果不达标时请先完成整改复检。"
         and in_set["instruction"] == f"{in_set['problem']}。{in_set['fix']}"
     )
     assert in_set["action_kind"] == "complete_field" and in_set["obligation_key"] == ["diagnostic", "a", "CP:1", "p"]
@@ -183,12 +188,12 @@ def test_v2_in_set_in_bounds_and_equals_target_defects():
 
     bounds = {"kind": "in_bounds", "value": "0", "unit": "mm", "lower": "0", "lower_inclusive": False, "upper": None, "upper_inclusive": True}
     (ranged,) = project_v2(proof_check(target_point(cell_a, bounds, actual="0 mm"), sources=[cell_a]))
-    assert ranged["action_kind"] == "verify" and ranged["fix"] == "核对后改正。"
-    assert ranged["problem"] == "件号为 0 mm，条款要求> 0 mm" and "原件记录为 0 mm，条款要求> 0 mm" in ranged["instruction"]
+    assert ranged["action_kind"] == "verify" and "对照原始数据核实「件号」" in ranged["fix"] and "勿直接涂改实测数据" in ranged["fix"]
+    assert ranged["problem"] == "「件号」为 0 mm，条款要求> 0 mm" and "原件记录为 0 mm，条款要求> 0 mm" in ranged["instruction"]
     # A ratio's unit is never read aloud in the problem, but the instruction keeps the checker's own words.
     ratio = {**bounds, "unit": "无量纲", "value": "1.2", "lower": "1.33"}
     (kappa,) = project_v2(proof_check(target_point(cell_a, ratio, actual="1.2"), sources=[cell_a]))
-    assert kappa["problem"] == "件号为 1.2，条款要求> 1.33" and "1.2 无量纲" in kappa["instruction"]
+    assert kappa["problem"] == "「件号」为 1.2，条款要求> 1.33" and "1.2 无量纲" in kappa["instruction"]
 
     invalid = {**ratio, "value": None, "allowed_tokens": ["NA"], "require_number": True}
     (action,) = project_v2(proof_check(target_point(cell_a, invalid, actual="待定"), sources=[cell_a]))
@@ -197,7 +202,7 @@ def test_v2_in_set_in_bounds_and_equals_target_defects():
     equals = {"kind": "equals", "authority_value": "A-1", "authority_role": "图纸", "authority_source": rule_cell}
     row = proof_check(target_point(cell_a, equals, actual="A-2"), sources=[cell_a, rule_cell])
     (same,) = project_v2(row)
-    assert same["problem"] == "件号为「A-2」，与权威来源图纸「A-1」不一致" and same["fix"] == "参照图纸核对并将件号改为「A-1」。" and same["sources"] == [cell_a, rule_cell]
+    assert same["problem"] == "「件号」为「A-2」，与权威来源图纸「A-1」不一致" and same["fix"] == "请以图纸为基准核对，并将「件号」统一改为「A-1」。" and same["sources"] == [cell_a, rule_cell]
 
 
 def test_deadline_action_shows_the_record_and_this_executions_cutoff():
@@ -255,7 +260,7 @@ def test_v2_conflict_defect_needs_both_sides_and_every_extra_source_visible():
     assert project_v2(row, visible=("a", "b"), target="b") == []
     (action,) = project_v2(row, visible=("a", "b", "c"), target="b")
     assert action["action_kind"] == "verify" and action["sources"] == [left, right, extra]
-    assert action["problem"] == "尺寸不一致：图纸为「24」，报告为「25」" and action["fix"] == "核对图纸和报告，改成一致。"
+    assert action["problem"] == "「尺寸」不一致：图纸为「24」，报告为「25」" and action["fix"] == "请核对图纸和报告中的「尺寸」，确认正确依据后改成一致。"
     assert action["instruction"].endswith("两处不一致，尚不能确定应改哪一处。")
     assert project_v2(proof_check(point, sources=[left, right]), visible=("a", "b", "c"), target="b") == []
     assert project_v2(proof_check({**point, "authority_side": None}, sources=[left, right, extra]), visible=("a", "b", "c"), target="b") == [action]
@@ -267,7 +272,7 @@ def test_v2_conflict_defect_needs_both_sides_and_every_extra_source_visible():
             assert verified["action_kind"] == "verify" and verified["sources"] == [left, right, extra]
             assert verified["fix"].startswith(f"以有效{baseline}为基准核对{dependent}：")
             assert "换交有效基准件" in verified["fix"] and "重新核实后更新，勿直接涂改实测记录" in verified["fix"]
-            assert verified["instruction"] == f"核对尺寸：图纸为「24」，报告为「25」。{verified['fix']}"
+            assert verified["instruction"] == f"核对「尺寸」：图纸为「24」，报告为「25」。{verified['fix']}"
         assert project_v2(directed, visible=("b", "c"), target="b") == []
 
     for invalid in ("reference", ["left"]):
@@ -313,8 +318,8 @@ def test_v2_scope_defect_is_proved_only_by_a_complete_read():
         "sources": [cell_a],
     }
     (action,) = project_v2(proof_check(scope, sources=[cell_a]))
-    assert (action["problem"], action["fix"], action["action_kind"]) == ("第 2 页无章", "需要：每页须有章。", "verify")
-    assert action["instruction"] == "要求：每页须有章。原件：第 2 页无章。请核对所列依据。"
+    assert (action["problem"], action["fix"], action["action_kind"]) == ("第 2 页无章", "请确保每页有章。", "verify")
+    assert action["instruction"] == "要求：每页须有章。原件：第 2 页无章。请确保每页有章。"
     assert project_v2(proof_check({**scope, "scope": {"total": 3, "checked": 2, "unread": []}}, sources=[cell_a])) == []
     assert project_v2(proof_check({**scope, "scope": {"total": 3, "checked": 3, "unread": [{"point_id": "u"}]}}, sources=[cell_a])) == []
 
@@ -326,7 +331,7 @@ def test_v2_gaps_ask_a_reader_or_rule_owner_and_a_defect_never_survives_unable()
     blocked = {"kind": "blocked_gap", "point_id": "b", "merge_scope": "clause", "dependency_clause_id": "CP:0", "dependency_point_id": "part", "sources": [cell_a]}
     defect = target_point(cell_a, {"kind": "non_empty"})
     first, second, third = project_v2(proof_check(unread, clarify, blocked, defect, status="UNABLE", sources=[cell_a]))
-    assert (first["action_kind"], first["problem"], first["fix"], first["sources"]) == ("reread", "尚未读全图中手写补充：未取得原图", "对照原件核实图中手写补充。", [])
+    assert (first["action_kind"], first["problem"], first["fix"], first["sources"]) == ("reread", "待核实「图中手写补充」：未取得原图", "请对照原件核实「图中手写补充」。", [])
     assert (second["action_kind"], second["problem"], second["fix"]) == ("clarify", "条款「相近」口径待澄清", "请规则负责人澄清：按哪一项公差判断？")
     assert (third["action_kind"], third["dependency_clause_id"], third["dependency_point_id"]) == ("blocked", "CP:0", "part")
     # An empty source list is allowed only for an unread gap.
@@ -439,7 +444,7 @@ def test_schema_v2_completeness_derives_directly_from_proof_points_and_questions
 
 
 def test_a_proven_defect_without_an_action_in_this_view_leaves_the_clause_unfinished():
-    """INV-04: the listed actions never stand for a clause that proved more than they say."""
+    """The listed actions never stand for a clause that proved more than they say."""
     from documents.diagnostic_actions import diagnostic_is_complete
 
     a, b, far = evidence("a", "B2", ""), evidence("a", "D9", "10"), evidence("b", "D9", "12")
@@ -468,3 +473,78 @@ def test_score_bound_action_retains_the_visible_source_of_its_limit():
     assert project_v2(proof_check(point, sources=[score])) == []
     (action,) = project_v2(proof_check(point, sources=[score, explanation]))
     assert action["sources"] == [score, explanation]
+
+
+def test_v2_root_cause_grouping_folds_repetitive_rows_while_keeping_distinct_causes_and_all_coordinates():
+    from audit.proofs import ReadFailure
+    from documents.diagnostic_actions import diagnostic_is_complete
+
+    cells = [src("a", f"B{row}", val) for row, val in ((2, ""), (3, "/"), (4, ""), (5, "1#垂直度"), (6, "3#螺栓孔"), (7, "29#距离尺寸"), (8, "5#气道孔"))]
+    blanks = [
+        target_point(cells[0], {"kind": "non_empty"}, point_id="r2", field="现行预防控制", actual=""),
+        target_point(cells[1], {"kind": "non_empty"}, point_id="r3", field="现行预防控制", actual="/"),
+        target_point(cells[2], {"kind": "non_empty"}, point_id="r4", field="现行预防控制", actual=""),
+    ]
+    missing_dir = [
+        {
+            "kind": "scope_defect",
+            "point_id": f"dir:{name}",
+            "merge_scope": "clause",
+            "requirement": f"过程能力分析报告目录按PGQP1写的名称列出“{name}”",
+            "observation": f"目录没有列出“{name}”",
+            "rule_quote": "全部特殊特性须出现在目录中",
+            "scope": {"total": 4, "checked": 4, "unread": []},
+            "sources": [site],
+        }
+        for site, name in zip(cells[3:], ("1#垂直度", "3#螺栓孔", "29#距离尺寸", "5#气道孔"), strict=True)
+    ]
+    other_scope = {
+        "kind": "scope_defect",
+        "point_id": "header-part",
+        "merge_scope": "clause",
+        "requirement": "封面写明零件号",
+        "observation": "封面未写零件号",
+        "rule_quote": "封面须有零件号",
+        "scope": {"total": 1, "checked": 1, "unread": []},
+        "sources": [cells[0]],
+    }
+    check_row = proof_check(*blanks, *missing_dir, other_scope, sources=cells)
+    check_row["finding"]["locator"]["semantic"]["scope"] = {"total": 8, "checked": 8, "unread": []}
+    actions = project_v2(check_row)
+    check_row["diagnostic_actions"] = actions
+    assert len(actions) == 3
+    assert diagnostic_is_complete(check_row) is True
+    assert actions[0]["point_ids"] == ["r2", "r3", "r4"] and actions[0]["occurrence_count"] == 3
+    assert actions[0]["sources"] == cells[:3]
+    assert "「现行预防控制」共 3 处未填有效值（空白 2 处，无效占位「/」 1 处）" == actions[0]["problem"]
+    assert actions[1]["point_ids"] == ["dir:1#垂直度", "dir:3#螺栓孔", "dir:29#距离尺寸", "dir:5#气道孔"]
+    assert "共 4 处：目录没有列出「1#垂直度」、「3#螺栓孔」、「29#距离尺寸」等 4 项" == actions[1]["problem"]
+    assert "「1#垂直度」、「3#螺栓孔」、「29#距离尺寸」等 4 项" in actions[1]["fix"]
+    assert actions[2]["point_id"] == "header-part" and "point_ids" not in actions[2]
+
+    # Hiding one source cell drops that point from point_ids and marks the clause diagnostic incomplete.
+    partial_check = proof_check(*blanks, sources=cells[:2])
+    partial_check["finding"]["locator"]["semantic"]["scope"] = {"total": 3, "checked": 3, "unread": []}
+    partial_check["diagnostic_actions"] = project_v2(partial_check)
+    assert partial_check["diagnostic_actions"][0]["point_ids"] == ["r2", "r3"]
+    assert diagnostic_is_complete(partial_check) is False
+
+    # ReadFailure reasons expose zero internal protocol jargon.
+    for failure in ReadFailure:
+        assert not any(jargon in failure.reason for jargon in ("未满足约定", "模型输出", "token", "Token", "Exception", "Timeout"))
+
+    # Trailing "字段" and double modals ("请确保...应/须...") are normalized into natural SQE Chinese.
+    field_suffix = target_point(cells[0], {"kind": "non_empty"}, point_id="f-code", field="项目车型字段", actual="")
+    modal_scope = {
+        "kind": "scope_defect",
+        "point_id": "s-modal",
+        "merge_scope": "clause",
+        "requirement": "原件应包含“检查数据”",
+        "observation": "缺少“检查数据”列",
+        "rule_quote": "须包含检查数据",
+        "scope": {"total": 1, "checked": 1, "unread": []},
+        "sources": [cells[0]],
+    }
+    act_field, act_modal = project_v2(proof_check(field_suffix, modal_scope, sources=cells[:1]))
+    assert (act_field["problem"], act_field["fix"]) == ("「项目车型」未填写", "请补充填写有效的「项目车型」。")
+    assert act_modal["fix"] == "请确保原件包含“检查数据”。"

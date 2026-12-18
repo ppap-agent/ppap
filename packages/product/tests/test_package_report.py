@@ -655,7 +655,9 @@ def test_comparison_report_keeps_measurement_differences_separate_from_fixes(tmp
     )
     report = package(saved)
     assert report["counts"]["findings"] == int(status == "NG")
-    assert report["counts"]["fixes"] == (25 if status == "NG" else 0)
+    assert report["counts"]["fixes"] == (1 if status == "NG" else 0)
+    if status == "NG":
+        assert "共 25 处" in report["findings"][0]["problem"] and "G3:G27" in report["details"][0]["clauses"][0]["rows"][0]["location"]
     [table] = report["comparisons"]
     body = " ".join(" ".join(row) for row in table["rows"])
     assert body.count("超限") == body.count("共同查因") == body.count("21.43%") == 3

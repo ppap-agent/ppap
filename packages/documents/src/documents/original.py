@@ -46,7 +46,7 @@ class Original:
 
         path = self.path
 
-        @lru_cache(maxsize=1)
+        @lru_cache(maxsize=8)
         def read(number: int) -> PrintedText | None:
             with fitz.open(path) as document:
                 if document.needs_pass or not 1 <= number <= document.page_count:

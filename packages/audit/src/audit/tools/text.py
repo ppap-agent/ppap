@@ -78,19 +78,35 @@ def read_facts(task: str, *, sources: dict[str, str] | str, instructions: str, r
     if not getattr(runtime, "allow_model_tools", False):
         raise ReadAbort(Decision.UNABLE, "本次运行没有可用的文本模型，未核实原文。")
     try:
-        with getattr(runtime, "model_wait", nullcontext)(), model_request_time():
-            left = clause_seconds_left()
-            timeout = seconds if left is None else min(seconds, left - AFTER_READ_SECONDS)
-            if timeout < MIN_READ_SECONDS:
-                raise failure(ReadFailure.NOT_STARTED)
-            response = run_json(
-                task,
-                instructions=instructions,
-                prompt=prompt,
-                schema=result.model_json_schema(),
-                max_tokens=max_tokens,
-                timeout=timeout,
-            ).output
+        schema_dict = result.model_json_schema()
+
+        def _fetch() -> Any:
+            with getattr(runtime, "model_wait", nullcontext)(), model_request_time():
+                left = clause_seconds_left()
+                timeout = seconds if left is None else min(seconds, left - AFTER_READ_SECONDS)
+                if timeout < MIN_READ_SECONDS:
+                    raise failure(ReadFailure.NOT_STARTED)
+                return run_json(
+                    task,
+                    instructions=instructions,
+                    prompt=prompt,
+                    schema=schema_dict,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                ).output
+
+        cache_fn = getattr(runtime, "cache_text_observation", None)
+        if callable(cache_fn):
+            from documents.model_access import current_model_access
+
+            try:
+                model_id = json.dumps(current_model_access("text").identity(), sort_keys=True)
+            except ModelUnavailable:
+                model_id = ""
+            cache_key = ("text_facts", model_id, task, instructions, prompt, json.dumps(schema_dict, sort_keys=True))
+            response = cache_fn(cache_key, _fetch)
+        else:
+            response = _fetch()
         observed = result.model_validate(response, context="model")
         if run is not None:
             invalid = observed._invalid if isinstance(observed, _IndependentCells) else ()

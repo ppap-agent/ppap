@@ -586,39 +586,70 @@ class WarrantDocument:
         with Image.open(BytesIO(page.render())) as image:
             w, h = image.size
             crops: dict[tuple[int, int, int, int], StampCrop] = {}
-            cleared = True
-            for panel in ((0, 0, w, (h * 55 + 99) // 100), (0, h * 45 // 100, w, h)):
+
+            def inspect_panel(panel: tuple[int, int, int, int], *, allow_split: bool) -> tuple[bool | None, bool]:
                 result = transcribe_field(_local_image(image, panel), _STAMP_FIND, StampSearch, "印章全页分区定位", location=page.image_region(image, panel))
                 looked = result.fully_examined is True
+                candidates_ok = True
                 for proposal in result.candidates:
-                    box = _subbox(proposal, panel)
-                    if box is None:
-                        looked = False
+                    raw_box = _subbox(proposal, panel)
+                    if raw_box is None:
+                        candidates_ok = False
                         continue
                     # The mark with its surroundings, so it is read whole and in place (a header logo beside the form title,
                     # an imprint over a signing line), not as a clipped fragment.
-                    pad_x, pad_y = max(16, (box[2] - box[0]) // 2), max(16, (box[3] - box[1]) // 2)
-                    box = (max(0, box[0] - pad_x), max(0, box[1] - pad_y), min(w, box[2] + pad_x), min(h, box[3] + pad_y))
+                    pad_x, pad_y = max(16, (raw_box[2] - raw_box[0]) // 2), max(16, (raw_box[3] - raw_box[1]) // 2)
+                    box = (max(0, raw_box[0] - pad_x), max(0, raw_box[1] - pad_y), min(w, raw_box[2] + pad_x), min(h, raw_box[3] + pad_y))
                     if len(set(image.crop(box).convert("L").getextrema())) == 1:
                         continue  # Blank paper: nothing is drawn there, so no imprint either.
                     if box not in crops:
                         if len(crops) >= _STAMP_CROPS:
-                            looked = False
+                            candidates_ok = False
                             continue
                         crops[box] = transcribe_field(_local_image(image, box), _STAMP_READ, StampCrop, "疑似印迹的原件局部", location=page.image_region(image, box))
                     local = crops[box]
                     kind, detail = local.kind, local.detail
+                    if kind == "uncertain" and len(crops) < _STAMP_CROPS:
+                        # A tight proposal can clip an adjacent checkbox, digital-signature icon or field caption.
+                        wide_x = max(w // 8, (raw_box[2] - raw_box[0]) * 2)
+                        wide_y = max(h // 10, (raw_box[3] - raw_box[1]) * 2)
+                        wider = (max(0, raw_box[0] - wide_x), max(0, raw_box[1] - wide_y), min(w, raw_box[2] + wide_x), min(h, raw_box[3] + wide_y))
+                        if wider != box:
+                            if wider not in crops:
+                                crops[wider] = transcribe_field(_local_image(image, wider), _STAMP_READ, StampCrop, "疑似印迹的扩展邻域", location=page.image_region(image, wider))
+                            expanded = crops[wider]
+                            if expanded.detail and expanded.detail.strip():
+                                box, local = wider, expanded
+                                kind, detail = local.kind, local.detail
                     if not detail or not detail.strip():
-                        looked = False
+                        candidates_ok = False
                         continue
                     agent._scan_note(page, image, box, SEAL[0], f"{kind}：{detail}")
                     if kind == "imprint":
-                        return True
+                        return True, True
                     if kind == "uncertain":
-                        looked = False
-                if looked:
+                        candidates_ok = False
+                if not looked and candidates_ok and allow_split and (panel[3] - panel[1]) >= 80:
+                    top_band = (panel[0], panel[1], panel[2], panel[1] + ((panel[3] - panel[1]) * 58 + 99) // 100)
+                    bot_band = (panel[0], panel[1] + (panel[3] - panel[1]) * 42 // 100, panel[2], panel[3])
+                    sub_cleared = True
+                    for sub in (top_band, bot_band):
+                        found_sub, ok_sub = inspect_panel(sub, allow_split=False)
+                        if found_sub is True:
+                            return True, True
+                        sub_cleared = sub_cleared and ok_sub
+                    return None, sub_cleared
+                done = looked and candidates_ok
+                if done:
                     agent._scan_note(page, image, panel, SEAL[0], "本图区域已看过，所定位的图形均不是盖章印迹")
-                cleared = cleared and looked
+                return None, done
+
+            cleared = True
+            for panel in ((0, 0, w, (h * 55 + 99) // 100), (0, h * 45 // 100, w, h)):
+                found_imprint, panel_ok = inspect_panel(panel, allow_split=True)
+                if found_imprint is True:
+                    return True
+                cleared = cleared and panel_ok
         return False if cleared else None
 
 

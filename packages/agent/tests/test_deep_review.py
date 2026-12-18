@@ -546,7 +546,7 @@ def test_review_verifies_all_registered_rows_and_projects_the_missing_last_value
     actions = project_diagnostic_actions({"finding": finding, "evidence": evidence}, visible_file_ids=set(sources), target_file_version_id="file-a")
     assert [action["point_id"] for action in actions] == ["step-20"]
     assert {s["locator"]["cell"] for s in evidence} == {f"B{i}" for i in range(2, 22)}
-    assert (actions[0]["problem"], actions[0]["fix"]) == ("“工序代码”没有填写", "需要：“工序代码”填写实际内容。")
+    assert (actions[0]["problem"], actions[0]["fix"]) == ("「工序代码」未填写", "请补充填写有效的「工序代码」。")
 
 
 @pytest.mark.parametrize("facts", [[], [scalar("OP10", "other")], [scalar("OP10"), scalar("OP10")], [scalar("10")], [scalar("OP10", "A2")]])
@@ -1312,7 +1312,7 @@ def test_v2_clause_with_wrong_part_and_missing_date_preserves_missing_date_when_
     assert rejected_sem["deep_review"]["rejection"] == "unbound_review_obligation"
     rejected_actions = project_diagnostic_actions({"finding": rejected_finding, "evidence": rejected_sem["sources"]}, visible_file_ids=set(sources), target_file_version_id="file-a")
     assert [action["point_id"] for action in rejected_actions] == ["part", "date"]
-    assert rejected_actions[1]["problem"] == "“编制日期”没有填写"
+    assert rejected_actions[1]["problem"] == "「编制日期」未填写"
 
     # 2. If Deep Review uses scoped amend_evidence on part only, part is refined and missing date STILL stays in supplier actions.
     patches = (
@@ -1341,7 +1341,7 @@ def test_v2_clause_with_wrong_part_and_missing_date_preserves_missing_date_when_
     pub_sem = published["locator"]["semantic"]
     actions = project_diagnostic_actions({"finding": published, "evidence": pub_sem["sources"]}, visible_file_ids=set(sources), target_file_version_id="file-a")
     assert [action["point_id"] for action in actions] == ["part", "date"]
-    assert actions[1]["problem"] == "“编制日期”没有填写"
+    assert actions[1]["problem"] == "「编制日期」未填写"
     if part_kind == "conflict_defect":
         assert pub_sem["proof_points"][0]["right_source"]["locator"] == {"kind": "xlsx_cell", "sheet": "CP", "cell": "A2"}
         assert all(src["locator"] != {"kind": "xlsx_range", "sheet": "CP", "start": "A2", "end": "B2"} for src in pub_sem["sources"])
@@ -3080,4 +3080,5 @@ def test_deep_review_symmetrically_closes_unread_checkpoints_on_already_ng_claus
     assert semantic["scope"]["checked"] == 2 and semantic["scope"]["total"] == 2
     assert semantic["scope"].get("unread", []) == []
     actions = project_diagnostic_actions({"finding": finding, "evidence": semantic["sources"]}, visible_file_ids=set(sources), target_file_version_id="file-a")
-    assert {action["point_id"] for action in actions} == set(expected_point_ids)
+    covered_ids = {pid for action in actions for pid in action.get("point_ids", [action["point_id"]])}
+    assert covered_ids == set(expected_point_ids)

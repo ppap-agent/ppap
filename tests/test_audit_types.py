@@ -490,7 +490,7 @@ def _cited(value):
 
 
 def test_every_form_of_proof_point_reaches_the_reader_as_one_action_with_its_own_identity():
-    """The proof ends as saved JSON; the action list and the opinion must still know every form it can take (INV-04, INV-05)."""
+    """The proof ends as saved JSON; the action list and the opinion must still know every form it can take."""
     from typing import get_args
 
     from audit.proofs import Defect, ProofPoint, TargetDefect, TargetExpect

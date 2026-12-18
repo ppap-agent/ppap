@@ -401,7 +401,7 @@ class Item:
         return f"PFMEA“{self.sheet.title}”第{self.row}行"
 
     def scored(self) -> bool:
-        return any(self.values.get(name) for name in _SCORES)
+        return any(bool(self.values.get(name)) and self.values.get(name) != UNREADABLE for name in _SCORES)
 
 
 @dataclass(frozen=True)
@@ -1025,10 +1025,11 @@ class Rows(TableRead):
                 # A wrapped line of a merged item adds no mode, cause or score of its own.
                 if not any(values[name] for name in ("失效模式", "失效起因", *_SCORES) if name in own):
                     continue
-                if joined and scoring:
-                    unresolved.update(joined.intersection(_DESCRIPTIONS))
+                if joined:
+                    if scoring:
+                        unresolved.update(joined.intersection(_DESCRIPTIONS))
                     for name in joined.intersection(("失效模式", "失效起因", *_SCORES, *_DESCRIPTIONS)):
-                        values[name] = UNREADABLE
+                        values[name] = UNREADABLE if scoring else ""
                 if not values["失效模式"]:
                     # A continuation can carry context. Only an actual merge can supply a score.
                     for name in ("失效模式", "失效后果"):
@@ -1048,17 +1049,29 @@ class Rows(TableRead):
 
     def without_footer(self, sheet: Sheet, items: list[Item], score_gaps: list[str] | None) -> list[Item]:
         """A footer heading can close the table at its own row, never at the last rating."""
-        words = {word.casefold() for word in resources.FOOTER_MARKERS} | {"编制", "审核", "审批", "批准", "签字", "备注", "图例"}
+        words = {word.casefold() for word in resources.FOOTER_MARKERS} | {"编制", "作成", "审核", "审批", "批准", "签字", "备注", "图例"}
 
         def heading(value: Any) -> bool:
             label = " ".join(str(value).casefold().replace("：", ":").partition(":")[0].split())
-            return label in words or label.endswith((" revision reason", " 修改说明"))
+            return label in words or label.endswith((" revision reason", " 修改说明", " made by", " prepared by", " audit", " approve", " approved by"))
+
+        def revision_heading(value: Any) -> bool:
+            if heading(value):
+                return True
+            label = " ".join(str(value).casefold().replace("：", ":").partition(":")[0].split())
+            return label in {"日期", "日期 date", "date", "版本号", "版本号 rev.", "版本号 rev", "rev.", "rev"} or any(
+                token in label for token in ("改版理由", "修改内容", "修订内容", "变更内容", "revision reason")
+            )
+
+        def merge_cols(r: int, c: int) -> tuple[int, int]:
+            span = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, r, c) if sheet.ctx.ops else None
+            return (span.min_col, span.max_col) if span else (c, c)
 
         # A sign-off label may sit directly under a score column.
         last = len(items) - 1
         while last >= 0:
             item = items[last]
-            if item.scored() and not all(heading(item.values[role]) for role in _SCORES if item.values.get(role)):
+            if item.scored() and not all(heading(item.values[role]) for role in _SCORES if item.values.get(role) and item.values.get(role) != UNREADABLE):
                 break
             last -= 1
         trailing = items[last + 1 :]
@@ -1066,18 +1079,36 @@ class Rows(TableRead):
             return items
         rows, columns = sheet_extent(sheet)
         boundary = rows + 1
-        # A note next to a business entry cannot close the table. Read row headings only.
-        previous = trailing[0].row - 1
+        caption_spans: set[tuple[int, int]] = set()
+        row_cells: dict[int, list[tuple[int, Any]]] = {}
         for cell in sheet.scan_non_empty(row_min=trailing[0].row, row_max=rows, col_min=1, col_max=columns):
-            if cell.row_index <= previous:
+            row_cells.setdefault(cell.row_index, []).append((cell.col_index, cell.value()))
+        # A note next to a business entry cannot close the table. Accept either a leading footer heading
+        # or a dedicated multi-column revision/sign-off caption bar (>=2 revision captions including >=1 footer heading).
+        for row_idx in sorted(row_cells):
+            entries = [(col_idx, val) for col_idx, val in row_cells[row_idx] if _norm(val) not in resources.REVISION_FIELDS["版本"]]
+            if not entries:
                 continue
-            value = cell.value()
-            if _norm(value) in resources.REVISION_FIELDS["版本"]:
-                continue
-            previous = cell.row_index
-            if heading(value):
-                boundary = cell.row_index
+            if heading(entries[0][1]):
+                boundary = row_idx
                 break
+            rev_cols = [col_idx for col_idx, val in entries if revision_heading(val)]
+            if len(rev_cols) >= 2 and any(heading(val) for _, val in entries):
+                boundary = row_idx
+                caption_spans = {span for col_idx in rev_cols if (span := merge_cols(row_idx, col_idx))[1] > span[0]}
+                break
+        if caption_spans and boundary <= rows:
+            # Bottom-up revision blocks place revision entry rows directly above their multi-column caption bar.
+            for candidate_row in range(boundary - 1, trailing[0].row - 1, -1):
+                cells_here = row_cells.get(candidate_row, ())
+                if not cells_here:
+                    boundary = candidate_row
+                    continue
+                row_spans = {merge_cols(candidate_row, col_idx) for col_idx, _ in cells_here}
+                if row_spans & caption_spans:
+                    boundary = candidate_row
+                else:
+                    break
         kept = items[: last + 1]
         unknown = []
         for item in trailing:

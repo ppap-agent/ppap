@@ -937,7 +937,7 @@ def test_a_schema_2_proof_point_reaches_the_pdf_through_the_same_projection(scop
     check["finding"]["locator"] = {"semantic": {"diagnostic_schema_version": "2", "proof_points": [point]}}
     with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
         remediation = _chapter("".join(_pages(document)), "七、整改建议汇总")
-        assert "写明计划件号" in remediation and "工作表「检验」A2" in remediation
+        assert "补充填写有效的「计划件号」" in remediation and "工作表「检验」A2" in remediation
         assert evidence["file_version_id"] not in remediation
         assert "补齐审核项" not in remediation
 

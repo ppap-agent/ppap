@@ -35,8 +35,8 @@ GAUGE_NUMBER_BESIDE_NAME = ("编号", "编号no.", "编号no")
 # the table has no part-number column of its own (product owner, 2026-12-04).
 PLAN_HEADER_PART_LABELS = ("零件号", "零件编号", "产品编号", "产品件号", "Part No.", "Part No", "Part Number", "Product No.", "Product No", "Product Number")
 MEASUREMENT_FIELDS = {
-    "parameter": ("测量参数", "Measure parameter", "Measuring parameter", "特性", "特 性", "Denote Requirement", "标注要求"),
-    "limit": ("参数规格", "Parameter specification"),
+    "parameter": ("测量参数", "Measure parameter", "Measuring parameter", "特性", "特 性", "Denote Requirement", "标注要求", "Spec.", "Spec", "Specification"),
+    "limit": ("参数规格", "Parameter specification", "Total Tol.", "Total Tol"),
     "unit": ("测量单位", "测量参数单位", "measurement unit", "unit of measurement"),
 }
 

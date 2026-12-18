@@ -27,7 +27,7 @@ MODEL_USER_AGENT = "PPAP/1.0"
 ModelPurpose = Literal["text", "vision", "coding"]
 PURPOSES: tuple[ModelPurpose, ...] = ("text", "vision", "coding")
 ISOLATED_DEV_LLM_BASE_URL = "https://api.trustedtunnel.app/v1"  # pragma: allowlist secret
-ISOLATED_DEV_LLM_MODEL = "gpt-5.6-luna"  # pragma: allowlist secret
+ISOLATED_DEV_LLM_MODEL = "gpt-6.1-terra"  # pragma: allowlist secret
 
 
 class ModelUnavailable(RuntimeError):

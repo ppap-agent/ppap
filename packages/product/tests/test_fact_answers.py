@@ -195,8 +195,8 @@ def test_false_answer_verifies_frozen_when_false_proof_and_projects_supplier_act
     checks = view["files"][0]["audit"]["checks"]
     assert checks[0]["finding"]["status"] == "UNABLE" and checks[0]["outcome"] == "NG"
     assert "proof_points" not in checks[0]["confirmation"]
-    assert [a["problem"] for a in checks[0]["diagnostic_actions"]] == ["“供应商签字”没有填写"]
-    assert [a["problem"] for a in checks[1]["diagnostic_actions"]] == ["“负责人签字”没有填写"]
+    assert [a["problem"] for a in checks[0]["diagnostic_actions"]] == ["「供应商签字」未填写"]
+    assert [a["problem"] for a in checks[1]["diagnostic_actions"]] == ["「负责人签字」未填写"]
 
     from documents.diagnostic_actions import diagnostic_is_complete
 
@@ -210,7 +210,7 @@ def test_false_answer_verifies_frozen_when_false_proof_and_projects_supplier_act
         customer="UAES",
     )
     assert opinion.conclusion == "NG"
-    assert "“供应商签字”没有填写" in opinion.markdown and "“负责人签字”没有填写" in opinion.markdown
+    assert "「供应商签字」未填写" in opinion.markdown and "「负责人签字」未填写" in opinion.markdown
     assert "其余要求" not in opinion.markdown
 
     # When a sibling unknown fact on the same clause remains unanswered, completeness stays False.

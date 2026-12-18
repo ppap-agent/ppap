@@ -1,14 +1,14 @@
 """The package report of one finished round: what the whole submission came to, what is missing, which files have no
 result and what to fix first, frozen as one plain JSON (``package_input``) that the PDF and the Feishu document render.
 
-A pure projection of the round's frozen result (INV-11, INV-14): no model call, no checker run, no original read. Its
+A pure projection of the round's frozen result: no model call, no checker run, no original read. Its
 items are the opinion's (``opinion_sheet.project_round``), numbered as the Feishu Project records number them; each
 file's figures are counted as a file report's chapter one counts them (``documents.audit_pdf.file_summary``), from
 the same clause outcomes the items come from. A file names its report only when the round made one, and is marked
 where its figures are not that report's: original facts settled some of its clauses (``facts``), or the report was
 frozen under the rules of its day (``differs``). A file whose audit failed without an NG has no figures. A finding is
 one NG clause of one file (an NG result that names no clause counts once for its file), and each file's 不符合 counts
-its findings; an item fixes one or more findings and is counted once however many it fixes (INV-01, INV-07); a
+its findings; an item fixes one or more findings and is counted once however many it fixes; a
 finding names its items and, apart, its checks. Only a document a checker proved missing counts as missing; a type of
 the customer's type set that no input has is listed apart and never counted (2026-12-14). A round that did not run to
 its end has, as its opinion, no items: only the files without a result. Text is for people: file names and clause
@@ -31,7 +31,7 @@ VERSION = 1
 REPORT_SUFFIX = "-审核报告.pdf"
 # What the cover says the package is about, each as every audited file's recognition reads it.
 IDENTITY = ("customer", "project", "model", "part_number", "part")
-# Most urgent first: an unleveled NG fails its file as A and B do, so it ranks before C (INV-08).
+# Most urgent first: an unleveled NG fails its file as A and B do, so it ranks before C.
 LEVELS = ("A", "B", None, "C")
 REFERENCE_REASON = "比对资料，不单独审核"
 UNMAPPED = "未对应条款"

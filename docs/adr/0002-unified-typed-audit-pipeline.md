@@ -56,7 +56,7 @@
 6. **单一动作投影与四端同构，删除条文首句正则剥离。**
    - 新轮次标记 `diagnostic_schema_version = "2"`：`reason` 与 `ProjectedAction(point_id, kind, action_kind, obligation_key, problem, fix, instruction, sources)` 均作为纯函数从经核验的 `ClauseProof` 单源生成。
    - Web、PDF 报告、飞书项目（`opinion_sheet` 及节点控件）与 MCP 四端共用同一份 `ProjectedAction` 投影，消除 PDF 与飞书项目降级策略不一致。
-   - 删除 `opinion_sheet.py` 中约 90 行切条文首句的正则解析器 `_Basis.first()`。历史已入库的 Schema v1 及更早轮次不回填（INV-13）：已写回飞书项目的轮次读冻结 `payload.sheet`，其余历史无结构只读记录仅展示原 `suggestions` 与静态 `GENERIC_FIX`。
+   - 删除 `opinion_sheet.py` 中约 90 行切条文首句的正则解析器 `_Basis.first()`。历史已入库的 Schema v1 及更早轮次不回填：已写回飞书项目的轮次读冻结 `payload.sheet`，其余历史无结构只读记录仅展示原 `suggestions` 与静态 `GENERIC_FIX`。
 
 ## 不采用的做法
 

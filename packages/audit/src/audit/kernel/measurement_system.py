@@ -1919,7 +1919,9 @@ def feature_studies(read: MsaFacts, selection: FeatureStudies) -> ClauseProof:
             if read.mine(landing):
                 for index, (candidate, match_state) in enumerate(matches):
                     read.cite_report(candidate)
-                    observed_features = read.cited_observations(candidate, "feature", candidate.studied)
+                    observed_features = read.cited_observations(candidate, "feature", candidate.studied) or tuple(
+                        src.where for src in (*candidate.parameter_sources, *candidate.limit_sources) if _c(str(src.text)) in _PLACEHOLDERS and isinstance(src.where, EvidenceSource)
+                    )
                     compared_part = read.cited_observations(candidate, "part", (part,))
                     compared_gauge = read.cited_observations(candidate, "gauge", candidate.names)
                     if match_state is False and refs and observed_features and compared_part and compared_gauge:

@@ -651,8 +651,10 @@ def test_measurement_comparison_retains_all_differences_and_separate_signoff_def
     semantic = {"diagnostic_schema_version": "2", "proof_points": points, "clause_id": finding["clause_id"]}
     check = {"finding": {"status": finding["status"], "locator": {"semantic": semantic}}, "evidence": finding["evidence"]["sources"]}
     actions = project_diagnostic_actions(check, visible_file_ids={"original"}, target_file_version_id="original")
-    assert len(actions) == 26 and sum("印章" in action["problem"] for action in actions) == 1
-    assert all(any(f"N{row}=空白" in action["problem"] and f"T{row}=空白" in action["problem"] for action in actions) for row in range(17, 42))
+    assert len(actions) == 2 and sum("印章" in action["problem"] for action in actions) == 1
+    missing_group = next(action for action in actions if "印章" not in action["problem"])
+    assert missing_group["occurrence_count"] == 25 and len(missing_group["point_ids"]) == 25
+    assert {src["locator"]["cell"] for src in missing_group["sources"]} >= {f"{col}{row}" for row in range(17, 42) for col in ("N", "T")}
 
 
 @pytest.mark.parametrize(

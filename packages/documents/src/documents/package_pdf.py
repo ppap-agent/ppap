@@ -1,6 +1,6 @@
 """The package report PDF of one round, and the plain wording the Feishu report document shares with it.
 
-It renders the frozen ``package_input`` only (INV-11, INV-14): one package conclusion, what is missing in four kinds
+It renders the frozen ``package_input`` only: one package conclusion, what is missing in four kinds
 each counted apart, every file's figures as a report's chapter one counts them (a file whose figures are not its own
 report's says so), the problem table (A, B, 未定级, C, with a finding's
 items and its checks apart) and the problem details. A type of the customer's type set that no input has

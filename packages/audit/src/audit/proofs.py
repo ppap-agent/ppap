@@ -65,15 +65,15 @@ class ReadFailure(Enum):
     @property
     def reason(self) -> str:
         return {
-            self.NOT_STARTED: "本条剩余时间不足，未发起读取",
-            self.QUEUE_TIMEOUT: "读取排队超时，未向模型发送请求",
-            self.NOT_SENT: "模型服务连接失败，该次读取请求未发出",
-            self.RECEIPT_UNKNOWN: "已发起读取，模型回执尚未确认",
-            self.TIMEOUT: "原文读取请求超时，结果尚未确认",
-            self.FAILED: "原文读取请求失败",
-            self.INVALID_OUTPUT: "原文读取结果未满足约定，未核实证据",
-            self.TOKEN_LIMIT: "模型输出达到上限，未取得完整读数",
-            self.OVERSIZE: "原文超出单次完整读取范围，未发起读取",
+            self.NOT_STARTED: "该区域因单轮处理时限到达暂未完成自动取证",
+            self.QUEUE_TIMEOUT: "该区域因并发排队超时暂未完成自动取证",
+            self.NOT_SENT: "自动识读服务连接中断，该区域暂未完成取证",
+            self.RECEIPT_UNKNOWN: "自动识读请求未收到确认回执，该区域暂未完成核实",
+            self.TIMEOUT: "该区域版面复杂、识读超时，暂未完成自动核实",
+            self.FAILED: "该区域自动识读中断，暂未完成核实",
+            self.INVALID_OUTPUT: "该区域版面或字迹未能取得稳定一致的自动识读结果",
+            self.TOKEN_LIMIT: "该区域内容密集，单次自动识读未覆盖全部明细",
+            self.OVERSIZE: "该区域单页篇幅过大，超出单次自动识读范围",
         }[self]
 
 
@@ -86,6 +86,7 @@ class UnreadGap(Artifact):
     kind: Literal["unread_gap"] = "unread_gap"
     point_id: _Text
     merge_scope: MergeScope = "clause"
+    group_key: _Text | None = Field(default=None, exclude_if=lambda value: value is None)
     scope_label: _Text
     reason: _Text
     sources: tuple[EvidenceSource, ...] = ()
@@ -347,6 +348,7 @@ class SupplyDefect(Artifact):
     kind: Literal["supply_defect"] = "supply_defect"
     point_id: _Text
     merge_scope: MergeScope = "clause"
+    group_key: _Text | None = Field(default=None, exclude_if=lambda value: value is None)
     mode: Literal["missing", "wrong_part"]
     document: _Text
     part_number: _Text | None = None
@@ -384,6 +386,7 @@ class TargetDefect(Artifact):
     kind: Literal["target_defect"] = "target_defect"
     point_id: _Text
     merge_scope: MergeScope = "clause"
+    group_key: _Text | None = Field(default=None, exclude_if=lambda value: value is None)
     field: _Text
     source: EvidenceSource
     actual: str = ""
@@ -563,6 +566,7 @@ Checkpoint = TargetCheckpoint | RelationCheckpoint
 
 class ConflictDefect(RelationCheckpoint):
     kind: Literal["conflict_defect"] = "conflict_defect"
+    group_key: _Text | None = Field(default=None, exclude_if=lambda value: value is None)
     extra_sources: tuple[EvidenceSource, ...] = ()
 
     def checkpoint(self) -> RelationCheckpoint:
@@ -579,6 +583,7 @@ class ScopeDefect(Artifact):
     kind: Literal["scope_defect"] = "scope_defect"
     point_id: _Text
     merge_scope: MergeScope = "clause"
+    group_key: _Text | None = Field(default=None, exclude_if=lambda value: value is None)
     requirement: _Text
     observation: _Text
     rule_quote: _Text
@@ -597,6 +602,7 @@ class RuleGap(Artifact):
     kind: Literal["rule_gap"] = "rule_gap"
     point_id: _Text
     merge_scope: MergeScope = "clause"
+    group_key: _Text | None = Field(default=None, exclude_if=lambda value: value is None)
     rule_quote: _Text
     question: _Text
     sources: tuple[EvidenceSource, ...] = Field(min_length=1)
@@ -617,6 +623,7 @@ class BlockedGap(Artifact):
     kind: Literal["blocked_gap"] = "blocked_gap"
     point_id: _Text
     merge_scope: MergeScope = "clause"
+    group_key: _Text | None = Field(default=None, exclude_if=lambda value: value is None)
     dependency_clause_id: _Text
     dependency_point_id: _Text
     sources: tuple[EvidenceSource, ...] = Field(min_length=1)

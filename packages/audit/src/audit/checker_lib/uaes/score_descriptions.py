@@ -49,6 +49,9 @@ _MANUAL_SPOT = re.compile(r"巡检|抽查|抽检|抽样|首件|作业检查|目�
 _EVERY_PIECE = re.compile(r"全检|全数|逐件|每件|100 ?%|自动|automatic")
 _INSTRUCTION = r"(?:作业|操作)(?:指导书|指示书|规程)|工艺规范|\b(?:wi|work instructions?|process specifications?)\b"
 _OTHER_MEANS = re.compile(r"规定|工艺卡|参数|设定|保养|培训|自动|防错|防呆|联锁|锁死|\b(?:specification|setting|maintenance|train(?:ing|ed)?|automatic|interlock|poka)\b")
+_NEGATED_CONTROL = re.compile(r"并非|不(?:是|涉及|依靠|采用)|取消|拟采用|未实施|\b(?:not|never|formerly|proposed|discontinued)\b")
+_LOCK_OR_POKA = re.compile(r"防错|防呆|锁死|锁止|联锁|传感器|自动停机|\b(?:poka|proof|lock|interlock|sensor)\b")
+_EXPLICIT_OTHER_PREVENT = re.compile(r"参数(?:设定|设置)|设定(?:工艺)?参数|工艺参数|工艺卡|管理规定|保养|培训|\b(?:parameter settings?|process cards?|maintenance|train(?:ing|ed))\b")
 
 
 _ASKED = {"safety": "安全或法规后果", "physical": "物理防错", "auto_lock": "全自动锁死", "automatic_poka": "自动防错", "absent": "没有这项控制"}
@@ -124,14 +127,18 @@ def _supported(field: str, state: str, source: str) -> bool:
 
 def _literal_description(field, source, method=True):
     label = source.rstrip("。")
+    normalized = " ".join(label.split()).casefold()
     if field == PREVENT and written_instruction(label):
         return "instruction_only"
     if field == PREVENT and re.fullmatch(
         r"(?:operators? follow (?:the )?(?:wi|work instructions?)(?: to [a-z]+ (?:the )?(?:products?|parts?|work|process|operation))?[.。]? ?)?"
         r"(?:作业员|操作员|操作人员|员工|人员)?(?:按照|按|依据|依照|执行)(?:作业指导书|操作指导书)(?:作业|操作|执行)?",
-        " ".join(label.split()).casefold(),
+        normalized,
     ):
         return "instruction_only"
+    if field == PREVENT and label not in _LABELS[field]:
+        if _EXPLICIT_OTHER_PREVENT.search(normalized) and not _NEGATED_CONTROL.search(normalized) and not _LOCK_OR_POKA.search(normalized):
+            return "other"
     if field == DETECT and label not in _LABELS[field]:
         if _supported(DETECT, "manual_spot", label):
             return "manual_spot" if method else "present"
@@ -198,7 +205,7 @@ def _read_descriptions(texts):
             "失效后果只区分实际安全/法规后果safety、仅轻微外观minor_only、其他。拒收、报废或返工不属于仅轻微外观。"
             "预防控制只区分已实施的物理防错physical、仅写全自动锁死auto_lock、只靠人工执行书面指导书instruction_only、明确无措施absent、其他。"
             "仅依据指导书人工操作且未列其他控制才属于instruction_only。指导书之外另有实际预防控制（例如定期保养或设备联锁）不能算仅靠人工。"
-            "单独列作业指导书、按指导书操作或调节，未写其他控制，属instruction_only。另列管理规定、工艺卡或参数设定但执行方式不明时用unknown。"
+            "单独列作业指导书、按指导书操作或调节，未写其他控制，属instruction_only。预防控制写到参数设定、工艺卡、管理规定、保养、培训且不属物理防错或全自动锁死的，不按instruction_only判，归为other。"
             "培训、人员资质和岗位经验本身属于other，不能据此推定使用指导书。不能确定是否仅靠人工则unknown。"
             "探测控制只区分明确人工且抽样的检查manual_spot、自动防错automatic_poka、明确无措施absent、其他。"
             "只问有无探测时，有任一明确的现行探测方法即为present，不必区分手段或频次。"

@@ -15,7 +15,7 @@ from product.standard_policy import config_digest
 ISOLATED_DEV_SECRET = "ppap_isolated_dev"
 ISOLATED_DEV_S3_ENDPOINT = "http://127.0.0.1:9000"
 ISOLATED_DEV_LLM_BASE_URL = "https://api.trustedtunnel.app/v1"  # pragma: allowlist secret
-ISOLATED_DEV_LLM_MODEL = "gpt-5.6-luna"  # pragma: allowlist secret
+ISOLATED_DEV_LLM_MODEL = "gpt-6.1-terra"  # pragma: allowlist secret
 # isolated-dev fixtures alice (tenant A) and carol (tenant B); bob stays an ordinary member.
 ISOLATED_DEV_PLATFORM_OPERATORS = "isolated-dev-a:ou_alice,isolated-dev-b:ou_carol"
 

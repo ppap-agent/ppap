@@ -1,6 +1,33 @@
 # 复核时读取原件
 
-用宿主核对证据时相同的读取方式，摘录才能核对通过。命令中的 `python` 已包含审核所用的库。
+优先使用内置只读查卷工具 `python -m agent.look`：它与宿主核对证据共用同一套加载器（`load_excel_workbook`、`printed_text`、`xlsx_pictures`、`xls_pictures`、`python-docx`），单次输出受控且会自动标明合并主格、无缓存公式、浮动图片锚点、未显示行列与扫描盲区。
+
+## 首选：`python -m agent.look` 快速查卷
+
+```sh
+# 1. 先看结构概览（工作表行列/合并数/无缓存公式/图片数，或 PDF 文字页 vs 扫描页分布）
+python -m agent.look outline "files/00-示例.xlsx"
+python -m agent.look outline "files/01-示例.pdf"
+
+# 2. 按坐标窗口读工作簿单元格（支持 --sheet '*' 一次横看多表，自动标明〔合并自 A5〕与〔图#1〕）
+python -m agent.look cells "files/00-示例.xlsx" --sheet "控制计划" --range A1:N50
+
+# 3. 跨单文件或整个 files/ 目录检索关键词，并同时列出无法文字检索的扫描页/图片盲区
+python -m agent.look find "*" "F01R10Y776" "特殊特性"
+
+# 4. 读取 PDF 指定页可见文字（与宿主 printed_text 完全一致）或 Word 段落与表格
+python -m agent.look page "files/01-示例.pdf" 1
+python -m agent.look page "files/02-示例.docx"
+
+# 5. 列出或导出工作簿/PDF 内的浮动图片、印章、签名（零 LibreOffice 整本转换开销）
+python -m agent.look pictures "files/00-示例.xlsx" --extract-dir pics/
+
+# 6. 渲染 PDF 指定页或局部裁剪框为 PNG（可加 --grid 叠加 A1..J10 定位网格）
+python -m agent.look render "files/01-示例.pdf" --page 3 --dpi 150 --grid -o page-3.png
+python -m agent.look render "files/01-示例.pdf" --page 3 --dpi 300 --clip 40,100,480,290 -o detail.png
+```
+
+确需自定义脚本聚合核对时，用与宿主一致的底层库：
 
 ## Excel（.xlsx / .xlsm / .xls）
 

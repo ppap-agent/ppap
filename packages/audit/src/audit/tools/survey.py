@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, TypeVar
 
 import fitz
@@ -134,33 +134,71 @@ def read_page(doc: Original, page: fitz.Page, prompt: str, schema: type[_T], *, 
     return read_view(frames, lambda: [_pixels(page), *(_pixels(page, rect) for rect in clips)], prompt, schema)
 
 
-def read_sheet(doc: Original, sheet: str, area: str, prompt: str, schema: type[_T], *, detail: str | None = None) -> tuple[_T, EvidenceSource] | None:
-    """Keep the complete source visible when zooming a relevant subregion."""
+def read_sheet(
+    doc: Original,
+    sheet: str,
+    area: str,
+    prompt: str,
+    schema: type[_T],
+    *,
+    detail: str | Sequence[str] | None = None,
+) -> tuple[_T, EvidenceSource] | None:
+    """Keep the complete source visible when zooming relevant subregions."""
     from openpyxl.worksheet.cell_range import CellRange
 
+    raw_zooms = [detail] if isinstance(detail, str) else list(detail or ())
+    zooms = [d for d in raw_zooms if d and d != area]
     areas = [area]
-    if detail and detail != area:
-        if not CellRange(detail).issubset(CellRange(area)):
+    for sub in zooms:
+        if not CellRange(sub).issubset(CellRange(area)):
             raise ValueError("局部放大范围超出原查看范围。")
-        areas.append(detail)
-        prompt = f"第一图为完整范围 {area}，第二图为其中 {detail} 的局部放大，不重复计数。" + prompt
+        areas.append(sub)
+    if len(zooms) == 1:
+        prompt = f"第一图为完整范围 {area}，第二图为其中 {zooms[0]} 的局部放大，不重复计数。" + prompt
+    elif len(zooms) > 1:
+        prompt = f"第一图为完整范围 {area}，后续图依次为其中 {'、'.join(zooms)} 的局部放大，不重复计数。" + prompt
     frames = tuple(visual_frame(ExcelRange(sheet=sheet, start=start, end=end), version=doc.file_version_id) for start, end in (r.split(":") for r in areas))
 
     def render() -> list[bytes]:
+        import io
+
+        from PIL import Image
+
         content = renderable_xlsx(doc.path.read_bytes())
         images = []
         for region in areas:
             pdf = render_xlsx_pdf(content, sheet_name=sheet, cell_range=region)
             with fitz.open(stream=pdf, filetype="pdf") as document:
-                if len(document) != 1:
+                if not 1 <= len(document) <= 4:
                     return []
                 # Calc prints even one row on a full sheet of paper. Keep all
                 # paint, including paths and pictures beyond the last text cell.
-                page = document[0]
-                ink = fitz.Rect()
-                for _, bounds in page.get_bboxlog():
-                    ink |= fitz.Rect(bounds) + (-2, -2, 2, 2)
-                images.append(_pixels(page, ink & page.rect or None))
+                parts: list[bytes] = []
+                for page in document:
+                    ink = fitz.Rect()
+                    for _, bounds in page.get_bboxlog():
+                        ink |= fitz.Rect(bounds) + (-2, -2, 2, 2)
+                    clipped = ink & page.rect
+                    if len(document) == 1 or not clipped.is_empty:
+                        parts.append(_pixels(page, clipped or None))
+                if not parts:
+                    return []
+                if len(parts) == 1:
+                    images.append(parts[0])
+                else:
+                    rasters = [Image.open(io.BytesIO(raw)).convert("RGB") for raw in parts]
+                    width = max(im.width for im in rasters)
+                    height = sum(im.height for im in rasters) + 8 * (len(rasters) - 1)
+                    stitched = Image.new("RGB", (width, height), (255, 255, 255))
+                    y = 0
+                    for im in rasters:
+                        stitched.paste(im, (0, y))
+                        y += im.height + 8
+                        im.close()
+                    buf = io.BytesIO()
+                    stitched.save(buf, format="PNG")
+                    stitched.close()
+                    images.append(buf.getvalue())
         return images
 
     return read_view(frames, render, prompt, schema)

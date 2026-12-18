@@ -2727,10 +2727,14 @@ export interface components {
             missing_document?: string;
             /** Obligation Key */
             obligation_key?: string[];
+            /** Occurrence Count */
+            occurrence_count?: number;
             /** Part Number */
             part_number?: string;
             /** Point Id */
             point_id: string;
+            /** Point Ids */
+            point_ids?: string[];
             /** Problem */
             problem: string;
             /** Sources */
