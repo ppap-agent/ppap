@@ -63,6 +63,7 @@ export type Summary = {
   voided?: { cause: 'materials' } | null;
   pending?: number;
   customer_pending?: number;
+  rule_pending?: number;
   technical_pending?: number;
   unaudited_fields?: { name: string; count: number }[];
   standard: string | null;
@@ -83,9 +84,13 @@ export function reconcile(pending: PendingSubmissions, summary: Summary) {
   }
 }
 
+/** Who can end an undecided check: the customer for this part, the rule owner for every file written that way, PPAP. */
+export const checkLabels = { customer: '待客户裁决', rule: '规则待澄清', technical: '技术原因未完成' } as const;
+export type CheckCategory = keyof typeof checkLabels;
+
 /** One row of a file's group: an item numbered k-n, or a pointer to an item numbered in another file's group. */
 export type ItemRow =
-  | { kind: 'check'; number: string; location: string; check: string; category?: 'customer' | 'technical' }
+  | { kind: 'check'; number: string; location: string; check: string; category?: CheckCategory }
   | { kind: 'item'; number: string; location: string; problem: string; fix: string; basis: string }
   | { kind: 'see_also'; number: string; target: string; target_document: string };
 export type ItemGroup = { source_key?: string; field_name?: string; key: string; kind: 'file' | 'missing' | 'check'; document: string; file: string | null; count: number; rows: ItemRow[] };
@@ -134,7 +139,7 @@ export type RoundItems = { state: 'shown' | 'none' | 'unavailable'; round: { id:
 export type Tone = 'normal' | 'muted' | 'warning' | 'danger';
 export type Action = { label: string; primary: boolean; reload?: boolean };
 export const REFRESH = '刷新';
-export type Destination = 'fixes' | 'missing' | 'checks' | 'customer' | 'technical';
+export type Destination = 'fixes' | 'missing' | 'checks' | CheckCategory;
 type Phrase = { target?: Destination; text: string | string[]; emphasis: 'note' | 'scope' | 'decision' | 'meta' | 'title' };
 export type View = {
   phrases?: Phrase[];
@@ -244,15 +249,16 @@ function auditStatus(summary: Summary, reports: Reports): View {
     const tag = !incomplete && conclusion ? { text: conclusion, color: conclusionColors[conclusion] } : null;
     const missing = round.missing_items ?? 0;
     const fixes = (round.supplier_items ?? 0) - missing;
-    const { customer_pending: customer, technical_pending: technical } = summary;
+    // A server from before the rule category sends no such count.
+    const { customer_pending: customer, rule_pending: rule = 0, technical_pending: technical } = summary;
     const categorized = customer != null && technical != null;
-    const customerOnly = conclusion === '尚有未确定项' && !incomplete && !summary.file_counts?.incomplete && round.supplier_items === 0 && !missing && customer && technical === 0
+    const customerOnly = conclusion === '尚有未确定项' && !incomplete && !summary.file_counts?.incomplete && round.supplier_items === 0 && !missing && customer && !rule && technical === 0
       && (summary.pending == null || summary.pending === customer);
     const context = [incomplete ? '' : `第 ${round.number} 轮`,
       audited_count == null ? '' : `${incomplete ? '送审' : '已检查'} ${audited_count} 份文件`, compared, payment];
     const report = !incomplete && reports !== 'none' && summary.report_pending && !summary.report_available
       ? (summary.node_id ? '正在生成本节点报告。' : '正在生成整包报告。') : '';
-    const detailsUnavailable = (fixes > 0 || missing > 0 || !!summary.pending || !!customer || !!technical) && summary.items_round !== round.id;
+    const detailsUnavailable = (fixes > 0 || missing > 0 || !!summary.pending || !!customer || !!rule || !!technical) && summary.items_round !== round.id;
     const details = detailsUnavailable ? '暂时无法读取审核明细，请刷新。' : '';
     return describe(line('', {
       tag, ratings: ratings(summary.file_counts),
@@ -263,9 +269,10 @@ function auditStatus(summary: Summary, reports: Reports): View {
     { text: incomplete ? `第 ${round.number} 轮未审完。暂无${summary.node_id ? '本节点' : '整包'}结论。` : '', emphasis: 'title' },
     { text: fixes ? (round.missing_items == null ? `整改意见 ${fixes} 项` : `需修改 ${fixes} 处`) : '', emphasis: 'decision', target: 'fixes' },
     { text: missing ? `需补交 ${missing} 份` : '', emphasis: 'decision', target: 'missing' },
-    { text: categorized && customer ? `待客户裁决 ${customer} 项` : '', emphasis: 'decision', target: 'customer' },
+    { text: categorized && customer ? `${checkLabels.customer} ${customer} 项` : '', emphasis: 'decision', target: 'customer' },
     { text: customerOnly ? '本轮无需整改' : '', emphasis: 'decision' },
-    { text: categorized && technical ? `技术原因未完成 ${technical} 项` : '', emphasis: 'decision', target: 'technical' },
+    { text: categorized && rule ? `${checkLabels.rule} ${rule} 项` : '', emphasis: 'decision', target: 'rule' },
+    { text: categorized && technical ? `${checkLabels.technical} ${technical} 项` : '', emphasis: 'decision', target: 'technical' },
     { text: !categorized && summary.pending ? `核对项 ${summary.pending} 项` : '', emphasis: 'decision', target: 'checks' },
     { text: context.filter(Boolean), emphasis: 'meta' },
     { text: written + details + report, emphasis: 'note' });

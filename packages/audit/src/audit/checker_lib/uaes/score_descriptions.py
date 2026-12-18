@@ -1,9 +1,12 @@
 """PFMEA:2 reads the actual effect and controls from their own cells; the program owns every score boundary."""
 
+import hashlib
 import re
+from dataclasses import dataclass
 from typing import Literal
 
 from audit.checker_lib.uaes.fmea import explicit_absence, placeholder, written_instruction
+from audit.contracts import EvidenceSource
 from audit.proofs import ReadFailure
 from audit.tools.audit_ir import Read, Unread
 from audit.tools.scan_transcription import UNREADABLE
@@ -36,6 +39,53 @@ class _DetectionPresence(CellState):
 
 
 _PRESENCE = "有无探测"
+_BLANK_REASON = "本格空白且未与上行合并，不能确认沿用上行描述"
+_UNSETTLED_REASON = "描述含义尚未核实"
+# A record, form, drawing or regulation named as the detection: a detection exists, neither a manual spot check nor automatic.
+# A check the clause counts as a manual spot check stays one when its record is what the cell names.
+_DOCUMENT = re.compile(r"(?:记录表?|检查表|核对表|点检表|履历表|确认表|检验单|维修单|报告|证书|图纸|规定|通知|协议|计划|说明书)[a-z0-9 ,.&/\-]*$")
+# Checks a person makes on some pieces, whether or not the cell says "抽检"; one made on every piece or by a machine is not.
+_MANUAL_SPOT = re.compile(r"巡检|抽查|抽检|抽样|首件|作业检查|目视|目测|patrol inspection|spot[ -]check|sampling|first (?:piece|article)|visual")
+_EVERY_PIECE = re.compile(r"全检|全数|逐件|每件|100 ?%|自动|automatic")
+_INSTRUCTION = r"(?:作业|操作)(?:指导书|指示书|规程)|工艺规范|\b(?:wi|work instructions?|process specifications?)\b"
+_OTHER_MEANS = re.compile(r"规定|工艺卡|参数|设定|保养|培训|自动|防错|防呆|联锁|锁死|\b(?:specification|setting|maintenance|train(?:ing|ed)?|automatic|interlock|poka)\b")
+
+
+_ASKED = {"safety": "安全或法规后果", "physical": "物理防错", "auto_lock": "全自动锁死", "automatic_poka": "自动防错", "absent": "没有这项控制"}
+
+
+@dataclass(frozen=True)
+class Unsettled:
+    """The cell was read and its words establish none of the clause's categories. ``claimed``: the category it was
+    read as without the words that establish one; None when it was read as none of them."""
+
+    field: str
+    wording: str
+    source: EvidenceSource
+    claimed: str | None = None
+    reason = _UNSETTLED_REASON
+
+    @property
+    def open(self) -> str | None:
+        """The category the rule owner has to rule on: one the clause leaves to its plain words."""
+        return self.claimed if self.claimed in _ASKED else None
+
+
+@dataclass(frozen=True)
+class _Continued:
+    """A row of the failure mode above it: the effect that mode states, and the row that states it."""
+
+    text: str
+    row: int
+
+
+def wording_question(field: str, wording: str, category: str | None) -> tuple[str, str]:
+    """(point id, question) to the rule owner, once per wording: is it the category a hard line depends on?
+    Without a category, the line needs a physical poka-yoke or an automatic lock to be established."""
+    asked = _ASKED[category] if category else "物理防错或全自动锁死"
+    return f"description-wording:{field}:{category or 'lock'}:{hashlib.sha256(wording.encode()).hexdigest()[:16]}", f"{field}写“{wording}”的，算{asked}吗？"
+
+
 _OBSERVATIONS = {EFFECT: _Effect, PREVENT: _Prevention, DETECT: _Detection, _PRESENCE: _DetectionPresence}
 
 
@@ -63,21 +113,16 @@ def _supported(field: str, state: str, source: str) -> bool:
     if state == "automatic_poka":
         return bool(re.search(r"自动|automatic", text) and re.search(r"防错|防呆|poka|proof", text))
     if state == "minor_only":
-        return bool(
-            re.search(r"轻微|轻度|略微|\b(?:minor|slight|cosmetic only)\b", text) and re.search(r"外观|表面|cosmetic|appearance", text) and not re.search(r"拒收|报废|返工|scrap|reject|rework", text)
-        )
+        return bool(re.search(r"轻微|\b(?:minor|slight|cosmetic only)\b", text) and re.search(r"外观|表面|cosmetic|appearance", text) and not re.search(r"拒收|报废|返工|scrap|reject|rework", text))
     if state == "instruction_only":
-        # Merely mentioning a WI cannot exclude an independent control. A separate
-        # specification or setting also needs evidence of how it is implemented.
-        instruction = re.search(r"(?:作业|操作)(?:指导书|指示书|规程)|\b(?:wi|work instructions?)\b", text)
-        additional = re.search(r"规定|工艺卡|设定|保养|培训|自动|防错|防呆|联锁|锁死|\b(?:specification|setting|maintenance|train(?:ing|ed)?|automatic|interlock|poka)\b", text)
-        return bool(instruction and not additional)
+        # Following an instruction, or what it prescribes, with no other means written beside it.
+        return bool(re.search(_INSTRUCTION, text)) and not _OTHER_MEANS.search(re.sub(rf"(?:{_INSTRUCTION})(?:中?规定)?", "", text))
     if state == "manual_spot":
-        return bool(re.search(r"人工|手动|操作员|目视|manual|operator|visual", text) and re.search(r"抽检|抽样|sampling|sample|spot[ -]check", text))
+        return bool(_MANUAL_SPOT.search(text)) and not _EVERY_PIECE.search(text)
     return False
 
 
-def _literal_description(field, source):
+def _literal_description(field, source, method=True):
     label = source.rstrip("。")
     if field == PREVENT and written_instruction(label):
         return "instruction_only"
@@ -87,7 +132,37 @@ def _literal_description(field, source):
         " ".join(label.split()).casefold(),
     ):
         return "instruction_only"
+    if field == DETECT and label not in _LABELS[field]:
+        if _supported(DETECT, "manual_spot", label):
+            return "manual_spot" if method else "present"
+        if _DOCUMENT.search(" ".join(label.casefold().split())):
+            return "other" if method else "present"
     return _LABELS[field].get(label)
+
+
+def _continued(reader, item, field) -> _Continued | None:
+    """The effect of the failure mode this row continues: failure mode and effect both blank, severity as the row above."""
+    mode, severity, col = item.columns.get("失效模式"), item.columns.get("严重度"), item.columns[field]
+    if field != EFFECT or mode is None or severity is None:
+        return None
+
+    def written(row, column):
+        merge = item.sheet.ctx.ops.get_detailed_merge_info(item.sheet.ws, row, column) if item.sheet.ctx.ops else None
+        row, column = (merge.min_row, merge.min_col) if merge else (row, column)
+        value = reader.raw(item.sheet, row, column)
+        return "" if value is None else " ".join(str(value).split()), row
+
+    score, _ = written(item.row, severity)
+    for row in range(item.row, 0, -1):
+        if not score or written(row, severity)[0] != score:
+            return None
+        effect, stated = written(row, col)
+        if effect:
+            # Only the value the table itself carried down to this row; never a heading or another table's cell.
+            return _Continued(effect, stated) if row != item.row and effect == " ".join(str(item.values[field]).split()) else None
+        if written(row, mode)[0]:
+            return None
+    return None
 
 
 def _sources(reader, item, fields):
@@ -106,7 +181,7 @@ def _sources(reader, item, fields):
         elif value == UNREADABLE or (not item.scan_layout and reader.drawn(item.sheet, row, col) is not False):
             yield field, Unread("格内图形或遮挡尚未核实")
         elif not value and item.values.get(field):
-            yield field, Unread("本格空白且未与上行合并，不能确认沿用上行描述")
+            yield field, _continued(reader, item, field) or Unread(_BLANK_REASON)
         elif not value and field == EFFECT:
             yield field, Unread("栏为空，未取得对应后果")
         else:
@@ -114,6 +189,8 @@ def _sources(reader, item, fields):
 
 
 def _read_descriptions(texts):
+    """Fill in the categories the cells' words support; return the cells read without such support, each with the
+    category it was read as (None for none of them)."""
     states = read_cells(
         "pfmea_score_cell_facts",
         {key: _OBSERVATIONS[key[0]] for key, state in texts.items() if state is None},
@@ -128,9 +205,13 @@ def _read_descriptions(texts):
             "否定、假设、曾用的方法不能充当实际方法。明确是另一类才用other，混有多种方法且不能唯一归类、含混或相互矛盾则unknown。"
         ),
     )
+    unadopted = {}
     for k, state in states.items():
         if isinstance(state, ReadFailure) or _supported(DETECT if k[0] == _PRESENCE else k[0], state, k[1]):
             texts[k] = state
+        else:
+            unadopted[k] = None if state == "unknown" else state
+    return unadopted
 
 
 def _absent(field: str, source: str) -> bool:
@@ -142,12 +223,14 @@ def read_categories(reader, rows):
 
     texts = reader.score_descriptions
     fresh = {}
-    occurrences = {}
+    occurrences, origins = {}, {}
     for item, fields, needs_method in rows:
         for field, source in _sources(reader, item, fields):
             if isinstance(source, Unread):
                 occurrences[id(item), field] = source
                 continue
+            if isinstance(source, _Continued):
+                origins[id(item), field], source = source.row, source.text
             # Whether a control exists and what method it uses are independent questions.
             key = (_PRESENCE if field == DETECT and not needs_method else field, source)
             occurrences[id(item), field] = key
@@ -157,14 +240,16 @@ def read_categories(reader, rows):
                 elif placeholder(source):
                     fresh[key] = "unknown"  # A reference such as "see attachment" doesn't establish absence.
                 else:
-                    fresh[key] = _literal_description(field, source)
+                    fresh[key] = _literal_description(field, source, key[0] != _PRESENCE)
+    # Read and fitting no category differs from never read: kept with the clause's other readings of this file.
+    unsettled = vars(reader).setdefault("unsettled_descriptions", {})
     if fresh:
-        _read_descriptions(fresh)
+        unsettled |= _read_descriptions(fresh)
         texts.update(fresh)
 
-    def lookup(item, field) -> Read[str] | Unread:
+    def lookup(item, field) -> Read[str] | Unread | Unsettled:
         # Equal descriptions share a reading, never the first occurrence's location.
-        site = item.score_sites.get(field) or cell_site(reader, item.sheet, item.row, item.columns.get(field))
+        site = item.score_sites.get(field) or cell_site(reader, item.sheet, origins.get((id(item), field), item.row), item.columns.get(field))
         if site is None:
             return Unread("未能定位对应原件")
         key = occurrences.get((id(item), field))
@@ -176,7 +261,10 @@ def read_categories(reader, rows):
         if isinstance(kind, ReadFailure):
             return Unread(kind.reason, site, failure=kind)
         if kind is None or kind == "unknown":
-            return Unread("描述含义尚未核实", site)
+            # No reading, a reference to another document or a bare "none" leaves nothing to classify.
+            if key not in unsettled:
+                return Unread(_UNSETTLED_REASON, site)
+            return Unsettled(field, " ".join(key[1].split()), site, unsettled[key])
         return Read(kind, site)
 
     return lookup

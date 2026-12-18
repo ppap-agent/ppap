@@ -18,7 +18,7 @@ import pytest
 from api import create_app
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
 from audit.models import EvidenceSource, ExcelCell, FileSpan
-from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, Met, ReadScope, RuleGap, ScopeDefect, Undetermined, UnreadGap, Violated
 from fastapi.testclient import TestClient
 from product.feishu import UserTokens
 from product.identity import SESSION_COOKIE
@@ -1494,7 +1494,8 @@ class WrittenSpace(NativeSpace):
                             )
                         )
                     elif status == "UNABLE":
-                        outcome = Undetermined(gap=UnreadGap(point_id=cid, scope_label="签字", reason="需要核对签字是否齐全"))
+                        # The clause leaves this to the customer's reviewer: neither a rule question nor an unread cell.
+                        outcome = Undetermined(gap=RuleGap(mode="review", point_id=cid, rule_quote=rule_text, question="需要核对签字是否齐全", sources=(source,)))
                     else:
                         outcome = Met(witnesses=(source,), summary="本项符合要求")
                     proof = signature_question(fid, cid, rule_text) if ask_signature and status == "UNABLE" else ClauseProof(outcomes=(outcome,))

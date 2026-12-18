@@ -38,7 +38,7 @@ from audit.checker_lib.uaes.fmea import (
     unknown_marks,
 )
 from audit.checker_lib.uaes.resources import pfmea, pgqp1
-from audit.checker_lib.uaes.score_descriptions import DETECT, EFFECT, PREVENT, read_categories, written_absent
+from audit.checker_lib.uaes.score_descriptions import DETECT, EFFECT, PREVENT, Unsettled, read_categories, wording_question, written_absent
 from audit.checker_lib.uaes.tables import ScanSheet, sheet_extent
 from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
@@ -61,6 +61,7 @@ from audit.proofs import (
     ReadScope,
     RelationCheckpoint,
     RiskScores,
+    RuleGap,
     ScopeDefect,
     SearchCriterion,
     SearchFacts,
@@ -1095,33 +1096,55 @@ def _score_panels(
             gaps.append(f"工作表“{title}”未定位用于核对风险值的RPN或AP列")
     if constraints:
         native_description = categories((item, conditions) for item, conditions, _ in constraints if not item.scan_layout)
+        # A line that turns on a category the clause leaves to its plain words asks once per wording read that way.
+        unsettled: dict[tuple[str, str, str, str | None], list[EvidenceSource]] = {}
+        # One hard line, one finding: every wording and row that crosses it.
+        crossed: dict[tuple[str, str, str], list[tuple[str, str, tuple[EvidenceSource, ...]]]] = {}
         for item, conditions, ratings in constraints:
             lookup = scan_description if item.scan_layout else native_description
             for field in dict.fromkeys((*sorted(item.unresolved), *(c.field for c in conditions))):
                 description = lookup(item, field)
-                if isinstance(description, Unread):
-                    reason = limitation(description.source, description.reason)
-                    pending.append(table_gap(f"{item.where()}/{field}", field, f"{item.where()}的{field}{reason}。", (description.source,), failure=description.failure))
-                    continue
-                quote = description.source.excerpt.strip()
                 applicable = [condition for condition in conditions if condition.field == field]
+                loose = isinstance(description, Unsettled)
+                if isinstance(description, Unread) or (loose and description.source.locator in obscured):
+                    reason = limitation(description.source, description.reason)
+                    pending.append(table_gap(f"{item.where()}/{field}", field, f"{item.where()}的{field}{reason}。", (description.source,), failure=getattr(description, "failure", None)))
+                    continue
+                # S≥9 with O=1 needs a physical poka-yoke or an automatic lock established, so any other wording asks.
+                asked = [c for c in applicable if loose and (description.open in c.forbidden or "other" in c.forbidden)]
+                if asked:
+                    category = description.open if description.open in asked[0].forbidden else None
+                    unsettled.setdefault((asked[0].clause, field, description.wording, category), []).append(description.source)
+                    continue
+                # A wording that establishes none of the categories crosses no line.
+                category = None if loose else description.raw
+                quote = description.source.excerpt.strip()
                 names = dict.fromkeys(name for c in applicable for name in c.operands)
                 point_id = f"{item.where()}/{field}"
                 if not names or not all(name in ratings for name in names):
                     pending.append(table_gap(point_id, field, f"{item.where()}的{field}未能定位对应原件评分。", (description.source,)))
-                elif all(description.raw not in c.forbidden for c in applicable):
+                elif all(category not in c.forbidden for c in applicable):
                     confirmed.append(Met(point_id=point_id, witnesses=(description.source, *(ratings[name] for name in names))))
                     continue
                 for conflict in applicable:
-                    if description.raw in conflict.forbidden and all(name in ratings for name in conflict.operands):
-                        fail(
-                            conflict.clause,
-                            f"description-{field}-{'-'.join(sorted(conflict.forbidden))}",
-                            conflict.target,
-                            f"{field}写的是“{quote}”，{conflict.explanation}" if quote else f"{field}空着，{conflict.explanation}",
-                            description.source,
-                            *(ratings[name] for name in conflict.operands),
-                        )
+                    if category in conflict.forbidden and all(name in ratings for name in conflict.operands):
+                        line = (conflict.clause, f"description-{field}-{'-'.join(sorted(conflict.forbidden))}", conflict.target)
+                        crossed.setdefault(line, []).append((quote, conflict.explanation, (description.source, *(ratings[name] for name in conflict.operands))))
+        for (kind, code, target), crossings in crossed.items():
+            role = code.split("-")[1]
+            wordings = dict.fromkeys(wording for wording, _, _ in crossings)
+            written = "".join(f"“{wording}”" for wording in wordings if wording)
+            stated = "；".join(part for part in (f"{role}写的是{written}" if written else "", f"{role}空着" if "" in wordings else "") if part)
+            # "人工抽检，D=2≤3" and "人工抽检，D=3≤3" are one reason with two scores.
+            reasons = dict.fromkeys(why.partition("，")[::2] for _, why, _ in crossings)
+            explained = f"{next(iter(reasons))[0]}，{'、'.join(score for _, score in reasons)}" if len({reason for reason, _ in reasons}) == 1 else "；".join("，".join(pair) for pair in reasons)
+            crossing = f"{stated}，{explained}" + (f"，共{len(crossings)}行" if len(crossings) > 1 else "")
+            # The line itself identifies the finding, however many rows cross it.
+            points.append(_failed_at(read, code, quotes[kind], target, crossing, *(site for _, _, sites in crossings for site in sites)).model_copy(update={"point_id": code}))
+        for (kind, role, wording, asked_category), places in unsettled.items():
+            point_id, question = wording_question(role, wording, asked_category)
+            gap = RuleGap(point_id=point_id, merge_scope="batch", rule_quote=quotes[kind], question=question, sources=tuple(dict.fromkeys(places)))
+            pending.append(Undetermined(gap=gap))
     # Each sheet is checked by the column it has: RPN where present, otherwise AP.
     basis = "、".join(
         name
@@ -1630,8 +1653,27 @@ def cover_by_number_and_name(read: Rows, selection: OperationSources) -> ClauseP
                 relations.append(OPERATION_PAIR_CRITERION.checkpoint(pid, "工序名称", left=Read(left_src.excerpt.strip(), left_src), right=Read(right_src.excerpt.strip(), right_src)))
                 pair_gaps.append(table_gap(pid, f"工序{step}主工序覆盖", reason, (left_src, right_src)))
             else:
-                reason = f"原文尚不能确认 PFD 工序{step}“{description}”与同编号 PFMEA 工序的核心工艺及对应失效分析。"
-                pair_gaps.append(_operation_gap(read, step, written, description, reason, analyzed))
+                # A name the clause does not list as the same process is another process.
+                # With the whole PFMEA read and no analysis under that name anywhere, the operation is not covered.
+                origin = _place_site(read, description)
+                named = [(item, site) for item in analyzed if substantive(item.values.get("失效模式", "")) and _norm(item.values.get("功能", "")) and (site := _record_site(read, item, "功能"))]
+                if named and origin and role == "main" and not (pfmea_gaps or pages_unread or unnumbered):
+                    written_as = "、".join(f"{item.where()}“{' '.join(item.values['功能'].split())}”" for item, _ in named)
+                    points.append(
+                        _failed_at(
+                            read,
+                            f"process-coverage:{step}",
+                            _PROCESS,
+                            f"PFMEA 覆盖过程流程图工序{step}“{description}”，并做失效分析",
+                            f"过程流程图工序{step}写的是“{description}”，同编号的{written_as}，条款没有把这两种写法认作同一道工序，PFMEA 别处也没有该工序的失效分析",
+                            _place_site(read, written),
+                            origin,
+                            *(site for _, site in named),
+                        )
+                    )
+                else:
+                    reason = f"原文尚不能确认 PFD 工序{step}“{description}”与同编号 PFMEA 工序的核心工艺及对应失效分析。"
+                    pair_gaps.append(_operation_gap(read, step, written, description, reason, analyzed))
     if pfd_errors and not points:
         raise pfd_errors[0]
     reminder = f"提醒：PFD中只负责转运的工序{'、'.join(moves)}不要求失效分析，请留意其在PFMEA中是否体现。" if moves else ""

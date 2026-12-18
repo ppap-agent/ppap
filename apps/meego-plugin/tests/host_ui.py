@@ -2527,6 +2527,10 @@ def test_node_counts_open_the_first_matching_check_and_return_to_the_trigger(bro
             rows = [dict(group["rows"][0], number=f"2-{i}", problem=f"问题 {i}") for i in range(start, start + count)]
             groups.append(dict(group, count=count, rows=rows))
         case.items.update(groups=groups)
+        # Who can end each check: the customer for this part, the rule owner for the wording, PPAP for what it did not read.
+        case.summary.update(customer_pending=5, rule_pending=614, technical_pending=1)
+        for row in case.items["check_groups"][0]["rows"][5:]:
+            row["category"] = "technical" if row["number"] == "2-S619" else "rule"
         status, reader = open_node_with_reader(page, case)
         expect(status).to_contain_text(re.compile("第 2 轮未审完.*17 份.*1 份.*比对"))
         for name, first in [("需修改 102 处", "问题 1"), ("需补交 6 份", "问题 103")]:
@@ -2534,7 +2538,7 @@ def test_node_counts_open_the_first_matching_check_and_return_to_the_trigger(bro
             expect(items_box(control(page)).get_by_text(first, exact=True)).to_be_in_viewport()
         expect(control(page).get_by_role("region", name="PPAP 核对项")).to_have_count(0)
         checks = reader.get_by_role("region", name="PPAP 核对项")
-        for name, number in [("待客户裁决 619 项", 1), ("技术原因未完成 1 项", 619)]:
+        for name, number in [("待客户裁决 5 项", 1), ("规则待澄清 614 项", 6), ("技术原因未完成 1 项", 619)]:
             trigger = status.get_by_role("button", name=name)
             if number == 1:
                 trigger.click()

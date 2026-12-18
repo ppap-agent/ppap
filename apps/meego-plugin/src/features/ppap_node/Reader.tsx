@@ -3,9 +3,9 @@ import { Button } from '@douyinfe/semi-ui';
 import { useEffect, useLayoutEffect, useRef } from 'react';
 import { toast } from '../../shared/feedback';
 import { onHost, request } from '../../hosted/client';
-import type { Summary } from './status';
+import { checkLabels, type CheckCategory, type Summary } from './status';
 
-export type CheckTarget = 'customer' | 'technical' | 'checks';
+export type CheckTarget = CheckCategory | 'checks';
 
 // Installed shells cannot pass a section to the reader. Share only a one-use
 // scroll hint within this tab. The reader authorizes its own requests.
@@ -17,7 +17,7 @@ function takeHint(key: string) {
   try {
     const hint = sessionStorage.getItem(key);
     sessionStorage.removeItem(key);
-    if (hint === 'customer' || hint === 'technical' || hint === 'checks') return hint;
+    if (hint === 'checks' || (hint && hint in checkLabels)) return hint as CheckTarget;
   } catch { /* The browser may block storage in an embedded page. */ }
   return undefined;
 }

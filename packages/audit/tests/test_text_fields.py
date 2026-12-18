@@ -140,7 +140,7 @@ def test_independent_observations_are_bound_to_the_full_originals_in_reading_ord
         active_clause.reset(token)
 
 
-@pytest.mark.parametrize(("text", "presence", "method"), [("操作员每班人工抽样检查", "present", "manual_spot"), ("未设探测控制", "absent", "absent")])
+@pytest.mark.parametrize(("text", "presence", "method"), [("在线自动防错装置检测", "present", "automatic_poka"), ("未设探测控制", "absent", "absent")])
 def test_deep_checks_the_method_without_contradicting_a_literal_absence(monkeypatch, text, presence, method):
     from audit.checker_lib.uaes.fmea import Item, Rows, ScoreLayout
     from audit.checker_lib.uaes.score_descriptions import read_categories
@@ -162,7 +162,7 @@ def test_deep_checks_the_method_without_contradicting_a_literal_absence(monkeypa
     def respond(task, *, prompt, **kwargs):
         fields = json.loads(prompt)
         calls.append(list(fields.values()))
-        return SimpleNamespace(output={key: {"state": "present" if key.startswith("有无探测") else "manual_spot"} for key in fields})
+        return SimpleNamespace(output={key: {"state": "present" if key.startswith("有无探测") else method} for key in fields})
 
     def inspect(run, *, supplement):
         reader = Rows(SimpleNamespace(file_version_id="study"), SimpleNamespace(by_audit_id={"study": None}), SimpleNamespace(scope=None, cite=cite))

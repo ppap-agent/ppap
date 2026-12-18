@@ -2,7 +2,7 @@ import { IconAlertCircle, IconAlertTriangle, IconChecklistStroked, IconHelpCircl
 import { Spin } from '@douyinfe/semi-ui';
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import type { Entry } from '../../shared/channel';
-import type { Destination, Summary, View } from './status';
+import { checkLabels, type Destination, type Summary, type View } from './status';
 import type { CheckTarget } from './Reader';
 
 export type Layout = Exclude<Entry, 'configuration'>;
@@ -74,9 +74,9 @@ export function Head({ shown, standard, behind, targets, children, refresh, open
             emphasis === 'title' ? <h2 key={index}>{text}</h2> :
             target && targets[target] && !behind
             ? <a className="ppap-decision" key={target} href={`#${targets[target]}`}>{text}</a>
-            : !behind && openChecks && (target === 'customer' || target === 'technical' || target === 'checks')
+            : !behind && openChecks && target && (target === 'checks' || target in checkLabels)
             ? <button className="ppap-decision" type="button" key={target} id={`ppap-open-${target}`}
-                aria-haspopup="dialog" onClick={() => openChecks(target)}>{text}</button>
+                aria-haspopup="dialog" onClick={() => openChecks(target as CheckTarget)}>{text}</button>
             : <span key={index} className={emphasis === 'note' ? `ppap-note ppap-${tone}` : `ppap-${emphasis}`}>
               {tag && shown.spinning && emphasis === 'note' && <Spin size="small" />}
               {Array.isArray(text) ? text.map(fact => <span key={fact}>{fact}</span>) : text}

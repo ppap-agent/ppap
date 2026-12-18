@@ -164,12 +164,11 @@ def compare_measurements(inspection: InspectionReports, report: Report, row: Row
     elif not any(column in report.band for column, _, _ in samples):
         unknown.append(unread_value(report.band[0], f"{where}要求“{requirement}”没有供应商实测值"))
     for column, original, number_format in samples:
+        # The clause finds no deviation from a value written without a tolerance or a limit: its readings leave nothing open.
+        if isinstance(interval, Nominal):
+            break
         unit = report.measurement_unit(column)
         measured = reading(original, number_format, interval.unit, unit.raw if unit else "")
-        if isinstance(interval, Nominal):
-            if measured is None or measured.lower != interval.value or measured.upper != interval.value:
-                unknown.append(unread_value(column, f"{where}要求“{requirement}”只写名义值、没有公差，实测值“{original}”是否超差未能判定"))
-            continue
         held = interval.holds(measured) if measured is not None else None
         if held is False:
             difference = ""
@@ -463,7 +462,7 @@ def sample_columns(inspection: InspectionReports, selection: SampleColumns) -> C
             notes.append(f"提醒：{'；'.join(countersigned)}。顾客工程师已在相应行的“顾客工程师”栏签名，按顾客工程批准算覆盖")
     if outcomes:
         return proof(inspection, outcomes, tuple(notes))
-    note = f"（{skipped}项要求只写名义值、报告上没有公差，实测值均等于名义值）" if skipped else ""
+    note = f"（{skipped}项要求只写名义值、没有公差或限值，按条款不据此认定超差）" if skipped else ""
     return met(inspection, "；".join(notes) + f"；未发现未经批准的超差{note}。")
 
 

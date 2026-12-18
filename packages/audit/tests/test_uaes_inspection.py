@@ -527,18 +527,16 @@ def test_reliability_conflict_requires_an_unambiguous_acceptance(tmp_path, negat
             assert {s.locator.cell for s in rejected.sources} == {"G3", "G4"}
 
 
-def test_nominal_without_tolerance_keeps_each_reading_and_its_own_requirement_pending(tmp_path):
+def test_a_value_written_without_tolerance_establishes_no_deviation_and_leaves_nothing_open(tmp_path):
     path = original(tmp_path)
     book = load_workbook(path)
     book.active["B3"] = 10
     book.save(path)
     book.close()
     for clause in (clause_1, clause_2):
+        # Readings that differ from such a value are neither a defect nor a question.
         proof = sound(clause(path), path)
-        assert proof.status == "UNABLE" and not proof.target_checks
-        readings = points(proof, "measurement-unread")
-        assert {tuple(s.locator.cell for s in g.sources) for g in readings} == {("D3", "B3"), ("E3", "B3")}
-        assert all(g.merge_scope == "file" for g in readings)
+        assert proof.status == "PASS" and not proof.proof_points()
 
 
 @pytest.mark.parametrize("suffix", [" / μm", " μm"])
@@ -819,7 +817,7 @@ def test_material_percentage_uses_excel_scale_and_the_printed_open_bound(tmp_pat
         ("压力〉130MPa", ("151 mm", 153, 151), "UNABLE"),
         ("下限 >130 MPa", (130, 153, 151), "NG"),
         ("下限 130 MPa", (130, 153, 151), "PASS"),
-        ("30 min", (29, 30, 30), "UNABLE"),
+        ("30 min", (29, 30, 30), "PASS"),
         ("压力〉130MPa，温度〈60℃", (151, 153, 151), "UNABLE"),
         ("≥8且<10或≤2", (8, 9, 1), "UNABLE"),
     ],

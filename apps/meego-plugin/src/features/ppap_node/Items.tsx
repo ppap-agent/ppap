@@ -6,7 +6,7 @@ import { evidenceUnavailable, lostAccess, PpapError, say } from '../../shared/pp
 import { Head, useReadingHeight, type Face, type OpenChecks } from './Frame';
 import { takeCheckTarget } from './Reader';
 import { SavedFiles, type FilePage, type Files } from './NodeInfo';
-import { fileLinks, groupId, groupRows, type Destination, type ItemGroup, type RoundItems, type Opinion, type View } from './status';
+import { checkLabels, fileLinks, groupId, groupRows, type Destination, type ItemGroup, type RoundItems, type Opinion, type View } from './status';
 import './items.css';
 
 const { Text } = Typography;
@@ -28,6 +28,7 @@ function destinations(groups: ItemGroup[], checks: ItemGroup[], hasChecks: boole
       });
     });
     anchors.customer ??= anchors.checks;
+    anchors.rule ??= anchors.checks;
     anchors.technical ??= anchors.checks;
   }
   return anchors;
@@ -54,7 +55,7 @@ function Entry({ row, id, origin }: { row: Opinion; id: string; origin?: string 
     <div className="ppap-location">
       <span className="ppap-number" id={id} tabIndex={-1}>{row.number}</span>
       {row.kind === 'check' && row.category && <strong className={row.category === 'technical' ? 'ppap-technical' : undefined}>
-        {row.category === 'technical' ? '技术原因未完成' : '待客户裁决'}
+        {checkLabels[row.category]}
       </strong>}
       {origin && <a href={`#${origin}`}>返回引用处</a>}
     </div>
@@ -199,6 +200,7 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
   const targets = destinations(groups, structured, hasChecks);
   const missingChecks = !behind && !refreshing && !!data && !!summary.pending && !hasChecks;
   const unclassified = (!!summary.customer_pending && targets.customer === targets.checks)
+    || (!!summary.rule_pending && targets.rule === targets.checks)
     || (!!summary.technical_pending && targets.technical === targets.checks);
   useLayoutEffect(() => {
     if (at !== 'reader' || !round || behind || refreshing || !data) return;

@@ -29,12 +29,13 @@ def _notices(title: str, entries: Sequence[tuple[str, str, str]]) -> tuple[str, 
     return ("\n\n".join([title, *lines, footer]), f"{title}\n\n{footer}")
 
 
+# Who can end an undecided check: the customer for this part, the rule owner for every file written that way, PPAP.
+CHECK_LABELS = {"customer": "待客户裁决", "rule": "规则待澄清", "technical": "技术原因未完成"}
+
+
 def checks_summary(number: int, counts: Mapping[str, int]) -> str:
-    parts = []
-    if counts["customer"]:
-        parts.append(f"待客户裁决 {counts['customer']} 项")
-    if counts["technical"]:
-        parts.append(f"技术原因未完成 {counts['technical']} 项")
+    # A round recorded before the rule category has no such count.
+    parts = [f"{label} {counts[key]} 项" for key, label in CHECK_LABELS.items() if counts.get(key)]
     if not parts:
         return f"第 {number} 轮没有待核对项。"
     return f"第 {number} 轮 · {' · '.join(parts)}"
@@ -58,7 +59,7 @@ def check_groups(
     if not native.strip() or not digest or text_digest(native) != digest:
         return []
     classified = Counter(entry.category for entry in sheet.checks if entry.category)
-    if len(sheet.checks) != counts["customer"] + counts["technical"] or any(n > counts.get(k, 0) for k, n in classified.items()):
+    if len(sheet.checks) != sum(counts.get(key, 0) for key in CHECK_LABELS) or any(n > counts.get(k, 0) for k, n in classified.items()):
         return []
     keys = source_keys(materials or ())
     names = attachment_names(materials, files)

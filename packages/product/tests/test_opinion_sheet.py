@@ -119,7 +119,7 @@ def test_ng_without_actions_keeps_the_checkers_words_and_ng_with_actions_uses_th
     assert first == Row("1-1", "工作表「CP」D5", "检验频次写成每天，条款要求每班", need, "《控制计划》第 2 条")
     # A verified action: the problem from its operands, the fix in its own words, nothing read back from prose.
     assert second == Row("1-2", "工作表「CP」C12", "“件号”没有填写", "需要：“件号”填写实际内容。", "《控制计划》第 1 条")
-    assert sheet.counts == {"supplier": 2, "customer": 0, "technical": 0, "files": 1}
+    assert sheet.counts == {"supplier": 2, "customer": 0, "rule": 0, "technical": 0, "files": 1}
     # One paragraph per item under its file; the conclusion is the field's alone and is never repeated here.
     assert sheet.summary == "PPAP 第 1 轮意见 · 需修改 2 处"
     assert sheet.markdown == (
@@ -178,7 +178,7 @@ def test_a_document_type_nobody_handed_in_is_no_item_and_only_a_checker_says_a_d
     # PPAP keeps no list of documents that must be handed in (ADR 0003): whatever the round holds, the types it does
     # not hold are no item, and neither is a file that was removed, only compared against, or matched no type.
     assert (sheet.conclusion, sheet.sheet.groups, sheet.sheet.checks) == ("PASS", (), ())
-    assert sheet.markdown == "**PPAP 第 1 轮意见 · 无需修改**\n" and sheet.counts == {"supplier": 0, "customer": 0, "technical": 0, "files": 0}
+    assert sheet.markdown == "**PPAP 第 1 轮意见 · 无需修改**\n" and sheet.counts == {"supplier": 0, "customer": 0, "rule": 0, "technical": 0, "files": 0}
 
     # A checker whose clause needs another document says that one is missing: the one group without a file.
     needed = {"point_id": "pfmea", "kind": "missing_document", "document": "潜在过程失效模式及后果分析", "part_number": "", "checked_versions": ["plan"], "sources": []}
@@ -217,7 +217,7 @@ def test_what_the_audit_cannot_decide_is_the_sqe_s_in_its_own_record_and_the_sup
         "1-S3）零件提交保证书（PSW.pdf）第 3 页：核对《零件提交保证书》第 3 条\n\n"
         "1-S4）零件提交保证书（PSW.pdf）：核对《零件提交保证书》第 4 条\n"
     )
-    assert sheet.counts == {"supplier": 0, "customer": 4, "technical": 0, "files": 0}
+    assert sheet.counts == {"supplier": 0, "customer": 4, "rule": 0, "technical": 0, "files": 0}
 
 
 def test_a_check_ppap_could_not_finish_is_for_the_sqe_and_a_round_that_did_not_run_to_its_end_is_incomplete():
@@ -848,7 +848,7 @@ def test_the_same_finding_on_the_same_places_from_each_file_of_a_type_is_one_ite
     assert first.rows == (Row("1-1", "工作表「目录」A6；MSA-2.xls 工作表「目录」A6；MSA-3.xls", plan_text, GENERIC_FIX, "《测量系统分析评价》第 1 条"),)
     assert (second.count, second.rows) == (0, (SeeAlso("1-1", "g1", "测量系统分析评价 · MSA-1.xls"),))
     assert (third.count, third.rows) == (0, (SeeAlso("1-1", "g1", "测量系统分析评价 · MSA-1.xls"),))
-    assert sheet.summary == "PPAP 第 1 轮意见 · 需修改 1 处" and sheet.counts == {"supplier": 1, "customer": 0, "technical": 0, "files": 3}
+    assert sheet.summary == "PPAP 第 1 轮意见 · 需修改 1 处" and sheet.counts == {"supplier": 1, "customer": 0, "rule": 0, "technical": 0, "files": 3}
 
     # The same words on each file's own copy are as many places to fix, each counted where it is.
     own = frozen(
@@ -1166,7 +1166,9 @@ def test_interrupted_read_keeps_independent_findings_and_questions_after_a_fact_
     assert {row.location for row in items(after)} == {row.location for row in items(before)} | (set() if signed else {"工作表「CP」D2"})
     for sheet, unanswered in [(before, True), (after, False)]:
         assert sheet.conclusion == "INCOMPLETE"
-        assert sheet.counts["technical"] == 1 and sheet.counts["customer"] == 2 + unanswered
+        # The interrupted read and the blurred date are PPAP's to finish, the colour criterion the rule owner's,
+        # the signature the SQE's until it is answered.
+        assert (sheet.counts["customer"], sheet.counts["rule"], sheet.counts["technical"]) == (int(unanswered), 1, 2)
         checks = {item.location: item.check for item in sheet.sheet.checks}
         assert color.question in checks["工作表「CP」B2"]
         assert ReadFailure.TIMEOUT.reason in checks["工作表「CP」C2"]
@@ -1190,7 +1192,7 @@ def test_inspection_rereads_each_measurement_once_and_links_both_applicable_clau
         sheet.append([1, "10±0.2", 10.5 if index == 0 else 10, 10, 10, "OK"])
         if index == 0:
             for serial in range(2, 27):
-                sheet.append([serial, "10", 10.1, 10, 10, "OK"])
+                sheet.append([serial, "10±0.2", "约10", 10, 10, "OK"])
         sheet.append(["Supplier responsible signature", None, None, "Customer"])
     path = tmp_path / "IR.xlsx"
     workbook.save(path)
@@ -1208,7 +1210,8 @@ def test_inspection_rereads_each_measurement_once_and_links_both_applicable_clau
     round = proved(frozen([target("ir", "E01", rules)], results))
     projection = project_round(number=1, customer="UAES", **bundle(round, [file_row("ir", path.name, "E01")]))
     assert projection.conclusion == "NG"
-    assert projection.counts["customer"] == len(projection.sheet.checks) == 25
+    # A reading that cannot be compared and asks nobody anything is PPAP's unfinished check, not the customer's.
+    assert projection.counts["technical"] == len(projection.sheet.checks) == 25 and {check.category for check in projection.sheet.checks} == {"technical"}
     for row, check in enumerate(projection.sheet.checks, 4):
         assert "尺寸报告" in check.location and f"B{row}" in check.location and f"C{row}" in check.location
         assert set(projection.findings[check.number]) == {("ir", "IR:1"), ("ir", "IR:2")}
@@ -1316,7 +1319,8 @@ def test_a_proved_defect_reaches_the_opinion_in_the_projections_words_and_a_gap_
     assert items(sheet) == [Row("1-1", "工作表「CP」B2", "“件号”没有填写", "需要：“件号”填写实际内容。", "《控制计划》第 1 条")]
     # What the checker could not decide says what to look at; without it, the clause alone. Neither is a supplier item.
     assert [(check.location, check.check) for check in sheet.sheet.checks] == [("工作表「CP」C3", "请规则负责人澄清「颜色相近」：按哪一级色差判断？"), ("", "核对《控制计划》第 3 条")]
-    assert sheet.counts == {"supplier": 1, "customer": 2, "technical": 0, "files": 1}
+    assert [check.category for check in sheet.sheet.checks] == ["rule", "customer"]
+    assert sheet.counts == {"supplier": 1, "customer": 1, "rule": 1, "technical": 0, "files": 1}
 
 
 def test_explicit_manual_review_reaches_the_sqe_with_the_original_location_and_question():
@@ -1326,7 +1330,7 @@ def test_explicit_manual_review_reaches_the_sqe_with_the_original_location_and_q
     sheet = opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划")])
     assert items(sheet) == []
     assert [(row.location, row.check) for row in sheet.sheet.checks] == [("工作表「CP」C3", "请核对两表中的 OP10。")]
-    assert sheet.counts == {"supplier": 0, "customer": 1, "technical": 0, "files": 0}
+    assert sheet.counts == {"supplier": 0, "customer": 1, "rule": 0, "technical": 0, "files": 0}
 
 
 def test_one_proved_missing_document_across_files_is_one_item_with_the_part_number_read_from_its_files():
@@ -1450,7 +1454,7 @@ def test_ng_clause_with_both_supplier_defect_and_sqe_gap_emits_both_lists():
     built = opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划")])
     assert built.conclusion == "NG"
     assert [row.problem for row in items(built)] == ["“件号”没有填写"]
-    assert [check.check for check in built.sheet.checks] == ["重新取证：签署栏签字。未读到的原因：扫描页模糊未核实。"]
+    assert [(check.check, check.category) for check in built.sheet.checks] == [("未能核对签署栏签字：扫描页模糊未核实。", "technical")]
 
 
 def test_a_shared_rule_name_keeps_the_document_type_of_the_selected_customer():
@@ -1541,9 +1545,9 @@ def test_file_and_batch_scoped_proof_points_merge_once_across_clauses_and_files_
     )
     files = [file_row("cp1", "CP-1.xlsx", "控制计划"), file_row("cp2", "CP-2.xlsx", "控制计划")]
     projection = project_round(number=1, customer="UAES", **bundle(round, files))
-    assert len(projection.sheet.checks) == 2
-    assert projection.findings["1-S1"] == (("cp1", "CP:7"), ("cp1", "CP:9"))
-    assert projection.findings["1-S2"] == (("cp1", "CP:11"), ("cp2", "CP:11"))
+    assert [check.category for check in projection.sheet.checks] == ["rule", "technical"]
+    assert projection.findings["1-S1"] == (("cp1", "CP:11"), ("cp2", "CP:11"))
+    assert projection.findings["1-S2"] == (("cp1", "CP:7"), ("cp1", "CP:9"))
 
     # 2. Two distinct Schema v2 point_ids on a shared cell are NOT false-merged even if their rendered prose matches.
     shared_cell = proof_source("ref", "A6", "空白")

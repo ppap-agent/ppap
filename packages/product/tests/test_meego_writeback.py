@@ -584,6 +584,22 @@ def test_native_summaries_keep_all_620_checks_available_only_to_their_authorized
     assert not check_groups(sheet, native, digest=digest, counts={"customer": 620, "technical": 0})
 
 
+def test_the_native_summary_counts_rule_questions_apart_and_matches_the_details_it_opens():
+    from product.meego_feedback import check_groups
+    from product.opinion_sheet import Check, Sheet, sheet_from_json, sheet_json
+
+    kinds = ("customer", "rule", "rule", "technical")
+    sheet = sheet_from_json(sheet_json(Sheet((), tuple(Check(f"2-S{i}", "PFMEA", "fmea.xlsx", f"H{i}", f"原文 {i}", "fmea", kind) for i, kind in enumerate(kinds, 1)))))
+    counts = {"customer": 1, "rule": 2, "technical": 1}
+    native = checks_summary(2, counts)
+    assert native == "第 2 轮 · 待客户裁决 1 项 · 规则待澄清 2 项 · 技术原因未完成 1 项"
+    rows = [r for g in check_groups(sheet, native, digest=text_digest(native), counts=counts) for r in g["rows"]]
+    assert [r["category"] for r in rows] == list(kinds)
+    # A round recorded before the category existed still reads as it was written, and never as a rule question.
+    assert checks_summary(1, {"customer": 3, "technical": 0}) == "第 1 轮 · 待客户裁决 3 项"
+    assert not check_groups(sheet, native, digest=text_digest(native), counts={"customer": 1, "technical": 1})
+
+
 def test_only_the_visible_unedited_check_can_be_presented_as_structured_data():
     from product.meego_feedback import check_groups
     from product.opinion_sheet import Check, Sheet

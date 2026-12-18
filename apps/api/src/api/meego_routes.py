@@ -477,11 +477,13 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     result["estimate"] = estimate
             if recorded and opinion and latest and frozen:
                 counts = opinion["counts"]
-                customer_pending, technical_pending = int(counts.get("customer", 0)), int(counts.get("technical", 0))
+                # A round recorded before the rule category has no such count.
+                customer_pending, rule_pending, technical_pending = (int(counts.get(key, 0)) for key in ("customer", "rule", "technical"))
                 result.update(
                     audit_conclusion=CONCLUSION_LABELS.get(opinion["conclusion"]),
-                    pending=customer_pending + technical_pending,
+                    pending=customer_pending + rule_pending + technical_pending,
                     customer_pending=customer_pending,
+                    rule_pending=rule_pending,
                     technical_pending=technical_pending,
                     items_round=latest["id"] if facts["has_sheet"] else None,
                 )
@@ -724,7 +726,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if state["execution"] != "failed":
                 raise
             # A failed audit may have stopped before producing any file records.
-            facts = {"number": number, "conclusion": "INCOMPLETE", "counts": {"supplier": 0, "customer": 0, "technical": 0, "files": 0}}
+            facts = {"number": number, "conclusion": "INCOMPLETE", "counts": {"supplier": 0, "customer": 0, "rule": 0, "technical": 0, "files": 0}}
             payload: dict = {"incomplete": incomplete_markdown(number)}
         else:
             payload = {"sheet": sheet_json(opinion.sheet)} if opinion.sheet is not None else {"incomplete": opinion.markdown}

@@ -134,7 +134,7 @@ def test_high_risk_and_implemented_action_have_distinct_same_row_witnesses(tmp_p
 )
 def test_printed_high_risk_requires_action_independently_of_calculation(tmp_path, column, printed, detection, mismatch):
     from audit.checkers.uaes.U07.checker import compare_row_values
-    from audit.proofs import Undetermined, Violated
+    from audit.proofs import Undetermined, UnreadGap, Violated
     from openpyxl import Workbook
 
     path = tmp_path / "declared-risk.xlsx"
@@ -151,7 +151,7 @@ def test_printed_high_risk_requires_action_independently_of_calculation(tmp_path
     sites = {s.locator.cell for s in action.sources}
     assert {"H2", "I2"} <= sites
     assert "G2" in sites or (detection == 8 and {"D2", "E2", "F2"} <= sites)
-    assert any(isinstance(out, Undetermined) and "公式" in out.gap.reason for out in proof.outcomes) == isinstance(detection, str)
+    assert any(isinstance(out, Undetermined) and isinstance(out.gap, UnreadGap) and "公式" in out.gap.reason for out in proof.outcomes) == isinstance(detection, str)
     assert len(defects) == 1 + mismatch
     if mismatch:
         (calculation,) = (d for d in defects if column in d.requirement)
@@ -238,7 +238,7 @@ def test_missing_initial_score_does_not_cancel_checks_after_an_action(tmp_path):
     ("role", "counterpart_step", "operation", "expected"),
     [
         *((role, "57.1", "压接", "PASS") for role in ("过程流程图", "流程图", "PROCESS_FLOW_CHART", "T09", "PFD", "过程流程图（PFD）")),
-        ("过程流程图", "57", "清洗", "UNABLE"),
+        ("过程流程图", "57", "清洗", "NG"),
         ("过程流程图", "570", "压接", "PASS"),
     ],
 )

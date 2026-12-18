@@ -1171,7 +1171,7 @@ def test_submission_note_uses_the_same_statement_and_scope_as_the_flow(tmp_path,
     [
         ("绕线", "自动绕线", "UNABLE", True),
         ("绕线", "绕线（Winding）", "UNABLE", True),
-        ("绕线", "绕线后去毛刺", "UNABLE", False),
+        ("绕线", "绕线后去毛刺", "NG", False),
         ("喷砂", "喷丸", "NG", False),
     ],
 )

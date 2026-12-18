@@ -262,6 +262,20 @@ test('separate confirmed corrections and missing files from customer checks and 
   assert.doesNotMatch(old.text, /判断|裁决|需修改|补交/);
 });
 
+test('wording the rule owner settles is counted apart from what the customer decides for this part', () => {
+  const audited = summary({
+    round: { ...round, supplier_items: 0 }, items_round: 'r', audit_conclusion: '尚有未确定项',
+    customer_pending: 5, rule_pending: 103, technical_pending: 30, pending: 138, can_submit: false,
+  });
+  assert.match(view(audited).text, /待客户裁决 5 项.*规则待澄清 103 项.*技术原因未完成 30 项/);
+  // Nothing for the customer to decide: the reader is not told to.
+  const none = view({ ...audited, customer_pending: 0, pending: 133 });
+  assert.match(none.text, /规则待澄清 103 项/);
+  assert.doesNotMatch(none.text, /客户裁决/);
+  // A server from before the category sends no such count: nothing is called a rule question.
+  assert.doesNotMatch(view({ ...audited, rule_pending: undefined, pending: 35 }).text, /规则待澄清/);
+});
+
 test('a finished round with open decisions is distinct from an audit in progress', () => {
   const audited = summary({
     round: { ...round, supplier_items: 0 }, items_round: 'r', audit_conclusion: '尚有未确定项',

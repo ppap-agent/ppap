@@ -93,7 +93,9 @@ class Group:
 
 @dataclass(frozen=True)
 class Check:
-    """A customer decision or a technical interruption; ``document`` and ``file`` are None when it concerns no one file."""
+    """What the round left undecided, by who can end it (``category``): the customer's judgement of this part, a
+    criterion the clause does not give, or a check PPAP did not finish. ``document`` and ``file`` are None when it
+    concerns no one file."""
 
     number: str
     document: str | None
@@ -451,10 +453,11 @@ def _interrupted(check: dict) -> bool:
     return check.get("execution") == "failed" and (check.get("finding") or {}).get("status") in {"UNABLE", "NG"}
 
 
-def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _Item]) -> tuple[list[_Item], list[_Item]]:
-    """What an SQE checks at approval: what the audit could not decide or does not cover (with what to check), and the
-    checks PPAP did not finish."""
+def _undecided(round: _Round, owners: dict[tuple[str, str, str], _Item]) -> tuple[list[_Item], list[_Item], list[_Item]]:
+    """What the round left undecided, by who can end it: the customer's judgement of this part (with what to check),
+    what the rule owner has to settle once for every file written that way, and the checks PPAP did not finish."""
     customer: list[_Item] = []
+    rule: list[_Item] = []
     technical: list[_Item] = []
     merged_gaps: dict[str, _Item] = {}
     for fid, audit in round.audits:
@@ -514,7 +517,10 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
                         row = merged_gaps.get(key)
                         if row is None:
                             row = merged_gaps[key] = _Item()
-                            customer.append(row)
+                            # A proof says who can end its gap. Read and unclassified is the rule owner's; unread with
+                            # nothing a person was asked is PPAP's own. Older results carry no such distinction.
+                            kind = action.get("action_kind") if is_v2 else None
+                            (rule if kind == "clarify" else technical if kind == "reread" else customer).append(row)
                         # A proof gap without a locator cannot borrow another point's evidence.
                         sources = action.get("sources", ())
                         if not sources and not is_v2:
@@ -555,7 +561,7 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
         technical.extend(errors)
     if not round.audits:
         customer.append(round.item(actions=["核对提交的资料"]))
-    return customer, technical
+    return customer, rule, technical
 
 
 def _absorb(kept: _Item, other: _Item, *, words: bool = True) -> None:
@@ -720,7 +726,9 @@ def _file_order(round: _Round) -> dict[str, tuple[int, int]]:
     return {fid: (first[round.codes.get(fid) or fid], round.index[fid]) for fid, _audit in round.audits}
 
 
-def _sheet(round: _Round, number: int, supplier: list[_Item], customer: list[_Item], technical: list[_Item]) -> tuple[Sheet, dict[str, tuple[tuple[str, str], ...]], dict[tuple[str, str], str]]:
+def _sheet(
+    round: _Round, number: int, supplier: list[_Item], customer: list[_Item], rule: list[_Item], technical: list[_Item]
+) -> tuple[Sheet, dict[str, tuple[tuple[str, str], ...]], dict[tuple[str, str], str]]:
     """Group, order and number the items once, for every record and view of the round; and, by number, the findings
     each item stands for and where it is read from every file it fixes (``Projection``)."""
     end = len(round.index)
@@ -778,15 +786,15 @@ def _sheet(round: _Round, number: int, supplier: list[_Item], customer: list[_It
         return (0, rank.get(fid, last)) if fid else (1, (0, 0))
 
     by_file: dict[str | None, list[_Item]] = {}
-    technical_ids = {id(item) for item in technical}
-    for item in (*customer, *technical):
+    categories = {id(item): category for category, items in (("customer", customer), ("rule", rule), ("technical", technical)) for item in items}
+    for item in (*customer, *rule, *technical):
         # A check of several files is listed under the first, as a supplier item is numbered there; a file the check
         # has a place in leads one it only names.
         item.fids.sort(key=lambda fid: (not any(file == fid for file, _locator in item.sites), rank.get(fid, last)))
         by_file.setdefault(item.fids[0] if item.fids else None, []).append(item)
     sorted_checks: list[_Item] = []
     for owner in sorted(by_file, key=lambda owner: check_key(by_file[owner][0])):
-        # Checks keep their frozen order (customer before technical) as ties: sort is stable.
+        # Checks keep their frozen order (customer, rule, technical) as ties: sort is stable.
         sorted_checks += _in_file_order(by_file[owner], owner) if owner else by_file[owner]
 
     def check_location(item: _Item) -> str:
@@ -805,7 +813,7 @@ def _sheet(round: _Round, number: int, supplier: list[_Item], customer: list[_It
             check_location(item),
             _prose(_clean(_join(item.actions) or SQE_CHECKS)),
             item.fids[0] if item.fids else None,
-            "technical" if id(item) in technical_ids else "customer",
+            categories[id(item)],
         )
         for index, item in enumerate(sorted_checks, 1)
     )
@@ -967,22 +975,22 @@ def project_round(
     A failed round has no usable results. An interrupted read leaves proven findings available in an incomplete round."""
     round = _Round(audits, files, round_inputs, customer)
     supplier, owners = _supplier(round)
-    customer_items, technical = _customer_and_technical(round, owners)
+    customer_items, rule, technical = _undecided(round, owners)
     # Merged once every item is whole (a prerequisite's item has its rechecks): what is certainly one thing, once.
     supplier = _same_document(_same_across_files(round, supplier))
-    customer_items, technical = _same_across_files(round, customer_items), _same_across_files(round, technical)
+    customer_items, rule, technical = (_same_across_files(round, items) for items in (customer_items, rule, technical))
     fixed_files = len({fid for item in supplier if not item.missing for fid in item.fids})
-    counts = {"supplier": len(supplier), "customer": len(customer_items), "technical": len(technical), "files": fixed_files}
+    counts = {"supplier": len(supplier), "customer": len(customer_items), "rule": len(rule), "technical": len(technical), "files": fixed_files}
     rank = _file_order(round)
     audited = tuple((fid, round.name(fid), _clean(round.document(fid))) for fid in sorted(rank, key=rank.__getitem__))
     if execution == "failed":
         unfinished = list(dict.fromkeys(fid for item in technical for fid in item.fids)) or round.targets
         return Projection("INCOMPLETE", Sheet((), ()), counts, tuple(round.name(fid) for fid in unfinished), audited)
-    sheet, findings, locations = _sheet(round, number, supplier, customer_items, technical)
+    sheet, findings, locations = _sheet(round, number, supplier, customer_items, rule, technical)
     interrupted = tuple(round.name(fid) for fid, audit in round.audits if audit.get("execution") == "review_failed")
     if interrupted:
         return Projection("INCOMPLETE", sheet, counts, interrupted, audited, findings, locations)
-    conclusion = "NG" if supplier else "UNKNOWN" if customer_items or technical else "PASS"
+    conclusion = "NG" if supplier else "UNKNOWN" if customer_items or rule or technical else "PASS"
     return Projection(conclusion, sheet, counts, (), audited, findings, locations)
 
 

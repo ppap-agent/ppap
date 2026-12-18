@@ -111,7 +111,7 @@ def test_node_report_is_bound_to_the_work_item_inputs_and_native_checks(auth_sto
         rid = space.written_round(ng=1, unable=1, reports=True)
         shown = space.summary()
         assert shown["report_available"] and shown["bundle_available"]
-        assert (shown["customer_pending"], shown["technical_pending"]) == (1, 0)
+        assert (shown["customer_pending"], shown["rule_pending"], shown["technical_pending"], shown["pending"]) == (1, 0, 0, 1)
         [entry] = shown["materials"]["entries"]
         assert entry["result"]["conclusion"] == "NG" and entry["result"]["pending"] == 1
         path = ITEM + "/report?round_id=" + rid

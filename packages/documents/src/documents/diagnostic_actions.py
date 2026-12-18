@@ -357,7 +357,7 @@ def _gap(point: dict, evidence: list[dict]) -> dict | None:
             label, reason = (point[key].strip().rstrip(_END) for key in ("scope_label", "reason"))
             if not label or not reason:
                 return None
-            return _words("reread", f"尚未读全{label}：{reason}", f"对照原件核实{label}。", f"重新取证：{label}。未读到的原因：{reason}。", sources)
+            return _words("reread", f"尚未读全{label}：{reason}", f"对照原件核实{label}。", f"未能核对{label}：{reason}。", sources)
         case "rule_gap":
             quote, question = point["rule_quote"].strip(), point["question"].strip()
             if not quote or not question:

@@ -8,7 +8,7 @@ from audit.checkers.uaes.U16.checker import compare_symbols, cover_groups, requi
 from audit.contracts import AuditInput, GroupContextInput
 from audit.models import FileSpan
 from audit.presets import preset_rule
-from audit.proofs import ClauseProof, Met, ScopeDefect, TargetDefect, UnreadGap, Violated
+from audit.proofs import ClauseProof, Met, RuleGap, ScopeDefect, TargetDefect, UnreadGap, Violated
 from openpyxl import Workbook, load_workbook
 
 
@@ -470,7 +470,7 @@ def test_same_failure_scored_differently_is_located_on_both_rows(tmp_path):
     book(
         path,
         "PFMEA",
-        [["潜在失效模式", "潜在失效原因", "预防控制", "探测控制", "严重度", "频度", "探测度"], ["变形", "夹持偏移", "首检", "目视", 6, 2, 3], [None, "压力过高", "首检", "目视", 7, 2, 3]],
+        [["潜在失效模式", "潜在失效原因", "预防控制", "探测控制", "严重度", "频度", "探测度"], ["变形", "夹持偏移", "首检", "全检", 6, 2, 3], [None, "压力过高", "首检", "全检", 7, 2, 3]],
     )
     unbound = compare_row_values(path)
     assert unbound.status == "UNABLE"
@@ -510,8 +510,8 @@ def test_pdf_neighbouring_scores_need_an_independent_row_boundary(tmp_path, sepa
     path = tmp_path / "risk.pdf"
     rows = [
         ["潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "RPN", "预防控制", "探测控制"],
-        ["弯曲", "压力偏高", "4", "4", "2", "32", "首检", "目视"],
-        ["弯曲", "压力偏高", "4", "4", "3", "48", "首检", "目视"],
+        ["弯曲", "压力偏高", "4", "4", "2", "32", "首检", "全检"],
+        ["弯曲", "压力偏高", "4", "4", "3", "48", "首检", "全检"],
     ]
     with fitz.open() as document:
         page = document.new_page(width=900, height=300)
@@ -547,10 +547,11 @@ def test_pdf_neighbouring_scores_need_an_independent_row_boundary(tmp_path, sepa
     [
         ("脱脂", "脱脂 Cleaning/Washing", "表面油渍", "浓度偏低", "首检", "PASS"),
         ("预热", "升温", "工件开裂", "预热温度过低", "预热炉温度联锁", "PASS"),
-        ("预热", "升温", "工件开裂", "预热温度过低", "抽检", "UNABLE"),
-        ("预热", "升温", "工件开裂", "前序预热过低", "发现预热异常则停机", "UNABLE"),
-        ("预热", "冷却", "工件开裂", "预热后冷却过快", "预热后检查冷却速度", "UNABLE"),
-        ("手工喷漆", "手工喷粉", "颜色错误", "重复喷漆", "检查配方", "UNABLE"),
+        # A name the clause does not list as the same process is another process: the operation is not covered.
+        ("预热", "升温", "工件开裂", "预热温度过低", "抽检", "NG"),
+        ("预热", "升温", "工件开裂", "前序预热过低", "发现预热异常则停机", "NG"),
+        ("预热", "冷却", "工件开裂", "预热后冷却过快", "预热后检查冷却速度", "NG"),
+        ("手工喷漆", "手工喷粉", "颜色错误", "重复喷漆", "检查配方", "NG"),
         ("喷砂", "喷丸", "表面异常", "喷砂压力过低", "喷砂压力监控", "NG"),
         ("密封", None, "密封性检测", "泄漏", "首检", "PASS"),
         ("密封", None, "密封性检测", "见附件", "首检", "UNABLE"),
@@ -572,6 +573,26 @@ def test_same_number_requires_evidence_of_the_actual_operation(tmp_path, operati
     assert result.status == expected, result.suggestions
     if expected == "PASS":
         assert "C3" in {getattr(source.locator, "cell", None) for source in _proof(result).cited_sources()}
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_an_unlisted_process_name_under_the_same_number_is_the_suppliers_to_align_once_the_whole_analysis_is_read(tmp_path, whole):
+    flow = book(tmp_path / "chart.xlsx", "过程流程图", [["STP工序号", "过程描述\nProcess description"], [10, "脱脂"], [80, "激光打码"]])
+    rows = [
+        ["工序号", "项目/功能", "潜在失效模式", "潜在失效原因", "预防\nPrevent", "严重度", "频度", "探测度"],
+        [10, "脱脂", "表面油渍", "时间不足", "计时器", 4, 5, 3],
+        [80, "激光打标", "刻字重复", "程序调用错误", "首检", 4, 4, 3],
+    ]
+    if not whole:
+        # A row without a number may be the operation under another name: its absence is not established.
+        rows.insert(1, [None, "其他", "漏工序", "流转错误", "首检", 4, 4, 3])
+    result = cover_by_number_and_name(book(tmp_path / "study.xlsx", "PFMEA", rows), batch(flow, "过程流程图"))
+    assert result.status == ("NG" if whole else "UNABLE"), result.suggestions
+    if whole:
+        (uncovered,) = points(result)
+        # Both names where each is written, so the supplier sees which two cells to make agree.
+        assert {"激光打码", "激光打标"} <= {s.excerpt for s in uncovered.sources}
+        assert "激光打码" in uncovered.observation and "激光打标" in uncovered.observation
 
 
 def test_missing_step_keeps_source_and_checked_scope_without_a_fictitious_cell(tmp_path):
@@ -971,13 +992,79 @@ def test_pfmea_control_reading_requires_its_own_occurrence_and_severity_when_bot
     assert {point.source.locator.cell for point in points(result) if isinstance(point, TargetDefect)} == {"E3", "E4"}
 
 
+def _answers(monkeypatch, states):
+    """The text model's reading of each description it is asked about; any other wording fits no category."""
+    import json
+    from types import SimpleNamespace
+
+    import documents.ai as ai
+
+    def observe(task, *, prompt, **_kwargs):
+        fields = json.loads(prompt)
+        return SimpleNamespace(output={key: {"state": "present" if key.startswith("有无探测") else states.get(text, "unknown")} for key, text in fields.items()})
+
+    monkeypatch.setattr("audit.tools.text.get_runtime", lambda: SimpleNamespace(allow_model_tools=True))
+    monkeypatch.setattr(ai, "run_json", observe)
+
+
 @pytest.mark.usefixtures("frozen_uaes_proofs")
-def test_blank_effect_has_no_authority_to_inherit_an_unmerged_cell(tmp_path):
+def test_checks_a_person_makes_on_some_pieces_are_manual_spot_checks_and_cross_the_low_detection_line_once(tmp_path, monkeypatch):
+    _answers(monkeypatch, {"自动报警灯": "automatic_poka"})
+    rows = [
+        ["潜在失效模式", "潜在失效后果", "潜在失效原因", "严重度", "频度", "探测度", "RPN", "探测\nDetect"],
+        ["变形1", "尺寸偏大", "偏移", 5, 4, 2, 40, "巡检"],
+        ["变形2", "尺寸偏大", "磨损", 5, 4, 3, 60, "首件检查"],
+        # The same check with a score the line does not reach, one made on every piece, and a record named as the control.
+        ["变形3", "尺寸偏大", "松动", 5, 4, 5, 100, "巡检"],
+        ["变形4", "尺寸偏大", "错位", 5, 4, 3, 60, "目视全检"],
+        ["变形5", "尺寸偏大", "漏装", 5, 4, 3, 60, "模具保养记录"],
+        # A wording that is none of the categories crosses no line.
+        ["变形6", "尺寸偏大", "错位", 5, 4, 3, 60, "调机确认"],
+        # Read as automatic error-proofing without the words for it: whether it is one is the rule owner's to say.
+        ["变形7", "尺寸偏大", "错位", 3, 4, 8, 96, "自动报警灯"],
+        ["变形8", "尺寸偏大", "错位", 3, 4, 9, 108, "自动报警灯"],
+    ]
+    proof = _proof(compare_row_values(book(tmp_path / "risk.xlsx", "PFMEA", rows)))
+    assert proof.status == "NG"
+    (crossed,) = points(proof)
+    # One finding for the line: both wordings, each row's control and score.
+    assert {s.locator.cell for s in crossed.sources} == {"H2", "F2", "H3", "F3"}
+    assert all(text in crossed.observation for text in ("巡检", "首件检查", "共2行"))
+    (asked,) = [point for point in proof.proof_points() if isinstance(point, RuleGap)]
+    assert (asked.mode, asked.merge_scope, [s.locator.cell for s in asked.sources]) == ("clarify", "batch", ["H8", "H9"])
+    assert not [gap for gap in gaps(proof) if gap.sources]
+    settled = [{s.locator.cell for s in outcome.witnesses} for outcome in proof.outcomes if isinstance(outcome, Met)]
+    assert all({f"H{row}", f"F{row}"} in settled for row in (4, 5, 6, 7))
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+def test_an_instruction_alone_crosses_the_low_occurrence_line_and_one_with_another_means_does_not(tmp_path, monkeypatch):
+    _answers(monkeypatch, dict.fromkeys(("作业指导书规定每炉必须除气", "按清洗工艺规范作业", "作业指导书及员工培训", "按作业指导书设定工艺参数"), "instruction_only"))
+    rows = [
+        ["潜在失效模式", "潜在失效后果", "潜在失效原因", "严重度", "频度", "探测度", "RPN", "预防\nPrevent", "探测\nDetect"],
+        ["气孔", "尺寸偏大", "未除气", 5, 3, 4, 60, "作业指导书规定每炉必须除气", "全检"],
+        ["脏污", "尺寸偏大", "清洗不净", 5, 2, 4, 40, "按清洗工艺规范作业", "全检"],
+        ["错装", "尺寸偏大", "不熟练", 5, 3, 4, 60, "作业指导书及员工培训", "全检"],
+        ["欠铸", "尺寸偏大", "参数偏移", 5, 3, 4, 60, "按作业指导书设定工艺参数", "全检"],
+        ["冷隔", "尺寸偏大", "温度偏低", 5, 3, 4, 60, "按工艺参数设定", "全检"],
+    ]
+    proof = _proof(compare_row_values(book(tmp_path / "risk.xlsx", "PFMEA", rows)))
+    assert proof.status == "NG" and not [gap for gap in gaps(proof) if gap.sources]
+    (crossed,) = points(proof)
+    assert {s.locator.cell for s in crossed.sources} == {"H2", "E2", "H3", "E3"}
+
+
+@pytest.mark.usefixtures("frozen_uaes_proofs")
+def test_a_row_with_neither_failure_mode_nor_effect_continues_the_failure_mode_above(tmp_path):
     rows = [
         ["潜在失效模式", "潜在失效后果", "潜在失效原因", "严重度", "频度", "探测度", "RPN", "探测\nDetect"],
         ["弯曲", "安全", "压力偏高", 5, 4, 4, 80, "自动防错"],
         [None, None, "定位偏移", 5, 4, 4, 80, "自动防错"],
         [None, None, "刀具磨损", 5, 4, 4, 80, "自动防错"],
+        # A failure mode of its own with no effect written, and a row scored apart from the one above, continue nothing.
+        ["翘曲", None, "夹紧不足", 5, 4, 4, 80, "自动防错"],
+        ["扭曲", "安全", "夹紧不足", 5, 4, 4, 80, "自动防错"],
+        [None, None, "压力偏高", 6, 4, 4, 96, "自动防错"],
     ]
     path = book(tmp_path / "risk.xlsx", "PFMEA", rows)
     workbook = load_workbook(path)
@@ -985,8 +1072,10 @@ def test_blank_effect_has_no_authority_to_inherit_an_unmerged_cell(tmp_path):
     workbook.save(path)
     workbook.close()
     result = compare_row_values(path)
-    assert [{s.locator.cell for s in defect.sources} for defect in points(result)] == [{"B2", "D2"}, {"B2", "D3"}]
-    assert [s.locator.cell for gap in gaps(result) if "本格空白" in gap.reason for s in gap.sources] == ["B4"]
+    # Merged or blank, the three rows of 「弯曲」 are judged by the effect it states, where it is written.
+    (unsafe,) = points(result)
+    assert {s.locator.cell for s in unsafe.sources} == {"B2", "D2", "D3", "D4", "B6", "D6"}
+    assert [s.locator.cell for gap in gaps(result) for s in gap.sources] == ["B5", "B7"]
 
 
 @pytest.mark.usefixtures("frozen_uaes_proofs")
