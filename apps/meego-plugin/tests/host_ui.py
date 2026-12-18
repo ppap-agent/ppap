@@ -2599,6 +2599,45 @@ def test_node_single_check_without_corrections_closes_on_identity_change(browser
         page.close()
 
 
+@pytest.mark.parametrize("during_reload", [False, True])
+def test_node_count_returns_on_keyboard_reentry_without_taking_focus_from_the_host(browser, dist, during_reload):
+    page = host_page(browser, 950)
+    try:
+        case = Host(page, dist)
+        incomplete_checks(case)
+        status, reader = open_node_with_reader(page, case)
+        trigger = status.get_by_role("button", name="技术原因未完成 1 项")
+        trigger.press("Enter")
+        expect(reader.get_by_text("2-S619", exact=True)).to_be_in_viewport()
+        held = []
+        if during_reload:
+            page.route("**/summary*", lambda route: held.append(route), times=1)
+        page.evaluate("window.closeReader()")
+        if during_reload:
+            eventually(page, lambda: bool(held))
+        else:
+            expect(trigger).to_be_focused()
+        # Host focus can move before or after the form has been read again.
+        page.evaluate("""() => {
+            const host = document.createElement('button');
+            host.textContent = '原生节点操作';
+            document.body.prepend(host);
+            host.focus();
+        }""")
+        if during_reload:
+            held.pop().fallback()
+            expect(trigger).to_be_visible()
+        expect(page.get_by_role("button", name="原生节点操作")).to_be_focused()
+        page.keyboard.press("Tab")
+        expect(trigger).to_be_focused()
+        page.keyboard.press("Tab")
+        expect(control(page).get_by_role("button", name="全屏阅读")).to_be_focused()
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
 @pytest.mark.parametrize("state", ["native", "unavailable", "new-round", "denied", "summary-denied"])
 def test_node_count_uses_only_current_authorized_checks(browser, dist, state):
     page = host_page(browser, 900)

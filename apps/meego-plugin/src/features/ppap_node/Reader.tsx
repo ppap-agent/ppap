@@ -26,21 +26,41 @@ export function takeCheckTarget(summary: Summary) {
   return takeHint(hintKey(summary));
 }
 
+// Feishu may return focus to the outer frame after the button has been focused.
+// Resume only on keyboard entry into this page. Never take focus from the host.
+function returnTo(button: HTMLElement) {
+  const resume = new AbortController();
+  const stop = () => resume.abort();
+  const options = { signal: resume.signal, capture: true };
+  if (document.hasFocus() && document.activeElement?.id === 'ppap-summary') button.focus({ preventScroll: true });
+  document.addEventListener('focusin', event => {
+    stop();
+    if (!event.relatedTarget && event.target instanceof HTMLElement && event.target.matches(':focus-visible')) {
+      button.focus({ preventScroll: true });
+    }
+  }, options);
+  for (const event of ['pointerdown', 'keydown', 'wheel']) document.addEventListener(event, stop, options);
+  return stop;
+}
+
 export function useReader(summary: Summary, enabled: boolean) {
   const round = enabled ? summary.items_round : null;
   const key = round && hintKey(summary);
   const trigger = useRef<CheckTarget | 'reader'>();
   const restore = useRef<{ key: string; id: string }>();
   useLayoutEffect(() => {
-    const button = restore.current;
-    if (button && button.key === key) document.getElementById(button.id)?.focus({ preventScroll: true });
+    const saved = restore.current;
     restore.current = undefined;
+    const button = saved && saved.key === key && document.getElementById(saved.id);
+    return button ? returnTo(button) : undefined;
   }, [key, summary]);
   useEffect(() => {
     if (!key) return;
     const stop = onHost('readerClosed', () => {
       if (!trigger.current) return;
       takeHint(key);
+      // Keep a place while the summary reloads, without stealing focus if the user moves on.
+      document.getElementById('ppap-summary')?.focus({ preventScroll: true });
       restore.current = { key, id: `ppap-open-${trigger.current}` };
       trigger.current = undefined;
     });

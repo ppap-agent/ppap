@@ -204,9 +204,9 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
     if (at !== 'reader' || !round || behind || refreshing || !data) return;
     const target = takeCheckTarget(summary);
     if (!target) return;
-    const marker = document.getElementById(targets[target] ?? 'ppap-checks');
-    marker?.focus({ preventScroll: true });
-    marker?.scrollIntoView();
+    // Use the same native fragment as an in-page link. The position stays
+    // marked even when the host focuses its own close button.
+    location.replace('#' + (targets[target] ?? 'ppap-checks'));
   }, [at, round, behind, refreshing, data, summary, targets]);
   const long = large(groups.concat(structured));
   const indexed = !files && long && groups.length + structured.length > 1;
