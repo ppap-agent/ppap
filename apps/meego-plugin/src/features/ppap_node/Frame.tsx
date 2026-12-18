@@ -3,6 +3,7 @@ import { Spin } from '@douyinfe/semi-ui';
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import type { Entry } from '../../shared/channel';
 import type { Destination, Summary, View } from './status';
+import type { CheckTarget } from './Reader';
 
 export type Layout = Exclude<Entry, 'configuration'>;
 export type Face = {
@@ -53,8 +54,11 @@ function StatusIcon({ shown, behind }: { shown: View; behind: boolean }) {
   return <IconInfoCircle className="ppap-symbol" />;
 }
 
-export function Head({ shown, standard, behind, targets, children, refresh }: {
+export type OpenChecks = (target: CheckTarget) => void;
+
+export function Head({ shown, standard, behind, targets, children, refresh, openChecks }: {
   targets: Partial<Record<Destination, string>>;
+  openChecks?: OpenChecks;
   shown: View; standard: string | null; behind: Face['behind']; children?: ReactNode; refresh?: ReactNode;
 }) {
   const { tag, phrases, tone } = shown;
@@ -70,6 +74,9 @@ export function Head({ shown, standard, behind, targets, children, refresh }: {
             emphasis === 'title' ? <h2 key={index}>{text}</h2> :
             target && targets[target] && !behind
             ? <a className="ppap-decision" key={target} href={`#${targets[target]}`}>{text}</a>
+            : !behind && openChecks && (target === 'customer' || target === 'technical' || target === 'checks')
+            ? <button className="ppap-decision" type="button" key={target} id={`ppap-open-${target}`}
+                aria-haspopup="dialog" onClick={() => openChecks(target)}>{text}</button>
             : <span key={index} className={emphasis === 'note' ? `ppap-note ppap-${tone}` : `ppap-${emphasis}`}>
               {tag && shown.spinning && emphasis === 'note' && <Spin size="small" />}
               {Array.isArray(text) ? text.map(fact => <span key={fact}>{fact}</span>) : text}

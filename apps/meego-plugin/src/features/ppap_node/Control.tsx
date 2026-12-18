@@ -94,7 +94,10 @@ function AuditForm({ layout: at, fullScreen, readerRound, reopen }: Props & { re
     void load();
     const refresh = onHost('refresh', () => void load());
     const changed = onHost('change', soon);
+    // The full-screen reader can see a new round or lost access before the form does.
+    const closed = onHost('readerClosed', soon);
     return () => {
+      closed();
       changed();
       refresh();
       turn.current++;

@@ -43,7 +43,8 @@ SDK = """
       modal.title = entry;
       modal.reading = structuredClone(context);
       document.body.appendChild(modal);
-      return { close() { modal.remove(); afterClose(); } };
+      window.closeReader = () => { modal.remove(); afterClose(); };
+      return { close: window.closeReader };
     } },
     toast: { success: toast('success'), error: toast('error'), warning: toast('warning') },
     configuration: { getContext: async () => ({ spaceId: 'space' }) },
@@ -2462,38 +2463,193 @@ def test_incomplete_round_keeps_partial_results_and_quote_but_no_reports(browser
         page.close()
 
 
+def incomplete_checks(case):
+    originals = [{"field_name": "送审原件", "name": f"资料-{i}.xlsx", "reference": False, "purpose": "控制计划", "max_points": 500} for i in range(17)]
+    drawing = {"field_name": "技术图纸", "name": "零件图纸.pdf", "reference": True, "purpose": "零件图纸与气泡图", "max_points": 0}
+    case.summary.update(
+        round=completed_round(outcome="incomplete", missing_items=1),
+        materials={"count": 17, "references": 1, "entries": [*originals, drawing]},
+        audited_count=17,
+        reference_count=1,
+        charged_points=8500,
+        audit_conclusion=None,
+        block=None,
+        can_submit=True,
+        audit_points=8500,
+        pending=620,
+        customer_pending=619,
+        technical_pending=1,
+    )
+    rows = [{"kind": "check", "number": f"2-S{i}", "category": "technical" if i == 619 else "customer", "location": f"第 {i} 页", "check": f"审核记录 {i}"} for i in range(1, 621)]
+    checks = {
+        "key": "c1",
+        "kind": "check",
+        "document": "控制计划",
+        "file": "控制计划零部件_供应商控制计划_初期量产过程和出厂检验计划_客户确认版.xlsx",
+        "field_name": "过程控制计划（含流程图、检查工艺表及其他工艺相关资料）",
+        "count": len(rows),
+        "rows": rows,
+    }
+    case.items.update(checks_state="shown", check_groups=[checks])
+
+
+def open_node_with_reader(page, case):
+    case.open("control")
+    page.add_style_tag(content='iframe[title="AuditReader"] { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; }')
+    return audit_summary(control(page)), control(page.frame_locator('iframe[title="AuditReader"]'))
+
+
+def test_node_counts_direct_to_the_tab_when_host_has_no_reader(browser, dist, monkeypatch):
+    page = host_page(browser, 820)
+    try:
+        monkeypatch.setitem(globals(), "SDK", SDK + "\ndelete window.JSSDK.modal.open;")
+        case = Host(page, dist)
+        incomplete_checks(case)
+        case.open("control")
+        card = control(page)
+        expect(audit_summary(card)).to_contain_text("待客户裁决 619 项")
+        expect(card.get_by_text(re.compile("PPAP 审核.*页签.*核对"))).to_be_visible()
+        expect(card.get_by_role("button", name=re.compile("全屏|待客户裁决|技术原因"))).to_have_count(0)
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_node_counts_open_the_first_matching_check_and_return_to_the_trigger(browser, dist):
+    page = host_page(browser, 1263)
+    try:
+        case = Host(page, dist, {"spaceId": "space", "workObjectId": "story", "workItemId": 17, "nodeId": "supplier"})
+        incomplete_checks(case)
+        case.summary.update(node_id="supplier", round=completed_round(outcome="incomplete", supplier_items=108, missing_items=6))
+        groups = []
+        for group, start, count in [(case.items["groups"][1], 1, 102), (case.items["groups"][-1], 103, 6)]:
+            rows = [dict(group["rows"][0], number=f"2-{i}", problem=f"问题 {i}") for i in range(start, start + count)]
+            groups.append(dict(group, count=count, rows=rows))
+        case.items.update(groups=groups)
+        status, reader = open_node_with_reader(page, case)
+        expect(status).to_contain_text(re.compile("第 2 轮未审完.*17 份.*1 份.*比对"))
+        for name, first in [("需修改 102 处", "问题 1"), ("需补交 6 份", "问题 103")]:
+            status.get_by_role("link", name=name).click()
+            expect(items_box(control(page)).get_by_text(first, exact=True)).to_be_in_viewport()
+        expect(control(page).get_by_role("region", name="PPAP 核对项")).to_have_count(0)
+        checks = reader.get_by_role("region", name="PPAP 核对项")
+        for name, number in [("待客户裁决 619 项", 1), ("技术原因未完成 1 项", 619)]:
+            trigger = status.get_by_role("button", name=name)
+            if number == 1:
+                trigger.click()
+            else:
+                trigger.press("Enter")
+            marker = checks.get_by_text(f"2-S{number}", exact=True)
+            expect(marker).to_be_focused()
+            expect(marker).to_be_in_viewport()
+            expect(checks.get_by_text(f"审核记录 {number}", exact=True)).to_be_in_viewport()
+            expect(checks.get_by_role("listitem")).to_have_count(620)
+            expect(submit_button(reader)).to_have_count(0)
+            if number == 619:
+                with page.expect_response("**/items?*"):
+                    page.frame_locator('iframe[title="AuditReader"]').locator("body").evaluate("() => window.contextListeners.forEach(cb => cb({colorScheme:'light'}))")
+                expect(marker).to_be_focused()
+                expect(marker).to_be_in_viewport()
+                with page.expect_response("**/summary*"):
+                    change_field(page, "field_trace")
+                expect(trigger).to_be_visible()
+            page.evaluate("window.closeReader()")
+            expect(trigger).to_be_focused()
+            expect(trigger).to_be_in_viewport()
+        details = [parse_qs(q) for _, path, q in case.queries if path == ITEM + "/items"]
+        assert details and all(q.get("node_id") == ["supplier"] and q.get("round_id") == ["round-2"] for q in details)
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("retry_needed", [False, True])
+def test_node_single_check_without_corrections_closes_on_identity_change(browser, dist, retry_needed):
+    page = host_page(browser, 900)
+    try:
+        case = Host(page, dist)
+        case.summary.update(round=completed_round(supplier_items=0), audit_conclusion="尚有未确定项", pending=1, customer_pending=1, technical_pending=0)
+        row = {"kind": "check", "number": "2-S1", "category": "customer", "location": "第 1 页", "check": "核对签章"}
+        group = {"key": "c1", "kind": "check", "document": "控制计划", "file": "控制计划.xlsx", "count": 1, "rows": [row]}
+        case.items.update(groups=[], checks_state="shown", check_groups=[group])
+        status, reader = open_node_with_reader(page, case)
+        trigger = status.get_by_role("button", name="待客户裁决 1 项")
+        expect(status).to_contain_text("无需整改")
+        if retry_needed:
+            page.evaluate("() => { window.openReader = JSSDK.modal.open; JSSDK.modal.open = async () => null }")
+            trigger.click()
+            eventually(page, lambda: any("全屏" in message and "PPAP 审核" in message for _, message in case.toasts()))
+            page.evaluate("() => { JSSDK.modal.open = window.openReader }")
+            page.route("**/items?*", lambda route: route.fulfill(status=500, json={"error": "internal"}, headers=CORS), times=1)
+        trigger.click()
+        if retry_needed:
+            reader.get_by_role("button", name="重试").click()
+        expect(reader.get_by_text("2-S1", exact=True)).to_be_focused()
+        expect(reader.get_by_text("核对签章", exact=True)).to_be_in_viewport()
+        case.handlers.append(lambda method, path, body: (403, {"error": "meego_access_denied"}) if path == ITEM + "/summary" else None)
+        page.evaluate("window.viewer = 'other'; window.contextListeners.forEach(cb => cb({colorScheme:'light'}))")
+        expect(ui(page).get_by_role("alert")).to_be_visible()
+        expect(page.locator('iframe[title="AuditReader"]')).to_have_count(0)
+        expect(trigger).to_have_count(0)
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("state", ["native", "unavailable", "new-round", "denied", "summary-denied"])
+def test_node_count_uses_only_current_authorized_checks(browser, dist, state):
+    page = host_page(browser, 900)
+    try:
+        case = Host(page, dist)
+        file_reports(case)
+        status, reader = open_node_with_reader(page, case)
+        expect(items_box(control(page))).to_be_visible()
+        old = case.items["checks"]
+        if state == "new-round":
+            case.summary.update(round=completed_round(id="third", number=3), items_round="third")
+            case.items = items_of("third", 3)
+        elif state == "native":
+            case.items.update(checks="核对最新签章说明。")
+        elif state in ("denied", "summary-denied"):
+            refused = ITEM + ("/items" if state == "denied" else "/summary")
+            case.handlers.append(lambda method, path, body: (403, {"error": "meego_access_denied"}) if path == refused else None)
+        else:
+            case.items.update(checks_state="unavailable", checks=None)
+        status.get_by_role("button", name="技术原因未完成 1 项").press("Enter")
+        checks = reader.get_by_role("region", name="PPAP 核对项")
+        if state in ("new-round", "denied", "summary-denied"):
+            message = re.compile("关闭|刷新") if state == "new-round" else re.compile("管理员|权限")
+            expect(ui(page.frame_locator('iframe[title="AuditReader"]')).get_by_role("alert")).to_contain_text(message)
+            expect(checks).to_have_count(0)
+        elif state == "native":
+            expect(checks).to_contain_text("原文")
+            expect(checks.get_by_text(case.items["checks"])).to_be_in_viewport()
+        else:
+            expect(checks).to_contain_text(re.compile("无法查看.*(重新|重试|刷新)"))
+            expect(checks).to_be_in_viewport()
+        expect(reader.get_by_text(old)).to_have_count(0)
+        page.evaluate("window.closeReader()")
+        if state == "new-round":
+            expect(items_box(control(page), 3)).to_be_visible()
+        elif state in ("denied", "summary-denied"):
+            expect(ui(page).get_by_role("alert")).to_be_visible()
+        if state in ("new-round", "denied", "summary-denied"):
+            expect(control(page).get_by_text("2-1", exact=True)).to_have_count(0)
+        assert not case.posts
+        case.checked()
+    finally:
+        page.close()
+
+
 @pytest.mark.parametrize("entry,width", [("tab", 875), ("mobile", 375)])
 def test_categorized_checks_on_an_incomplete_round_remain_readable_without_downloading_or_resubmitting(browser, dist, entry, width):
     page = host_page(browser, width)
     try:
         case = Host(page, dist)
-        originals = [{"field_name": "送审原件", "name": f"资料-{i}.xlsx", "reference": False, "purpose": "控制计划", "max_points": 500} for i in range(17)]
-        drawing = {"field_name": "技术图纸", "name": "零件图纸.pdf", "reference": True, "purpose": "零件图纸与气泡图", "max_points": 0}
-        case.summary.update(
-            round=completed_round(outcome="incomplete", missing_items=1),
-            materials={"count": 17, "references": 1, "entries": [*originals, drawing]},
-            audited_count=17,
-            reference_count=1,
-            charged_points=8500,
-            audit_conclusion=None,
-            block=None,
-            can_submit=True,
-            audit_points=8500,
-            pending=620,
-            customer_pending=619,
-            technical_pending=1,
-        )
-        rows = [{"kind": "check", "number": f"2-S{i}", "category": "technical" if i == 619 else "customer", "location": f"第 {i} 页", "check": f"审核记录 {i}"} for i in range(1, 621)]
-        checks = {
-            "key": "c1",
-            "kind": "check",
-            "document": "控制计划",
-            "file": "控制计划零部件_供应商控制计划_初期量产过程和出厂检验计划_客户确认版.xlsx",
-            "field_name": "过程控制计划（含流程图、检查工艺表及其他工艺相关资料）",
-            "count": len(rows),
-            "rows": rows,
-        }
-        case.items.update(checks_state="shown", check_groups=[checks])
+        incomplete_checks(case)
         case.open(entry)
         card = control(page)
         status = audit_summary(card)
@@ -2508,7 +2664,7 @@ def test_categorized_checks_on_an_incomplete_round_remain_readable_without_downl
             text = row.get_by_text(value)
             expect(text).to_be_in_viewport()
             assert text.evaluate("el => { const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)) }")
-        expect(region.get_by_role("listitem")).to_have_count(len(rows))
+        expect(region.get_by_role("listitem")).to_have_count(case.summary["pending"])
         with page.expect_response("**/items?*"):
             page.evaluate("window.contextListeners.forEach(cb=>cb({colorScheme:'light'}))")
         marker = row.get_by_text("2-S619", exact=True)

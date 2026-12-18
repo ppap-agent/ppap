@@ -36,6 +36,7 @@ body[theme-mode="dark"]:has(.ppap-node) { background-color: var(--semi-color-bg-
 .ppap-submit { justify-content: space-between; gap: 12px 20px; }
 .ppap-submit > .semi-button, .ppap-retry > .semi-button:first-child { align-self: flex-start; }
 .ppap-status { flex: 1 1 16em; flex-wrap: nowrap; gap: 12px; }
+.ppap-status:has(button.ppap-decision) { flex-basis: 34em; }
 .ppap-status > .semi-spin { flex: none; }
 .ppap-message { align-items: baseline; gap: 4px 14px; }
 .ppap-message h2 { flex-basis: 100%; text-wrap: balance; margin: 0; font-size: 20px; line-height: 28px; font-weight: 600; }

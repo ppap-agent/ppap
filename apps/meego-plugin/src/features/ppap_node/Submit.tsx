@@ -5,7 +5,7 @@ import { toast } from '../../shared/feedback';
 import { request } from '../../hosted/client';
 import { evidenceUnavailable, explain, lostAccess, PpapError, refused, say } from '../../shared/ppap';
 import { Frame, type Face } from './Frame';
-import { ReadButton } from './Reader';
+import { ReadButton, useReader } from './Reader';
 import { AuditDetails } from './Items';
 import { Report } from './NodeInfo';
 import { REFRESH, settle, view, type PendingSubmissions, type Reports, type Submission, type Summary } from './status';
@@ -114,8 +114,8 @@ export default function Submit({ at, reports, pending, setPosting, fullScreen, r
   const report = reports !== 'none' && !behind && current ? {
     round: current, onRefused, reload, packageAvailable: summary.report_available, node: !!summary.node_id,
   } : null;
-  const read = behind !== 'failed' && !mobile && shown.showItems && fullScreen
-    && ((summary.pending ?? 0) > 0 || summary.round?.supplier_items !== 0) ? summary.items_round : null;
+  const open = useReader(summary, behind !== 'failed' && !mobile && !!shown.showItems && fullScreen
+    && ((summary.pending ?? 0) > 0 || summary.round?.supplier_items !== 0));
   const entries = summary.materials?.entries;
   const files = entries?.length && behind !== 'failed' && !(at === 'control' && current)
     ? { entries, refreshing: !!behind, quoting: !!action && !action.reload, results: !behind && !!shown.ratings, download: reports === 'all' ? report : null }
@@ -127,8 +127,8 @@ export default function Submit({ at, reports, pending, setPosting, fullScreen, r
   return <Frame at={at} action={mobile && command} refreshing={behind === 'changing'}>
     {at === 'tab' && summary.available_nodes?.length === 1 && summary.node_id === summary.available_nodes[0].node_id && <strong>{summary.available_nodes[0].name}</strong>}
     <AuditDetails at={at} revision={revision} summary={summary} shown={shown} behind={behind} onRefused={onRefused}
-      files={files} refresh={refresh}>
-      {read && <ReadButton disabled={!!behind} key={'read/' + read} round={read} />}
+      files={files} refresh={refresh} openChecks={at === 'control' ? open : undefined}>
+      {open && <ReadButton disabled={!!behind} open={open} />}
       {report?.packageAvailable && <Report key={report.round.id} {...report} />}
       {reports === 'all' && report && summary.bundle_available && <Report key={'bundle/' + report.round.id} {...report} reportId="bundle" />}
       {!mobile && command}

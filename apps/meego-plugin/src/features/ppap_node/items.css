@@ -81,7 +81,7 @@
 }
 
 /* The modal document scrolls as a single, searchable reading surface. */
-body:has(.ppap-reading) { overflow: visible; }
+body:has(.ppap-reading) { overflow: visible; background: var(--semi-color-bg-0); }
 .ppap-reading { padding: 0 clamp(16px, 5vw, 64px) 8vh; }
 .ppap-reading .ppap-node { margin-inline: auto; max-inline-size: 68em; padding: 24px 0; }
 .ppap-reading .ppap-submit { padding-inline-end: 36px; }
@@ -127,8 +127,16 @@ body:has(.ppap-reading) { overflow: visible; }
 .ppap-section-title > span { font-size: 13px; }
 .ppap-section-title a { margin-inline-start: auto; }
 .ppap-section-title a, .ppap-location a { font-size: 13px; flex: none; }
-.ppap-node a { color: var(--semi-color-primary-active); text-underline-offset: 3px; }
-.ppap-node a:hover { text-decoration-thickness: 2px; }
+:where(.ppap-message) button.ppap-decision {
+  font: inherit;
+  border: 0;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.ppap-node :is(a, button.ppap-decision) { color: var(--semi-color-primary-active); text-underline-offset: 3px; }
+.ppap-node :is(a, button.ppap-decision):hover { text-decoration-thickness: 2px; }
 #ppap-summary, .ppap-node :where(.ppap-number, .ppap-related a, h3) { scroll-margin-block-start: 12px; }
 /* The surrounding page can scroll just enough for the target. Include the first lines of the opinion. */
 .ppap-items-area :is(h3, h4, .ppap-number) { scroll-margin-block-end: 9lh; }
@@ -136,7 +144,7 @@ body:has(.ppap-reading) { overflow: visible; }
 :is(.ppap-reading, .ppap-scroll, .ppap-mobile) .ppap-items-area :is(.ppap-number, .ppap-related a) {
   scroll-margin-block-start: calc(var(--ppap-heading-height, 0px) + 12px);
 }
-.ppap-item:has(.ppap-number:target), .ppap-related a:target { background: var(--semi-color-primary-light-default); }
-.ppap-item:has(.ppap-number:target) { margin-inline: -10px; padding-inline: 10px; box-shadow: -2px 0 var(--semi-color-primary); }
+.ppap-item:has(.ppap-number:is(:target, :focus)), .ppap-related a:target { background: var(--semi-color-primary-light-default); }
+.ppap-item:has(.ppap-number:is(:target, :focus)) { margin-inline: -10px; padding-inline: 10px; box-shadow: -2px 0 var(--semi-color-primary); }
 .ppap-location { flex-wrap: wrap; }
 .ppap-location a { margin-inline-start: auto; }

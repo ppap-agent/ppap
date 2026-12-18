@@ -3,7 +3,8 @@ import { Button, Spin, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { request } from '../../hosted/client';
 import { evidenceUnavailable, lostAccess, PpapError, say } from '../../shared/ppap';
-import { Head, useReadingHeight, type Face } from './Frame';
+import { Head, useReadingHeight, type Face, type OpenChecks } from './Frame';
+import { takeCheckTarget } from './Reader';
 import { SavedFiles, type FilePage, type Files } from './NodeInfo';
 import { fileLinks, groupId, groupRows, type Destination, type ItemGroup, type RoundItems, type Opinion, type View } from './status';
 import './items.css';
@@ -22,7 +23,7 @@ function destinations(groups: ItemGroup[], checks: ItemGroup[], hasChecks: boole
     // Older sheets and handwritten notes have no per-row classification.
     anchors.checks = 'ppap-checks';
     checks.forEach((group, index) => {
-      group.rows.forEach((row, i) => {
+      groupRows(group).items.forEach((row, i) => {
         if (row.kind === 'check' && row.category) anchors[row.category] ??= `${groupId(group, index)}-row-${i}`;
       });
     });
@@ -107,7 +108,7 @@ function ItemList({ groups, round, directory, showSource }: {
 }
 
 type Details = Pick<Face, 'at' | 'revision' | 'summary' | 'behind' | 'onRefused'> & {
-  shown: View; children?: ReactNode; files?: Files; refresh?: ReactNode;
+  shown: View; children?: ReactNode; files?: Files; refresh?: ReactNode; openChecks?: OpenChecks;
 };
 type Read = 'reading' | 'failed' | { items: RoundItems; checksRevision: number };
 
@@ -151,7 +152,7 @@ function useReadingPosition(refreshing: boolean, read: Read) {
   } };
 }
 
-function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, children, files, refresh }: Details & { round?: string | null }) {
+function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, children, files, refresh, openChecks }: Details & { round?: string | null }) {
   const [read, setRead] = useState<Read>('reading');
   const [page, setPage] = useState<FilePage>(1);
   const [retries, setRetries] = useState(0);
@@ -164,7 +165,7 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
     if (!round) return;
     // A refresh must establish the current round before retrying its details, even for the same round.
     if (behind) {
-      if (behind === 'failed') setRead('reading');
+      if (behind === 'failed' || task) setRead('reading');
       return;
     }
     let live = true;
@@ -184,7 +185,7 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
       else setRead('failed');
     });
     return () => { live = false; };
-  }, [round, behind, retries, onRefused, hasFixes, checksRevision]);
+  }, [round, behind, retries, onRefused, hasFixes, checksRevision, task]);
 
   const outside = behind ? undefined : summary.unaudited_fields;
   const data = typeof read === 'string' ? null : read;
@@ -195,6 +196,18 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
   const hasChecks = !!(structured.length || native);
   const hasOpinions = groups.length > 0;
   const { ref: area, minHeight, remember } = useReadingPosition(refreshing, read);
+  const targets = destinations(groups, structured, hasChecks);
+  const missingChecks = !behind && !refreshing && !!data && !!summary.pending && !hasChecks;
+  const unclassified = (!!summary.customer_pending && targets.customer === targets.checks)
+    || (!!summary.technical_pending && targets.technical === targets.checks);
+  useLayoutEffect(() => {
+    if (at !== 'reader' || !round || behind || refreshing || !data) return;
+    const target = takeCheckTarget(summary);
+    if (!target) return;
+    const marker = document.getElementById(targets[target] ?? 'ppap-checks');
+    marker?.focus({ preventScroll: true });
+    marker?.scrollIntoView();
+  }, [at, round, behind, refreshing, data, summary, targets]);
   const long = large(groups.concat(structured));
   const indexed = !files && long && groups.length + structured.length > 1;
   const links = fileLinks(groups, structured);
@@ -204,9 +217,11 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
   const back = (long || (hasChecks && hasOpinions)) &&
     <a href="#ppap-summary">返回摘要</a>;
   const content = <>
-    <Head shown={task ? { ...shown, ratings: undefined } : shown} standard={summary.standard} behind={behind} refresh={refresh} targets={destinations(groups, structured, hasChecks)}>
+    <Head shown={task ? { ...shown, ratings: undefined } : shown} standard={summary.standard} behind={behind} refresh={refresh} targets={targets} openChecks={openChecks}>
       {children}
     </Head>
+    {task && !behind && shown.showItems && !!summary.pending && !openChecks &&
+      <span className="ppap-muted">当前无法打开全屏，请在工作项的「PPAP 审核」页签查看核对项。</span>}
     {files && <SavedFiles {...files} links={links} page={page} setPage={setPage} />}
     {(round || !!outside?.length) && <div className="ppap-items-area" ref={area} onFocus={event => remember(event.target)}
         style={refreshing ? { minHeight, alignContent: 'start' } : undefined}>
@@ -242,12 +257,15 @@ function RoundDetails({ round, revision, summary, onRefused, at, shown, behind, 
           </div>
           {list(groups)}
         </section>}
-        {!task && (hasChecks || (refreshing && !!summary.pending) || (!waiting && checks_state === 'unavailable')) &&
+        {!task && (hasChecks || (refreshing && !!summary.pending) || missingChecks || (!waiting && checks_state === 'unavailable')) &&
           <section aria-label="PPAP 核对项">
           <div className="ppap-section-title"><h3 id="ppap-checks" tabIndex={-1}>核对项</h3>{back}</div>
+          {at === 'reader' && hasChecks && (native || unclassified) &&
+            <span className="ppap-muted">无法按类别定位，请查看下方原文。</span>}
           {refreshing ? <div role="status" aria-label="读取核对项"><Spin size="small" /></div>
             : structured.length ? list(structured) : native ? <div className="ppap-native-note">{native}</div>
-            : <Text type="secondary">当前无法查看核对项。</Text>}
+            : waiting ? <Text type="secondary">核对项正在写入，请稍后重新查看。</Text>
+            : <Text type="secondary">当前无法查看核对项。{at === 'reader' && '请关闭全屏后重新打开。如仍不可见，请联系空间管理员核对字段和权限。'}</Text>}
         </section>}
         {long && <div className="ppap-section-end">
           {directory && <a href={directory}>返回文件目录</a>}
