@@ -1078,6 +1078,28 @@ def proof_source(fid, ref, excerpt=""):
     return {**cell(fid, ref, excerpt), "kind": "structure"}
 
 
+def test_a_proven_defect_the_opinion_cannot_list_leaves_its_clause_marked_unfinished():
+    """INV-04: the supplier is never told a clause needs less than its proof found."""
+    from audit.models import EvidenceSource
+    from audit.proofs import NonEmptyExpect, TargetDefect
+
+    def blank(name, field, ref):
+        source = EvidenceSource(**cell("plan", ref), kind="structure")
+        return TargetDefect(point_id=name, field=field, source=source, actual="", expect=NonEmptyExpect(), rule_quote="须填写").model_dump(mode="json")
+
+    points = [blank("part", "件号", "A2"), blank("frequency", "频次", "D5")]
+
+    def rows(sources):
+        round = proved(frozen([control_plan()], [result("plan", "CP:1", "NG", sources=sources, points=points)]))
+        return items(opinion(round, [file_row("plan", "CP.xlsx", "控制计划")]))
+
+    both = rows([cell("plan", "A2"), cell("plan", "D5")])
+    assert [row.problem for row in both] == ["“件号”没有填写", "“频次”没有填写"] and not any("本条还有其他要求" in row.fix for row in both)
+    # The frozen round kept no evidence row for the second place: nothing authorizes showing that defect.
+    (only,) = rows([cell("plan", "A2")])
+    assert only.problem == "“件号”没有填写" and "本条还有其他要求" in only.fix
+
+
 def test_an_unlocated_gap_never_borrows_a_sibling_points_pages():
     from audit.models import EvidenceSource, PdfPage
     from audit.proofs import Met, Undetermined, UnreadGap

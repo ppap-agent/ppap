@@ -428,7 +428,8 @@ def reviewer_actions(actions: Iterable[dict]) -> list[dict]:
 
 
 def diagnostic_is_complete(check: dict) -> bool:
-    """A known defect can coexist with unfinished coverage or an unanswered fact."""
+    """Whether the check's ``diagnostic_actions`` say all of its result. A known defect can coexist with unfinished
+    coverage or an unanswered fact, and a schema 2 point may have no action in this view (INV-04)."""
     result = check.get("confirmation")
     if not isinstance(result, dict) or result.get("status") != "NG":
         result = ((check.get("finding") or {}).get("locator") or {}).get("semantic")
@@ -440,6 +441,7 @@ def diagnostic_is_complete(check: dict) -> bool:
     proof = result.get("clause_proof") or result
     scope = proof.get("scope") or {}
     points = result.get("proof_points")
+    listed = {action.get("point_id") for action in check.get("diagnostic_actions", ())}
     return (
         isinstance(points, list)
         and bool(points)
@@ -447,7 +449,7 @@ def diagnostic_is_complete(check: dict) -> bool:
         and not proof.get("fact_evaluation")
         and not scope.get("unread")
         and scope.get("checked") == scope.get("total")
-        and not any(isinstance(point, dict) and point.get("kind") in {"unread_gap", "rule_gap", "blocked_gap"} for point in points)
+        and all(isinstance(point, dict) and point.get("kind") not in {"unread_gap", "rule_gap", "blocked_gap"} and point.get("point_id") in listed for point in points)
     )
 
 

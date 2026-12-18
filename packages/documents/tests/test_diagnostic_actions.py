@@ -426,15 +426,39 @@ def test_schema_v2_completeness_derives_directly_from_proof_points_and_questions
 
     defect = {"kind": "target_defect", "point_id": "p1"}
     gap = {"kind": "unread_gap", "point_id": "g1"}
-    assert diagnostic_is_complete({"finding": {"locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [defect]}}}}) is True
-    assert diagnostic_is_complete({"finding": {"locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [defect, gap]}}}}) is False
-    assert diagnostic_is_complete({"finding": {"locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [defect], "fact_questions": [{"field": "q"}]}}}}) is False
-    assert diagnostic_is_complete({"confirmation": {"status": "NG", "proof_points": [defect]}}) is True
-    assert diagnostic_is_complete({"confirmation": {"status": "NG", "proof_points": [defect, gap]}}) is False
+    shown = {"diagnostic_actions": [{"point_id": "p1"}, {"point_id": "g1"}]}
+    assert diagnostic_is_complete({**shown, "finding": {"locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [defect]}}}}) is True
+    assert diagnostic_is_complete({**shown, "finding": {"locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [defect, gap]}}}}) is False
+    assert diagnostic_is_complete({**shown, "finding": {"locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [defect], "fact_questions": [{"field": "q"}]}}}}) is False
+    assert diagnostic_is_complete({**shown, "confirmation": {"status": "NG", "proof_points": [defect]}}) is True
+    assert diagnostic_is_complete({**shown, "confirmation": {"status": "NG", "proof_points": [defect, gap]}}) is False
     partial = {"scope": {"total": 2, "checked": 1}, "fact_questions": []}
-    assert not diagnostic_is_complete({"finding": {"locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [defect], "clause_proof": partial}}}})
-    assert not diagnostic_is_complete({"confirmation": {"status": "NG", "proof_points": [defect], **partial}})
-    assert not diagnostic_is_complete({"confirmation": {"status": "NG", "proof_points": [defect], "fact_questions": [{"field": "seal"}]}})
+    assert not diagnostic_is_complete({**shown, "finding": {"locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [defect], "clause_proof": partial}}}})
+    assert not diagnostic_is_complete({**shown, "confirmation": {"status": "NG", "proof_points": [defect], **partial}})
+    assert not diagnostic_is_complete({**shown, "confirmation": {"status": "NG", "proof_points": [defect], "fact_questions": [{"field": "seal"}]}})
+
+
+def test_a_proven_defect_without_an_action_in_this_view_leaves_the_clause_unfinished():
+    """INV-04: the listed actions never stand for a clause that proved more than they say."""
+    from documents.diagnostic_actions import diagnostic_is_complete
+
+    a, b, far = evidence("a", "B2", ""), evidence("a", "D9", "10"), evidence("b", "D9", "12")
+    blank = {"kind": "target_defect", "point_id": "blank", "field": "反应计划", "actual": "", "expect": {"kind": "non_empty"}, "source": a, "unit_sources": []}
+    pair = {"kind": "conflict_defect", "point_id": "pair", "field": "规格", "left_role": "控制计划", "right_role": "图纸", "left_value": "10", "right_value": "12"}
+    pair.update(authority_side="right", left_source=b, right_source=far, extra_sources=[])
+    semantic = {"diagnostic_schema_version": "2", "proof_points": [blank, pair], "scope": {"total": 2, "checked": 2}}
+    row = {"rule_item": {"id": "CP:1"}, "finding": {"status": "NG", "locator": {"semantic": semantic}}, "evidence": [a, b, far]}
+
+    def listed(visible):
+        row["diagnostic_actions"] = project_diagnostic_actions(row, visible_file_ids=visible, target_file_version_id="a")
+        return [action["point_id"] for action in row["diagnostic_actions"]], diagnostic_is_complete(row)
+
+    assert listed({"a", "b"}) == (["blank", "pair"], True)
+    # The reader may not see the drawing: the comparison is not shown, and the clause says there is more.
+    assert listed({"a"}) == (["blank"], False)
+    # A point in a form this projection does not word is never dropped silently either.
+    semantic["proof_points"] = [blank, {"kind": "later_defect", "point_id": "later", "sources": [a]}]
+    assert listed({"a", "b"}) == (["blank"], False)
 
 
 def test_score_bound_action_retains_the_visible_source_of_its_limit():

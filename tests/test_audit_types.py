@@ -430,3 +430,93 @@ def test_search_locations_cannot_be_reused_as_measured_values(tmp_path):
         assert check(searched, operation)
         assert not check(searched, searched)
     assert not check(source("B1", "#REF!"), operation)
+
+
+def _proof_points():
+    """One valid instance of every form a proof point can take."""
+    from datetime import datetime
+
+    from audit.proofs import (
+        BlockedGap,
+        ConflictDefect,
+        DeadlineCriterion,
+        EqualsExpect,
+        FutureDatesExpect,
+        InBoundsExpect,
+        InSetExpect,
+        NonEmptyExpect,
+        ReadScope,
+        RuleGap,
+        ScopeDefect,
+        SupplyDefect,
+        TargetDefect,
+        UnreadGap,
+    )
+
+    def at(cell, text="", version="target"):
+        return EvidenceSource(file_version_id=version, kind="structure", locator=ExcelCell(sheet="表", cell=cell), excerpt=text)
+
+    def target(name, actual, expect):
+        return TargetDefect(point_id=name, field="字段", source=at("B2", actual), actual=actual, expect=expect, rule_quote="须符合")
+
+    return (
+        SupplyDefect(point_id="missing", mode="missing", document="控制计划", part_number="P1", checked_versions=("target",)),
+        SupplyDefect(
+            point_id="wrong", mode="wrong_part", document="控制计划", part_number="P1", found_part_number="P2", checked_versions=("target", "other"), sources=(at("A1", "P1"), at("A1", "P2", "other"))
+        ),
+        target("blank", "", NonEmptyExpect()),
+        target("choice", "NOK", InSetExpect(allowed=("OK",))),
+        target("copy", "B", EqualsExpect(authority_value="A", authority_source=at("C3", "A", "other"), authority_role="图纸")),
+        target("due", "2025-01-01", FutureDatesExpect(policy=DeadlineCriterion(precision="day"), as_of=datetime(2026, 1, 1))),
+        target("limit", "0", InBoundsExpect(unit="mm", lower=Decimal("1"), value=Decimal("0"))),
+        ConflictDefect(point_id="pair", field="规格", left_role="控制计划", right_role="图纸", left_value="10", right_value="12", left_source=at("D4", "10"), right_source=at("D4", "12", "other")),
+        ScopeDefect(point_id="scope", requirement="每页盖章", observation="第 2 页未盖章", rule_quote="每页盖章", scope=ReadScope(total=1, checked=1), sources=(at("E5", "无章"),)),
+        UnreadGap(point_id="unread", scope_label="签字栏", reason="扫描模糊", sources=(at("F6"),)),
+        RuleGap(point_id="clarify", rule_quote="颜色相近", question="按哪一级色差判断？", sources=(at("G7", "蓝"),)),
+        RuleGap(point_id="review", mode="review", rule_quote="人工核对外观", question="核对外观照片。", sources=(at("G8", "照片"),)),
+        BlockedGap(point_id="blocked", dependency_clause_id="CP:1", dependency_point_id="blank", sources=(at("H9"),)),
+    )
+
+
+def _cited(value):
+    if isinstance(value, Mapping):
+        if {"file_version_id", "locator"} <= value.keys():
+            yield value
+        for item in value.values():
+            yield from _cited(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _cited(item)
+
+
+def test_every_form_of_proof_point_reaches_the_reader_as_one_action_with_its_own_identity():
+    """The proof ends as saved JSON; the action list and the opinion must still know every form it can take (INV-04, INV-05)."""
+    from typing import get_args
+
+    from audit.proofs import Defect, ProofPoint, TargetDefect, TargetExpect
+    from documents.diagnostic_actions import project_diagnostic_actions
+    from product.opinion_sheet import _point_signature
+
+    points = _proof_points()
+    forms = {type(point) for point in points}
+    assert forms == set(get_args(get_args(ProofPoint)[0]))
+    assert {type(point.expect) for point in points if isinstance(point, TargetDefect)} == set(get_args(get_args(TargetExpect)[0]))
+    for form in forms:
+        if "mode" in form.model_fields:
+            assert {point.mode for point in points if isinstance(point, form)} == set(get_args(form.model_fields["mode"].annotation))
+
+    identities = set()
+    for point in points:
+        saved = point.model_dump(mode="json")
+        status = "NG" if isinstance(point, get_args(get_args(Defect)[0])) else "UNABLE"
+        check = {
+            "rule_item": {"id": "CP:2"},
+            "finding": {"status": status, "locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [saved]}}},
+            "evidence": list(_cited(saved)),
+        }
+        (action,) = project_diagnostic_actions(check, visible_file_ids={"target", "other"}, target_file_version_id="target")
+        assert (action["point_id"], action["kind"]) == (point.point_id, point.kind)
+        assert all(action[key].strip() for key in ("problem", "fix", "instruction")) and action["obligation_key"]
+        identity, _batch = _point_signature(action, saved, is_v2=True)
+        assert identity and identity not in identities
+        identities.add(identity)
