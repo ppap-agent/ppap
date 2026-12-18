@@ -359,9 +359,11 @@ jobs:
           PPAP_MODEL_VISION_MODEL: ${{ secrets.PPAP_MODEL_VISION_MODEL }}
           PPAP_CORPUS_REPORT_DIR: ci-report/rules
           PPAP_CORPUS_REPLAY_OUT: ci-report/replay
+        # The longest PDF case reads for about four minutes, and dumping a busy worker's stack can end the worker:
+        # dump only what has stopped for far longer than any case takes.
         run: |
           python3 -m scripts.ci_heartbeat --timeout ${{ matrix.timeout }} -- \
-            uv run --no-sync pytest ${{ matrix.args }} --durations=25 -vv -o faulthandler_timeout=120 --junitxml=ci-report/junit.xml
+            uv run --no-sync pytest ${{ matrix.args }} --durations=25 -vv -o faulthandler_timeout=600 --junitxml=ci-report/junit.xml
       - name: Report oracle coverage and outcomes
         working-directory: ${{ github.workspace }}
         if: ${{ always() && matrix.mode == 'pytest' }}
