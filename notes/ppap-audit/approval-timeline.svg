@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="552" height="308" viewBox="0 0 552 308" lang="zh-CN" role="img" aria-labelledby="name details">
+  <title id="name">评审时，包装方案、条文审核和客户认可分别对应哪个版本？</title>
+  <desc id="details">1 日提交每箱 12 件的 V1，条文审核符合。4 日客户认可 V1。6 日供应商改为每箱 16 件，提交 V2。8 日 V2 也符合条文。11 日评审时，当前方案和审核结论都指向 V2，客户认可记录仍指向 V1。</desc>
+  <style>
+    text { font: 400 22px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-variant-numeric: tabular-nums; text-anchor: middle; fill: #172f48 }
+    .date { font-size: 20px; fill: #415872 }
+    .event { font-size: 21px }
+    .label { font-weight: 650 }
+    .version { font-size: 26px; font-weight: 700 }
+    .sheet { fill: #f6f8fa }
+    .sky { fill: #d9e7fb }
+    .blue { fill: #224f95 }
+    .mint { fill: #d3f1e7 }
+    .teal { fill: #00695f }
+    .focus { fill: #ffeadb }
+    .warm { fill: #a3411a }
+    .axis { fill: none; stroke: #647d96; stroke-width: 1.8 }
+    .guide { fill: none; stroke: #8196ab; stroke-width: 1.6; stroke-dasharray: 4 5 }
+    .rule { fill: none; stroke: #ccd8e2; stroke-width: 1.5 }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #ecf3fa }
+      .date { fill: #bed0e1 }
+      .sheet { fill: #171f2a }
+      .sky { fill: #1e3b5d }
+      .blue { fill: #a9cdff }
+      .mint { fill: #16463f }
+      .teal { fill: #64dfca }
+      .focus { fill: #492c22 }
+      .warm { fill: #ffb393 }
+      .axis { stroke: #91a8bd }
+      .guide { stroke: #72889d }
+      .rule { stroke: #3a4f62 }
+    }
+  </style>
+  <rect width="552" height="308" rx="12" class="sheet"/>
+  <g id="dates">
+    <path d="M124 52H444M124 46v12M220 46v12M284 46v12M348 46v12M444 46v12" class="axis"/>
+    <path d="M124 58V184M220 58V264M284 58V78M348 58V184" class="guide"/>
+    <text x="124" y="33" class="date">1 日</text>
+    <text x="220" y="33" class="date">4 日</text>
+    <text x="284" y="33" class="date">6 日</text>
+    <text x="348" y="33" class="date">8 日</text>
+  </g>
+  <g id="plan" transform="translate(0 104)">
+    <rect x="124" y="-26" width="160" height="52" rx="4" class="sky"/>
+    <rect x="284" y="-26" width="160" height="52" rx="4" class="mint"/>
+    <text x="59" y="8" class="label">包装方案</text>
+    <text x="204" y="8" class="label blue">V1 每箱 12 件</text>
+    <text x="364" y="8" class="label teal">V2 每箱 16 件</text>
+  </g>
+  <g id="audit" transform="translate(0 184)">
+    <text x="59" y="8" class="label">条文审核</text>
+    <circle cx="124" r="7" class="blue"/>
+    <text x="175" y="8" class="event blue">V1 符合</text>
+    <circle cx="348" r="7" class="teal"/>
+    <text x="399" y="8" class="event teal">V2 符合</text>
+  </g>
+  <g id="approval" transform="translate(0 264)">
+    <text x="59" y="8" class="label">客户认可</text>
+    <circle cx="220" r="7" class="blue"/>
+    <text x="271" y="8" class="event blue">认可 V1</text>
+  </g>
+  <g id="review" transform="translate(496 0)">
+    <path d="M-52 52H40M-52 58V290" class="rule"/>
+    <text y="33" class="date label">11 日评审</text>
+    <text y="113" class="version teal">V2</text>
+    <text y="193" class="version teal">V2</text>
+    <rect x="-36" y="240" width="72" height="48" rx="8" class="focus"/>
+    <text y="273" class="version warm">V1</text>
+  </g>
+</svg>

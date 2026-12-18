@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="552" height="368" viewBox="0 0 552 368" lang="zh-CN" role="img" aria-labelledby="name details">
+  <title id="name">同一件样品只能归入一个模穴</title>
+  <desc id="details">只核对每穴至少三件。两个模穴已各确认两件。另有一件时，两种分法都不达标。另有两件且不知是否同穴时，三种分法中只有各三件达标，尚不能判定。</desc>
+  <style>
+    text { font: 400 22px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-variant-numeric: tabular-nums; text-anchor: middle; fill: #172f48 }
+    text[text-anchor="start"] { text-anchor: start }
+    .small { font-size: 20px }
+    .strong { font-weight: 650 }
+    .key { font-size: 24px; font-weight: 650 }
+    .sub { fill: #415872 }
+    .sheet { fill: #f6f8fa }
+    .rule { fill: none; stroke: #ccd8e2; stroke-width: 1.5 }
+    .teal { fill: #00695f }
+    .good { fill: #d3f1e7 }
+    .warm { fill: #a3411a }
+    .blue { fill: #224f95 }
+    .bracket { fill: none; stroke: #647d96; stroke-width: 1.8 }
+    .gap { fill: none; stroke: #a3411a; stroke-width: 2; stroke-dasharray: 4 3 }
+    .mark { fill: none; stroke: #00695f; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round }
+    .missing { fill: none; stroke: #a3411a; stroke-width: 2.6; stroke-linecap: round }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #ecf3fa }
+      .sub { fill: #bed0e1 }
+      .sheet { fill: #171f2a }
+      .rule { fill: none; stroke: #3a4f62; stroke-width: 1.5 }
+      .teal { fill: #64dfca }
+      .good { fill: #16463f }
+      .warm { fill: #ffb393 }
+      .blue { fill: #a9cdff }
+      .bracket { fill: none; stroke: #91a8bd; stroke-width: 1.8 }
+      .gap { fill: none; stroke: #ffb393; stroke-width: 2; stroke-dasharray: 4 3 }
+      .mark { fill: none; stroke: #64dfca; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round }
+      .missing { fill: none; stroke: #ffb393; stroke-width: 2.6; stroke-linecap: round }
+    }
+  </style>
+  <rect x="0" y="0" width="552" height="368" rx="12" class="sheet"/>
+  <g id="headings">
+    <text x="63.5" y="37" class="small strong">来源未定</text>
+    <text x="154.6" y="37" class="small strong">1 号穴</text>
+    <text x="250.6" y="37" class="small strong">2 号穴</text>
+    <text x="350" y="37" class="small strong">同时达标</text>
+    <text x="479.1" y="37" class="small strong">综合判断</text>
+    <path d="M24 58H528" class="rule"/>
+  </g>
+  <g id="unknown-1" transform="translate(0 58)">
+    <g id="pair-3-2" transform="translate(0 25)">
+      <circle cx="132.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="154.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="176.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="228.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="250.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="272.6" cy="0" r="8.2" class="gap"/>
+      <path d="M344 -6l12 12m0 -12l-12 12" class="missing"/>
+    </g>
+    <g id="pair-2-3" transform="translate(0 75)">
+      <circle cx="132.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="154.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="176.6" cy="0" r="8.2" class="gap"/>
+      <circle cx="228.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="250.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="272.6" cy="0" r="8.2" class="teal"/>
+      <path d="M344 -6l12 12m0 -12l-12 12" class="missing"/>
+    </g>
+    <path d="M377 25h10V75h-10M387 50h9" class="bracket"/>
+    <text x="63.5" y="58" class="key">1 件</text>
+    <text x="479.1" y="58" class="strong warm">不满足</text>
+  </g>
+  <g id="unknown-2" transform="translate(0 158)">
+    <path d="M24 0H528" class="rule"/>
+    <g id="pair-4-2" transform="translate(0 25)">
+      <circle cx="121.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="143.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="165.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="187.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="228.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="250.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="272.6" cy="0" r="8.2" class="gap"/>
+      <path d="M344 -6l12 12m0 -12l-12 12" class="missing"/>
+    </g>
+    <g id="pair-3-3" transform="translate(0 75)">
+      <rect x="104.6" y="-21" width="264.4" height="42" rx="7" class="good"/>
+      <circle cx="132.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="154.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="176.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="228.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="250.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="272.6" cy="0" r="8.2" class="teal"/>
+      <path d="M342 0l5 5 11 -12" class="mark"/>
+    </g>
+    <g id="pair-2-4" transform="translate(0 125)">
+      <circle cx="132.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="154.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="176.6" cy="0" r="8.2" class="gap"/>
+      <circle cx="217.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="239.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="261.6" cy="0" r="8.2" class="teal"/>
+      <circle cx="283.6" cy="0" r="8.2" class="teal"/>
+      <path d="M344 -6l12 12m0 -12l-12 12" class="missing"/>
+    </g>
+    <path d="M377 25h10V125h-10M387 75h9" class="bracket"/>
+    <text x="63.5" y="83" class="key">2 件</text>
+    <text x="479.1" y="83" class="strong blue">无法判定</text>
+  </g>
+  <g id="legend" transform="translate(0 308)">
+    <path d="M24 0H528" class="rule"/>
+    <circle cx="111" cy="30" r="8.2" class="teal"/>
+    <text x="131" y="37" class="small sub" text-anchor="start">一件样品</text>
+    <circle cx="266" cy="30" r="8.2" class="gap"/>
+    <text x="286" y="37" class="small sub" text-anchor="start">还差一件才满三件</text>
+  </g>
+</svg>

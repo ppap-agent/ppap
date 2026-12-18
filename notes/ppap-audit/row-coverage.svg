@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="552" height="380" viewBox="0 0 552 380" lang="zh-CN" role="img" aria-labelledby="name details">
+  <title id="name">应查 200 行，实际查完 80 行</title>
+  <desc id="details">漏选时，程序选中的 80 行已全部查完，另有 120 行不在清单上。执行中断时，程序选中了 200 行，还有 120 行没查完。两次对原表的覆盖率都是 40%。</desc>
+  <style>
+    text { font: 400 22px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-variant-numeric: tabular-nums; text-anchor: middle; fill: #172f48 }
+    text[text-anchor="start"] { text-anchor: start }
+    text[text-anchor="end"] { text-anchor: end }
+    .small { font-size: 20px }
+    .strong { font-weight: 650 }
+    .key { font-size: 24px; font-weight: 650 }
+    .sub { fill: #415872 }
+    .sheet { fill: #f6f8fa }
+    .rule { fill: none; stroke: #ccd8e2; stroke-width: 1.5 }
+    .teal { fill: #00695f }
+    .blue { fill: #224f95 }
+    .sky { fill: #d9e7fb }
+    .bar-label { font-weight: 650; fill: #ffffff }
+    .striped { fill: url(#diagonal) }
+    .hatch { stroke: #b5c4d0; stroke-width: 3 }
+    .bracket { fill: none; stroke: #647d96; stroke-width: 1.8 }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #ecf3fa }
+      .sub { fill: #bed0e1 }
+      .sheet { fill: #171f2a }
+      .rule { fill: none; stroke: #3a4f62; stroke-width: 1.5 }
+      .teal { fill: #64dfca }
+      .blue { fill: #a9cdff }
+      .sky { fill: #1e3b5d }
+      .bar-label { font-weight: 650; fill: #0b2929 }
+      .hatch { stroke: #405567; stroke-width: 3 }
+      .bracket { fill: none; stroke: #91a8bd; stroke-width: 1.8 }
+    }
+  </style>
+  <defs>
+    <pattern id="diagonal" width="12" height="12" patternUnits="userSpaceOnUse">
+      <path d="M-3 3L3 -3M0 12L12 0M9 15L15 9" class="hatch"/>
+    </pattern>
+  </defs>
+  <rect x="0" y="0" width="552" height="380" rx="12" class="sheet"/>
+  <g id="required">
+    <path d="M24 38v-9H124M528 38v-9H428" class="bracket"/>
+    <text x="276" y="37" class="strong">应查 200 行，实际覆盖 40%</text>
+  </g>
+  <g id="missed" transform="translate(24 59)">
+    <text x="0" y="22" class="strong" text-anchor="start">空行后漏选</text>
+    <text x="302" y="21" class="small sub" text-anchor="end">选中行完成率</text>
+    <text x="504" y="22" class="key" text-anchor="end">80 / 80 = 100%</text>
+    <rect x="0" y="39" width="504" height="54" rx="5" class="striped"/>
+    <rect x="0" y="39" width="201.6" height="54" rx="5" class="teal"/>
+    <rect x="195.6" y="39" width="6" height="54" class="teal"/>
+    <text x="100.8" y="74" class="bar-label">已查 80 行</text>
+    <rect x="268.8" y="44" width="168" height="44" rx="5" class="sheet"/>
+    <text x="352.8" y="74" class="strong sub">未选中 120 行</text>
+    <path d="M1 100v9H200.6v-9" class="bracket"/>
+    <text x="100.8" y="135" class="sub small">选中 80 行</text>
+  </g>
+  <path d="M24 212H528" class="rule"/>
+  <g id="interrupted" transform="translate(24 229)">
+    <text x="0" y="22" class="strong" text-anchor="start">执行中断</text>
+    <text x="302" y="21" class="small sub" text-anchor="end">选中行完成率</text>
+    <text x="504" y="22" class="key" text-anchor="end">80 / 200 = 40%</text>
+    <rect x="0" y="39" width="504" height="54" rx="5" class="sky"/>
+    <rect x="0" y="39" width="201.6" height="54" rx="5" class="teal"/>
+    <rect x="195.6" y="39" width="6" height="54" class="teal"/>
+    <text x="100.8" y="74" class="bar-label">已查 80 行</text>
+    <text x="352.8" y="74" class="strong blue">选中未查 120 行</text>
+    <path d="M1 100v9H503v-9" class="bracket"/>
+    <text x="252" y="135" class="sub small">选中 200 行</text>
+  </g>
+</svg>

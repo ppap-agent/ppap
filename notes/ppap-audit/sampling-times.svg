@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="552" height="352" viewBox="0 0 552 352" lang="zh-CN" role="img" aria-labelledby="name details">
+  <title id="name">同样两次抽样，换批时间决定抽到哪一批</title>
+  <desc id="details">上午九点开始生产 A 批，换批后生产 B 批，十一点结束。每小时第 45 分钟抽五件。九点半换批，两次都抽到 B 批，A 批未被抽到。十点换批，两批各抽到五件。</desc>
+  <style>
+    text { font: 400 22px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-variant-numeric: tabular-nums; text-anchor: middle; fill: #172f48 }
+    text[text-anchor="start"] { text-anchor: start }
+    text[text-anchor="end"] { text-anchor: end }
+    .small { font-size: 20px }
+    .strong { font-weight: 650 }
+    .sub { fill: #415872 }
+    .sheet { fill: #f6f8fa }
+    .teal { fill: #00695f }
+    .good { fill: #d3f1e7 }
+    .warm { fill: #a3411a }
+    .blue { fill: #224f95 }
+    .sky { fill: #d9e7fb }
+    .boundary { fill: none; stroke: #172f48; stroke-width: 2.5 }
+    .guide { fill: none; stroke: #a3411a; stroke-width: 2; stroke-dasharray: 5 5 }
+    .sample { stroke: #f6f8fa; stroke-width: 3; fill: #a3411a }
+    .bracket { fill: none; stroke: #647d96; stroke-width: 1.8 }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #ecf3fa }
+      .sub { fill: #bed0e1 }
+      .sheet { fill: #171f2a }
+      .teal { fill: #64dfca }
+      .good { fill: #16463f }
+      .warm { fill: #ffb393 }
+      .blue { fill: #a9cdff }
+      .sky { fill: #1e3b5d }
+      .boundary { fill: none; stroke: #ecf3fa; stroke-width: 2.5 }
+      .guide { fill: none; stroke: #ffb393; stroke-width: 2; stroke-dasharray: 5 5 }
+      .sample { stroke: #171f2a; stroke-width: 3; fill: #ffb393 }
+      .bracket { fill: none; stroke: #91a8bd; stroke-width: 1.8 }
+    }
+  </style>
+  <rect x="0" y="0" width="552" height="352" rx="12" class="sheet"/>
+  <g id="questionnaire" transform="translate(0 92)">
+    <rect x="24" y="-33" width="126" height="66" rx="4" class="sky"/>
+    <rect x="150" y="-33" width="378" height="66" rx="4" class="good"/>
+    <text x="87" y="8" class="strong blue">A 批 0 件</text>
+    <text x="339" y="8" class="strong teal">B 批 10 件</text>
+    <path d="M150 33V-50" class="boundary"/>
+    <text x="150" y="-58" class="strong">09:30 换批</text>
+  </g>
+  <g id="comparison" transform="translate(0 260)">
+    <rect x="24" y="-33" width="252" height="66" rx="4" class="sky"/>
+    <rect x="276" y="-33" width="252" height="66" rx="4" class="good"/>
+    <text x="118.5" y="8" class="strong blue">A 批 5 件</text>
+    <text x="370.5" y="8" class="strong teal">B 批 5 件</text>
+    <path d="M276 -33V50" class="boundary"/>
+    <text x="276" y="74" class="strong">10:00 换批</text>
+  </g>
+  <g id="time-scale" transform="translate(0 176)">
+    <path d="M24 0H528M24 -6v12M528 -6v12" class="bracket"/>
+    <text x="17" y="27" class="small sub" text-anchor="start">09:00</text>
+    <text x="535" y="27" class="small sub" text-anchor="end">11:00</text>
+  </g>
+  <g id="sample-45" transform="translate(213 176)">
+    <path d="M0 -84V84" class="guide"/>
+    <circle cx="0" cy="-84" r="9" class="sample"/>
+    <circle cx="0" cy="84" r="9" class="sample"/>
+    <text x="-13" y="-10" class="strong warm" text-anchor="end">09:45</text>
+    <text x="-13" y="27" class="small strong warm" text-anchor="end">抽 5 件</text>
+  </g>
+  <g id="sample-105" transform="translate(465 176)">
+    <path d="M0 -84V84" class="guide"/>
+    <circle cx="0" cy="-84" r="9" class="sample"/>
+    <circle cx="0" cy="84" r="9" class="sample"/>
+    <text x="-13" y="-10" class="strong warm" text-anchor="end">10:45</text>
+    <text x="-13" y="27" class="small strong warm" text-anchor="end">抽 5 件</text>
+  </g>
+</svg>

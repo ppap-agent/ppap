@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="552" height="424" viewBox="0 0 552 424" lang="zh-CN" role="img" aria-labelledby="name details">
+  <title id="name">同一份原报告，两种容易被掩盖的分歧</title>
+  <desc id="details">原报告是四件加两件。系统规则过宽，系统只看总数，工程师没有收到常规复核任务。系统规则过严，供应商按提示补测一件，递交时已是四件加三件。两种情况都会减少独立复核原报告的机会。</desc>
+  <style>
+    text { font: 400 22px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-variant-numeric: tabular-nums; text-anchor: middle; fill: #172f48 }
+    .small { font-size: 20px }
+    .strong { font-weight: 650 }
+    .key { font-size: 24px; font-weight: 650 }
+    .sub { fill: #415872 }
+    .sheet { fill: #f6f8fa }
+    .warm { fill: #a3411a }
+    .edge { fill: none; stroke: #647d96; stroke-width: 2; stroke-linejoin: round }
+    .arrow { fill: #647d96 }
+    .hint { fill: #ffffff; stroke: #ccd8e2; stroke-width: 1.5 }
+    .focus { fill: #ffeadb }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #ecf3fa }
+      .sub { fill: #bed0e1 }
+      .sheet { fill: #171f2a }
+      .warm { fill: #ffb393 }
+      .edge { fill: none; stroke: #91a8bd; stroke-width: 2; stroke-linejoin: round }
+      .arrow { fill: #91a8bd }
+      .hint { fill: #192635; stroke: #3a4f62; stroke-width: 1.5 }
+      .focus { fill: #492c22 }
+    }
+  </style>
+  <rect x="0" y="0" width="552" height="424" rx="12" class="sheet"/>
+  <g id="paths">
+    <path d="M276 59V78M145 95V78H407V95" class="edge"/>
+    <path d="M139 94h12l-6 10Z" class="arrow"/>
+    <path d="M401 94h12l-6 10Z" class="arrow"/>
+    <path d="M145 321V346H407V321M276 346V360" class="edge"/>
+    <path d="M270 358h12l-6 10Z" class="arrow"/>
+  </g>
+  <g id="original">
+    <rect x="24" y="10" width="504" height="51" rx="7" class="hint"/>
+    <text x="276" y="43" class="strong">原报告　1 号穴 4 件，2 号穴 2 件</text>
+  </g>
+  <g id="too-lax" transform="translate(145 103)">
+    <rect x="-121" y="0" width="242" height="218" rx="8" class="hint"/>
+    <text x="0" y="35" class="key warm">系统规则过宽</text>
+    <text x="0" y="73" class="small">客户要求每穴 ≥ 3 件</text>
+    <text x="0" y="102" class="small">系统只查总数 ≥ 6 件</text>
+    <path d="M0 115V135" class="edge"/>
+    <path d="M-6 132h12l-6 10Z" class="arrow"/>
+    <text x="0" y="169" class="small sub">自动完成常规评审</text>
+    <text x="0" y="200" class="strong">不派常规复核任务</text>
+  </g>
+  <g id="too-strict" transform="translate(407 103)">
+    <rect x="-121" y="0" width="242" height="218" rx="8" class="hint"/>
+    <text x="0" y="35" class="key warm">系统规则过严</text>
+    <text x="0" y="73" class="small">客户只要求总数 ≥ 6 件</text>
+    <text x="0" y="102" class="small">系统要求每穴 ≥ 3 件</text>
+    <path d="M0 115V135" class="edge"/>
+    <path d="M-6 132h12l-6 10Z" class="arrow"/>
+    <text x="0" y="169" class="small sub">供应商按提示补测</text>
+    <text x="0" y="200" class="strong">递交时已是 4 + 3</text>
+  </g>
+  <g id="selection-effect">
+    <rect x="24" y="367" width="504" height="48" rx="6" class="focus"/>
+    <text x="276" y="399" class="strong warm">两种分歧都更难被发现</text>
+  </g>
+</svg>

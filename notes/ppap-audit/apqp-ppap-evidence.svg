@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="552" height="678" viewBox="0 0 552 678" lang="zh-CN" role="img" aria-labelledby="name details">
+  <title id="name">从销轴的配合要求到生产件批准</title>
+  <desc id="details">新零件的示例。APQP 阶段可以交叠。策划时识别配合要求，产品设计时规定孔径，用 D1 批样件验证设计。过程设计时分析铰孔风险并选定量具。产品与过程确认时，从按量产条件生产的 T1 批取样。供应商核对历次记录，按客户要求提交或留存证据，签署零件提交保证书，由客户评审决定。量产反馈还会促使团队复查控制方法。</desc>
+  <style>
+    text { font: 400 22px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-variant-numeric: tabular-nums; fill: #172f48 }
+    .title { font-size: 26px; font-weight: 680 }
+    .major { font-weight: 650 }
+    .minor { font-size: 20px; fill: #415872 }
+    .number { text-anchor: middle; font-weight: 650; fill: #224f95 }
+    .sheet { fill: #f6f8fa }
+    .node { fill: #d9e7fb }
+    .band { fill: #d3f1e7 }
+    .teal { fill: #00695f; font-weight: 650 }
+    .blue { fill: #224f95; font-weight: 650 }
+    .line { fill: none; stroke: #8faac7; stroke-width: 2 }
+    .rule { stroke: #ccd8e2; stroke-width: 1.4 }
+    .join { fill: none; stroke: #00756a; stroke-width: 2.5; stroke-linejoin: round }
+    .tip { fill: #00756a }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #ecf3fa }
+      .sheet { fill: #171f2a }
+      .minor { fill: #bed0e1 }
+      .number,.blue { fill: #a9cdff }
+      .node { fill: #1e3b5d }
+      .band { fill: #16463f }
+      .teal { fill: #64dfca }
+      .line { stroke: #718ba9 }
+      .rule { stroke: #3a4f62 }
+      .join { stroke: #64dfca }
+      .tip { fill: #64dfca }
+    }
+  </style>
+  <rect class="sheet" width="552" height="678" rx="12"/>
+  <g id="example">
+    <text class="title" x="20" y="39">从销轴的配合要求到生产件批准</text>
+    <text class="minor" x="20" y="72">以新零件首次提交为例。APQP 各阶段可以交叠。</text>
+  </g>
+  <g id="phase-order">
+    <path d="M34 132V622" class="line"/>
+    <path d="M20 90H532M63 174H502M63 258H502M63 342H502" class="rule"/>
+  </g>
+  <g id="evidence-selection">
+    <path class="join" d="M504 132H526V419Q526 432 513 432H466V446M504 216H526M504 300H526M504 384H526"/>
+    <path class="tip" d="M459 444h14l-7 11Z"/>
+  </g>
+  <g id="planning" transform="translate(0 132)">
+    <circle class="node" cx="34" r="18"/>
+    <text class="number" x="34" y="8">1</text>
+    <text class="major" x="63" y="8">项目策划</text>
+    <text x="171" y="-7">销轴要能装入，间隙不能过大</text>
+    <text class="minor" x="171" y="24">客户要求、初步特殊特性清单</text>
+  </g>
+  <g id="product-design" transform="translate(0 216)">
+    <circle class="node" cx="34" r="18"/>
+    <text class="number" x="34" y="8">2</text>
+    <text class="major" x="63" y="8">产品设计</text>
+    <text x="171" y="-7">B 版图纸规定孔径 10 ± 0.05 mm</text>
+    <text class="minor" x="171" y="24"><tspan class="blue">D1 批</tspan>样件的设计验证记录</text>
+  </g>
+  <g id="process-design" transform="translate(0 300)">
+    <circle class="node" cx="34" r="18"/>
+    <text class="number" x="34" y="8">3</text>
+    <text class="major" x="63" y="8">过程设计</text>
+    <text x="171" y="-7">考虑铰刀磨损，选定量具 G2</text>
+    <text class="minor" x="171" y="24">流程图、风险分析、试生产控制计划</text>
+  </g>
+  <g id="validation" transform="translate(0 384)">
+    <circle class="node" cx="34" r="18"/>
+    <text class="number" x="34" y="8">4</text>
+    <text class="major" x="63" y="-7">产品与</text>
+    <text class="major" x="63" y="24">过程确认</text>
+    <text x="171" y="-7">按量产条件试生产，从 <tspan class="teal">T1 批</tspan>取样</text>
+    <text class="minor" x="171" y="24">测量系统分析、尺寸及过程能力报告</text>
+  </g>
+  <g id="ppap" transform="translate(62 455)">
+    <rect class="band" width="470" height="114" rx="10"/>
+    <text class="teal" x="16" y="32">PPAP 提交与客户评审</text>
+    <text x="16" y="65">供应商签署 PSW，按要求提交或留存证据。</text>
+    <text x="16" y="97">客户核实这些证据，决定是否批准。</text>
+  </g>
+  <g id="feedback" transform="translate(0 622)">
+    <circle class="node" cx="34" r="18"/>
+    <text class="number" x="34" y="8">5</text>
+    <text class="major" x="63" y="-7">反馈评价</text>
+    <text class="major" x="63" y="24">与纠正</text>
+    <text x="171" y="-7">量产中发现孔径逐渐偏小</text>
+    <text class="minor" x="171" y="24">回查测量记录、刀具寿命和控制方法</text>
+  </g>
+</svg>
