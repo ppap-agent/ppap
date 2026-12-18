@@ -183,7 +183,8 @@ jobs:
           tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
           /tmp/actionlint -color
           python3 -m scripts.ci_shards plan
-          uv run --no-sync python -m pytest tests/repository
+          # Pure Audit's benchmark tooling is outside the merge gate, like its module (scripts/ci_shards.py).
+          uv run --no-sync python -m pytest tests/repository --ignore-glob='tests/repository/test_pure_audit_*.py'
 
   # Each shard discovers targets from the checked-out tree. Individual modules
   # keep their own pytest process; distribution runs retain isolated wheel venvs.

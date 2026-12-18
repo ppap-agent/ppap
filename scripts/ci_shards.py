@@ -26,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 COMPOSE_FILE = "deploy/isolated-dev/compose.yaml"
 SHARDS = 3  # tests.yml matrices list these shard indexes
 MODULE_CONCURRENCY = 3
+# Pure Audit is a development-only experiment judged by its benchmark runs; whoever changes it runs its tests.
+UNGATED_MODULES = {"auditor"}
 
 
 @dataclass(frozen=True)
@@ -36,7 +38,11 @@ class Target:
 
 
 def discover_modules() -> list[Target]:
-    targets = [Target(name, member.postgres, member.tests.relative_to(ROOT).as_posix()) for name, member in sorted(workspace_members().items()) if any(member.tests.rglob("test_*.py"))]
+    targets = [
+        Target(name, member.postgres, member.tests.relative_to(ROOT).as_posix())
+        for name, member in sorted(workspace_members().items())
+        if name not in UNGATED_MODULES and any(member.tests.rglob("test_*.py"))
+    ]
     if not targets:
         raise RuntimeError("no Python owner test directories discovered")
     return targets

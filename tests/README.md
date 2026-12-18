@@ -52,7 +52,7 @@ CI 执行范围由 [Tests workflow](../.github/workflows/tests.yml) 按上述归
 
 ## Repository and Python modules
 
-Repository contract、Distribution closure 与 Python modules 的命令分别以 [Tests workflow](../.github/workflows/tests.yml) 的 `repository`、`distribution_closure`、`python_modules` job 为准；模块分组由 `python3 -m scripts.ci_shards plan` 发现，不在这里另列。
+Repository contract、Distribution closure 与 Python modules 的命令分别以 [Tests workflow](../.github/workflows/tests.yml) 的 `repository`、`distribution_closure`、`python_modules` job 为准；模块分组由 `python3 -m scripts.ci_shards plan` 发现，不在这里另列。Pure Audit（`packages/auditor` 及 `tests/repository/test_pure_audit_*.py`）不在合并门禁内：它仅供开发，效果按基准运行评判，改动它的人在本地运行其测试。
 
 API and Worker each need the real isolated-dev PostgreSQL fixture, in separate processes:
 

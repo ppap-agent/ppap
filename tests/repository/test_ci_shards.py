@@ -31,6 +31,7 @@ def test_python_discovery_keeps_dev_only_owner_and_service_postgres():
     assert targets["corpus-contracts"].tests == "tests/corpus/contracts/tests"
     assert targets["api"].postgres and targets["worker"].postgres
     assert all(target.tests for target in targets.values())
+    assert "auditor" not in targets
 
 
 def test_distribution_discovery_keeps_separate_clean_wheel_contract():
