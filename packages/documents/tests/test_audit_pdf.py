@@ -685,6 +685,17 @@ def test_long_action_list_shares_one_location_but_keeps_every_step_and_its_basis
     assert "第四章第1项" in appendix and fields[-2] not in appendix
 
 
+def test_consecutive_multi_page_groups_keep_every_action_inside_the_printable_area():
+    groups = [[f"组{i}项目{n:02d}校对" for n in range(1, 37)] for i in range(1, 9)]
+    blocks = [f"<h3>整改要点 {i}</h3>" + "".join(f"<p>{name}{'检查量具测量系统相关参数' * 5}</p>" for name in names) for i, names in enumerate(groups, 1)]
+    pdf = report_layout.render_report(cover="<p>测试</p>", chapters=[report_layout.Chapter("一、整改", blocks)], name="演示单", kind="报告", date="2026-01-01")
+    with pymupdf.open(stream=pdf, filetype="pdf") as document:
+        bodies = [page.get_text(clip=report_layout.BODY).strip() for page in document]
+    visible = "".join("".join(bodies).split())
+    assert re.findall(r"组\d+项目\d+校对", visible) == [name for group in groups for name in group]
+    assert all(bodies)
+
+
 def test_an_undecided_clause_is_counted_beside_the_rating_and_never_as_a_problem():
     source = _graded_source([("C", None)])
     undecided = deepcopy(source["audit"]["checks"][0])

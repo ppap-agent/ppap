@@ -314,8 +314,9 @@ class _Pages:
             self.new_page()
 
     def block(self, html: str) -> None:
-        """Keep a block on one page when it fits on a page at all."""
-        if self.y > BODY.y0 and not self._fits(html, self._remaining()) and self._fits(html, BODY):
+        # MuPDF can draw the start of a multi-page story outside the page when it
+        # starts in a short remainder. Use a full body rectangle for every split.
+        if self.y > BODY.y0 and not self._fits(html, self._remaining()):
             self.new_page()
         self.flow(html)
 
