@@ -17,9 +17,12 @@ from documents.original import Original
 from openpyxl import Workbook
 
 
-def save_flow(path, operation=10):
+def save_flow(path, operation=10, *, heading=False):
     workbook = Workbook()
     workbook.active.title = "过程流程图"
+    if heading:
+        # A PDF's table is the one whose printed heading names it, never the tab a conversion gave it.
+        workbook.active.append(["过程流程图"])
     workbook.active.append(["工序号", "工序名称"])
     workbook.active.append([operation, "切割"])
     workbook.active["Z1"] = "零件号"
@@ -75,7 +78,8 @@ def test_two_level_characteristic_headers_preserve_only_data_and_original_row_nu
 
 @pytest.mark.parametrize(
     ("conversion_state", "operation", "expected"),
-    [("valid", 10, "PASS"), ("valid", 99, "NG"), ("rejected", 10, "ERR"), ("corrupt", 10, "ERR"), ("raised", 10, "ERR"), ("missing-columns", 10, "NG")],
+    # A converted PDF that shows no such table does not prove the original has none.
+    [("valid", 10, "PASS"), ("valid", 99, "NG"), ("rejected", 10, "ERR"), ("corrupt", 10, "ERR"), ("raised", 10, "ERR"), ("missing-columns", 10, "UNABLE")],
     ids=["matching-process", "different-process", "conversion-rejected", "corrupt-workbook", "converter-exception", "readable-missing-columns"],
 )
 def test_actual_pdf_reference_rows_are_compared_and_all_conversion_files_cleaned(tmp_path, monkeypatch, run_checks, native_table_pdf, conversion_state, operation, expected):
@@ -90,7 +94,7 @@ def test_actual_pdf_reference_rows_are_compared_and_all_conversion_files_cleaned
     workbook.close()
     source = tmp_path / "flow.pdf"
     header = ["工序号", "工序名称", *([None] * 23), "零件号", "P001"]
-    regions = native_table_pdf(source, [header, [operation, "切割"]])
+    regions = native_table_pdf(source, [["过程流程图"], header, [operation, "切割"]])
     original_bytes = source.read_bytes()
     flow = AuditInput(audit_id="flow", file_url=str(source))
     group = GroupContextInput(task_group_id="submitted-group", by_doc_type={"过程流程图": [flow]}, by_audit_id={"flow": flow})
@@ -114,7 +118,7 @@ def test_actual_pdf_reference_rows_are_compared_and_all_conversion_files_cleaned
             workbook.save(converted)
             workbook.close()
         else:
-            save_flow(converted, operation)
+            save_flow(converted, operation, heading=True)
         auxiliary = converted.with_suffix(".html")
         auxiliary.write_text("conversion diagnostic", encoding="utf-8")
         converted_paths.extend([converted, auxiliary])
@@ -142,11 +146,11 @@ def test_actual_pdf_reference_rows_are_compared_and_all_conversion_files_cleaned
     if operation == 99:
         assert all(detail in comparison.suggestions for detail in ("99", "切割", "控制计划"))
         assert comparison.evidence is not None
-        assert any(item.file_version_id == flow.audit_id and item.locator == PdfCell(page=1, row=2, column=1) and item.excerpt == "99" for item in comparison.evidence.sources)
+        assert any(item.file_version_id == flow.audit_id and item.locator == PdfCell(page=1, row=3, column=1) and item.excerpt == "99" for item in comparison.evidence.sources)
     elif expected == "ERR":
         assert "本轮冻结关联资料无法读取，不能完成本项核对。" in comparison.suggestions
     elif conversion_state == "missing-columns":
-        assert "过程流程图无法识别必要列结构" in comparison.suggestions
+        assert {source.file_version_id for point in comparison.proof.proof_points() for source in point.sources} == {flow.audit_id}
     assert all(str(source) not in row.suggestions and "private-converter-token" not in row.suggestions for row in results)
     assert seen_sources and set(seen_sources) == {str(source)}
     assert all(not path.exists() for path in converted_paths)
@@ -264,7 +268,8 @@ def test_reference_read_failures_are_preserved_across_direct_loader_consumers(
     results = run_checks(AuditInput(audit_id="target", file_url=str(target)), rules, group, leaf=leaf)
 
     assert len(results) == rule_count
-    expected = "NG" if conversion_state in {"missing-columns", "not-provided"} else "ERR"
+    # Not handed in is a defect; a PDF whose conversion shows no such table leaves its original unread.
+    expected = {"not-provided": "NG", "missing-columns": "UNABLE"}.get(conversion_state, "ERR")
     by_clause = {row.clause_id: row for row in results}
     for clause_id in affected_rules:
         assert by_clause[clause_id].status == expected

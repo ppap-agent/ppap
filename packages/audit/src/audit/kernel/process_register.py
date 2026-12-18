@@ -500,7 +500,11 @@ def require_cross_rows(proof: Proof, table: Rows, name: str, carrier: CarrierWor
         if table.unread:
             proof.gap(f"{name}有无法读取的比对单元格", *table.unread)
         return True
-    proof.miss(f"{name}无法识别必要列结构或明细行", *(table.sources or (file_source(carrier),)))
+    if carrier.source_format == "pdf":
+        # As for a table not found: a conversion that shows no such rows does not prove the original has none.
+        proof.missing_sheet(carrier, "", *table.sources)
+    else:
+        proof.miss(f"{name}无法识别必要列结构或明细行", *(table.sources or (file_source(carrier),)))
     return False
 
 

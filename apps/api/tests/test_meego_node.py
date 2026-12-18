@@ -72,7 +72,8 @@ def test_same_named_node_attachments_match_the_opinion_even_after_reordering(aut
         first, second = [entry["display_name"] for entry in entries]
         assert first != second and all(entry["name"] == name for entry in entries)
         assert entries[0]["result"]["ng"] == 1 and entries[0]["report_state"] == "failed"
-        assert "result" not in entries[1] and entries[1]["report_state"] == "unavailable"
+        # The copy is not part of the round: it carries no result and no report of its own.
+        assert entries[1]["in_round"] is False and not {"result", "report_id", "report_state"} & entries[1].keys()
         assert {group["file"] for group in space.items()["groups"] if group["kind"] == "file"} == {first}
         files.reverse()
         assert space.summary()["materials"]["entries"] == entries[::-1]
@@ -413,7 +414,8 @@ def test_enterprise_points_require_balance_for_the_whole_package_and_recheck_aft
             assert all(text in blocked["reason"] for text in ("1,000", "不足", "未扣点", "重新提交"))
             assert blocked["required_points"] == 1000 and "还差" not in blocked["reason"]
             space.host.hidden[space.supplier_key] = {"field_files"}
-            assert "required_points" not in space.summary()["submission"]
+            # Someone who cannot see the attachments learns nothing about what they would cost.
+            assert "required_points" not in (space.summary()["submission"] or {})
             space.host.hidden.clear()
             administrative = space.summary(who=space.admin_key, headers=space.admin)["submission"]
             assert f"还差 {1000 - balance:,} 点" in administrative["reason"]
