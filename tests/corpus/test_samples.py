@@ -1,6 +1,6 @@
 """UAES 样本按零件目录整批运行（含缺陷样本），产出预检与审核结果。
 
-这里只确认整批跑通；与修订基准的差异用 ``corpus_contracts.candidate_run --benchmark`` 和 ``benchmark_diff`` 分析。
+这里只确认整批跑通；与联电 HEAD 基准的差异用 ``corpus_contracts.candidate_run --benchmark`` 和 ``benchmark_diff`` 分析。
 """
 
 from pathlib import Path

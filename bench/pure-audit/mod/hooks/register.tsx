@@ -17,14 +17,14 @@ const initial: View = {
   confirming: false,
 }
 const view = atom({ plugin: 'pure-audit', key: 'view' } as const, initial, {
-  shape: 'view-3',
+  shape: 'view-4',
 })
 
 const STATE: Record<Status['state'], string> = {
   absent: '还没有开始',
   running: '正在审',
   winding_down: '收尾中',
-  ended: '正在整理结果',
+  ended: '已停止',
   paused: '已暂停',
   finished: '已跑完',
 }
@@ -285,7 +285,7 @@ function isLive(state: Status['state']): boolean {
 
 /** The runs in flight, the newest begun first. */
 function inFlight(list: Runs): RunRow[] {
-  return list.runs.filter(r => isLive(r.state) || r.state === 'ended').sort((a, b) => b.begun - a.begun)
+  return list.runs.filter(r => isLive(r.state)).sort((a, b) => b.begun - a.begun)
 }
 
 /** What the panel shows when nobody picked: the newest run in flight, else the run touched last. */
@@ -298,22 +298,9 @@ function shown(list: Runs, focus: string): RunRow | undefined {
   return (focus !== '' ? list.runs.find(r => r.name === focus) : undefined) ?? automatic(list)
 }
 
-/** A new full run is worth offering when none audits the newest revision by the mainline as it stands. */
+/** Only a full UAES run on the current rules and benchmark covers HEAD. */
 function offered(list: Runs): Runs['new'] {
-  const fresh = list.new
-  if (fresh === null) return null
-  return list.runs.some(r => r.full && !r.outdated && r.revision === fresh.revision) ? null : fresh
-}
-
-/** The next free name for a run of a revision: m6, m6-2, m6-3… */
-function nextName(list: Runs, revision: string): string {
-  let last = 0
-  for (const r of list.runs) {
-    if (r.name === revision) last = Math.max(last, 1)
-    const tail = r.name.startsWith(`${revision}-`) ? r.name.slice(revision.length + 1) : ''
-    if (/^\d+$/.test(tail)) last = Math.max(last, Number(tail))
-  }
-  return last === 0 ? revision : `${revision}-${last + 1}`
+  return list.runs.some(r => r.uaes && r.full && !r.outdated) ? null : list.new
 }
 
 // One refresh at a time: the timer does not pile calls up behind a slow one.
@@ -324,8 +311,7 @@ async function refresh($: Engine) {
   refreshing = true
   try {
     let list = await query<Runs>($, ['runs'])
-    // A container that ended on its own (through, or wound down): keep its log
-    // and write the report, once, whoever is watching.
+    // The host collects logs, removes each exited container and decides whether it can score the run.
     const ended = list.runs.filter(r => r.state === 'ended')
     for (const r of ended) await bench($, ['finish', r.name], 300_000)
     if (ended.length > 0) list = await query<Runs>($, ['runs'])
@@ -470,7 +456,6 @@ export const register: Register = on => {
       const live = isLive(now.state)
       const guess = estimate(now)
       const tone = idle ? TONE[now.state] : 'warning'
-      // A run begun by another wording of the clauses cannot be taken up again (eval.py refuses).
       const stale = row.outdated
 
       const forecast =
@@ -494,11 +479,13 @@ export const register: Register = on => {
 
       const hint: Record<Status['state'], string> = {
         absent: '',
-        running: `「审完手上的再停」不浪费已花的费用，最长约等 10 分钟。「立即停止」会让正在审的最多 ${workers} 条下次重审。`,
+        running: stale
+          ? '停止后不能续跑。立即停止会中断正在审的条款。'
+          : `「审完手上的再停」不浪费已花的费用，最长约等 10 分钟。「立即停止」会让正在审的最多 ${workers} 条下次重审。`,
         winding_down: '正在审的条款审完后自动停下。等不及可以立即停止。',
-        ended: '正在收日志、出汇总。',
+        ended: stale ? '保留已有结果，不按当前基准重新计分。' : '正在收日志、出汇总。',
         paused: stale
-          ? '规则主线在这一轮开跑后改过，这一轮不能接着跑：前后会是两套条文审出来的。'
+          ? '这一轮不能接着跑。请按当前规则和基准开始新一轮。'
           : `继续后只审还没有结论的 ${left} 条，已有结论的不重审。`,
         finished: '',
       }
@@ -644,9 +631,9 @@ export const register: Register = on => {
             </Box>
           </Box>
 
-          {stale && (live || now.state === 'finished') && (
+          {stale && (
             <Text size="caption" color="warning">
-              {live ? '规则主线在这一轮开跑后改过：这一轮的结论按的是旧规则。' : '这一轮按的是旧版规则主线。'}
+              这一轮使用的规则或基准与当前 HEAD 不同。
             </Text>
           )}
 
@@ -824,13 +811,15 @@ export const register: Register = on => {
 
     const start = () => {
       if (offer === null) return
-      const concurrency = list.runs.find(r => r.full)?.concurrency ?? 8
-      const name = nextName(list, offer.revision)
+      const concurrency = list.runs.find(r => r.uaes && r.full)?.concurrency ?? 8
+      const names = new Set(list.runs.map(r => r.name))
+      let next = 1
+      while (names.has(`uaes-${next}`)) next++
       void update($, view, old => ({ ...old, confirming: false, focus: '' })).then(() =>
         command(
           $,
           '正在准备并启动…',
-          ['run', '--revision', offer.revision, '--all', '--name', name, '--concurrency', String(concurrency), '--build', '--detach'],
+          ['run', '--all', '--name', `uaes-${next}`, '--concurrency', String(concurrency), '--build', '--detach'],
           600_000,
         ),
       )
@@ -839,14 +828,10 @@ export const register: Register = on => {
     const proposal = offer !== null && (
       <Box flexDirection="column" gap="sm" padding="md" borderStyle="round" borderDimColor>
         <Text weight="semibold">
-          {list.runs.length === 0
-            ? '还没有评测'
-            : list.runs.some(r => r.full && r.revision === offer.revision)
-              ? '规则主线在上次评测之后改过'
-              : `基准 ${offer.revision} 还没评测过`}
+          {list.runs.length === 0 ? '还没有评测' : '当前 HEAD 还没有全量评测'}
         </Text>
         <Text size="caption" dimColor>
-          审规则主线 · 基准 {offer.revision} 共 {offer.total} 条 ·{' '}
+          审规则主线 · UAES 基准 HEAD 共 {offer.total} 条 ·{' '}
           {offer.seconds !== null ? `约 ${clock(offer.seconds)}` : '约 5 到 10 小时'}
           {flight.length > 0 ? ` · 已有 ${flight.length} 轮在跑，同时开始会互相拖慢` : ''}
         </Text>

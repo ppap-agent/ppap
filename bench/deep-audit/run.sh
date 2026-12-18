@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# Run deep mode with the installed UAES checkers over a chosen benchmark in the deep image built from HEAD.
+# Run deep mode with the installed UAES checkers over the HEAD benchmark in the deep image built from HEAD.
 #
-#   bench/deep-audit/run.sh --revision m6 [--name NAME] [--jobs N] [--effort low|medium|high|xhigh] [--concurrency N] [--limits deep] [-- --batch NAME ...]
-#
-# --revision selects the benchmark. The image supplies the rules and checkers.
+#   bench/deep-audit/run.sh [--name NAME] [--jobs N] [--effort low|medium|high|xhigh] [--concurrency N] [--limits deep] [-- --batch NAME ...]
 #
 # Deep limits come from deploy/tke/current.yaml. Model settings come from the environment
 # or the repository-root .env. The models are the configured ones; only the
@@ -19,7 +17,6 @@ JOBS=3
 EFFORT=""
 CONCURRENCY=""
 LIMITS=""
-REVISION=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --name) NAME=$2; shift 2 ;;
@@ -27,12 +24,10 @@ while [[ $# -gt 0 ]]; do
     --effort) EFFORT=$2; shift 2 ;;
     --concurrency) CONCURRENCY=$2; shift 2 ;;
     --limits) LIMITS=$2; shift 2 ;;
-    --revision) REVISION=$2; shift 2 ;;
     --) shift; break ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
-[[ "$REVISION" =~ ^m[0-9]+$ ]] || { echo "--revision is required, e.g. --revision m4" >&2; exit 2; }
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "--jobs must be a positive integer" >&2; exit 2; }
 [[ -z "$EFFORT" || "$EFFORT" =~ ^(low|medium|high|xhigh)$ ]] || { echo "--effort must be low, medium, high or xhigh" >&2; exit 2; }
 [[ -z "$CONCURRENCY" || "$CONCURRENCY" =~ ^[1-8]$ ]] || { echo "--concurrency must be 1 to 8" >&2; exit 2; }
@@ -45,8 +40,14 @@ if [[ -n "$(git status --porcelain --untracked-files=no -- packages apps/api app
   echo "commit or stash changes the deep image or the benchmark reads first" >&2
   exit 2
 fi
-# Fails when the revision has no benchmark; never falls back to another revision.
-[[ -f "assets/uaes/benchmarks/$REVISION/expected-rows.jsonl" ]] || { echo "基准 $REVISION 缺少预期行清单" >&2; exit 2; }
+SHA=$(git rev-parse HEAD)
+BENCHMARK=assets/uaes/benchmarks/HEAD
+for file in batches file-inventory expected-rows reference-judgments; do
+  git cat-file -e "$SHA:$BENCHMARK/$file.jsonl" || { echo "HEAD 基准缺少 $file.jsonl" >&2; exit 2; }
+done
+NAME=${NAME:-$(date +%Y%m%d-%H%M%S)-${SHA:0:8}}
+OUT="$ROOT/bench/deep-audit/runs/$NAME"
+[[ ! -e "$OUT" ]] || { echo "结果目录已存在，请更换 --name" >&2; exit 2; }
 ENV_FILE=$(mktemp)
 trap 'rm -f "$ENV_FILE"' EXIT
 uv run --no-sync python - "$EFFORT" "$CONCURRENCY" >"$ENV_FILE" <<'PY'
@@ -75,16 +76,14 @@ for key, value in env.items():
         sys.exit(f"Expected a single line for {key}")
     print(f"{key}={value}")
 PY
-SHA=$(git rev-parse HEAD)
 echo "PPAP_BUILD_SHA=$SHA" >>"$ENV_FILE"
 IMAGE="ppap-deep:${SHA}"
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   PPAP_BUILD_SHA="$SHA" docker buildx bake --load deep
 fi
 
-NAME=${NAME:-$(date +%Y%m%d-%H%M)-${SHA:0:8}}
-OUT="$ROOT/bench/deep-audit/runs/$NAME"
-mkdir -p "$OUT"
+mkdir -p "$ROOT/bench/deep-audit/runs"
+mkdir "$OUT"
 chmod 0777 "$OUT"
 
 # The deep container's limits as deployed, e.g. "--cpus 1 --memory 2g".
@@ -106,16 +105,21 @@ REVIEW_MODEL=$(grep '^PPAP_MODEL_CODING_MODEL=' "$ENV_FILE" | cut -d= -f2-)
 REVIEW_EFFORT=$(grep '^PPAP_MODEL_CODING_REASONING_EFFORT=' "$ENV_FILE" | cut -d= -f2-)
 
 cat >"$OUT/meta.json" <<EOF
-{"name": "$NAME", "revision": "$REVISION", "commit": "$SHA", "image": "$IMAGE", "jobs": $JOBS, "review_model": "$REVIEW_MODEL", "review_effort": "$REVIEW_EFFORT", "review_seconds": "$(grep '^PPAP_DEEP_REVIEW_SECONDS=' "$ENV_FILE" | cut -d= -f2-)", "review_concurrency": "$(grep '^PPAP_DEEP_REVIEW_CONCURRENCY=' "$ENV_FILE" | cut -d= -f2-)", "limits": "${LIMIT_ARGS[*]:-none}", "options": "$*", "started": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
+{"name": "$NAME", "benchmark": "HEAD", "commit": "$SHA", "image": "$IMAGE", "jobs": $JOBS, "review_model": "$REVIEW_MODEL", "review_effort": "$REVIEW_EFFORT", "review_seconds": "$(grep '^PPAP_DEEP_REVIEW_SECONDS=' "$ENV_FILE" | cut -d= -f2-)", "review_concurrency": "$(grep '^PPAP_DEEP_REVIEW_CONCURRENCY=' "$ENV_FILE" | cut -d= -f2-)", "limits": "${LIMIT_ARGS[*]:-none}", "options": "$*", "started": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
 EOF
 
+# Keep the expected rows and reference judgments on the host.
+inputs=()
+for path in bench/deep-audit/deep_eval.py tests/corpus/contracts/src assets/corpus/replay assets/uaes/samples "$BENCHMARK/batches.jsonl" "$BENCHMARK/file-inventory.jsonl"; do
+  inputs+=(-v "$ROOT/$path:/repo/$path:ro")
+done
 pids=()
 for ((shard = 0; shard < JOBS; shard++)); do
   docker run --init --rm --name "ppap-bench-$$-$shard" ${LIMIT_ARGS[@]+"${LIMIT_ARGS[@]}"} --user 0:0 --env-file "$ENV_FILE" \
     -e PYTHONPATH=/repo/tests/corpus/contracts/src \
-    -v "$ROOT:/repo:ro" -v "$OUT:/out" -w /repo \
+    "${inputs[@]}" -v "$OUT:/out" -w /repo \
     --entrypoint /app/.venv/bin/python "$IMAGE" \
-    /repo/bench/deep-audit/deep_eval.py run --revision "$REVISION" --out "/out/shard-$shard" --shard "$shard/$JOBS" "$@" \
+    /repo/bench/deep-audit/deep_eval.py run --out "/out/shard-$shard" --shard "$shard/$JOBS" "$@" \
     >"$OUT/shard-$shard.log" 2>&1 &
   pids+=($!)
 done

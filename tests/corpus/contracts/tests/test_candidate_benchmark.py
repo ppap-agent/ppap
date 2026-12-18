@@ -8,12 +8,11 @@ from pathlib import Path
 
 import pytest
 from corpus_contracts import candidate_run, uaes_samples
-from corpus_contracts.benchmark_diff import BLOCKED, INCOMPLETE, NO_TARGET, READY, batch_recognition, category, compare, main
+from corpus_contracts.benchmark_diff import BLOCKED, INCOMPLETE, NO_TARGET, READY, UAES_BENCHMARK, batch_recognition, category, compare, main
 from corpus_contracts.candidate_run import benchmark_batches
 from corpus_contracts.uaes_samples import Batch
 
 ROOT = Path(__file__).resolve().parents[4]
-BENCHMARK = ROOT / "assets/uaes/benchmarks/m4"
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -47,9 +46,9 @@ def test_trial_uses_the_validated_source_and_restores_installed_checkers(tmp_pat
 
 
 def test_benchmark_batches_submit_every_file_by_its_submission_role_under_an_opaque_name():
-    inventory = [json.loads(line) for line in (BENCHMARK / "file-inventory.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
-    runs = benchmark_batches(BENCHMARK)
-    assert [name for name, _ in runs] == [json.loads(line)["batch"] for line in (BENCHMARK / "batches.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    inventory = [json.loads(line) for line in (UAES_BENCHMARK / "file-inventory.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    runs = benchmark_batches(UAES_BENCHMARK)
+    assert [name for name, _ in runs] == [json.loads(line)["batch"] for line in (UAES_BENCHMARK / "batches.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     for name, batch in runs:
         rows = [row for row in inventory if row["batch"] == name]
         # Every submitted file reports, a defect batch's carried-over files included; nothing is carried silently.
@@ -71,7 +70,9 @@ def test_a_row_without_a_conclusion_is_kept_and_differences_are_named():
     assert category("ERR", "PASS") == "技术错误"
 
 
-def test_cli_compares_selected_rows_even_when_their_batch_has_no_output(tmp_path: Path):
+def test_cli_compares_selected_rows_even_when_their_batch_has_no_output(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("corpus_contracts.benchmark_diff.UAES_BENCHMARK", tmp_path)
+
     def write_jsonl(filename, rows):
         path = tmp_path / filename
         path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
@@ -98,7 +99,7 @@ def test_cli_compares_selected_rows_even_when_their_batch_has_no_output(tmp_path
         ("default", [], {a: "一致", c: "没有输出"}),
     ]:
         out = tmp_path / name
-        assert main([str(tmp_path), str(run), *options, "--out", str(out)]) == 0
+        assert main([str(run), *options, "--out", str(out)]) == 0
         rows = [json.loads(line) for line in (out / "alignment.jsonl").read_text(encoding="utf-8").splitlines()]
         assert len(rows) == len(wanted)
         assert {(row["batch"], row["file"], row["clause"]): row["category"] for row in rows} == wanted
@@ -162,7 +163,7 @@ def test_a_failed_comparison_file_does_not_turn_a_trial_into_an_accepted_supply_
         monkeypatch.setattr("agent.execution.audit_runtime.run_audit", run_trial)
         monkeypatch.setattr(candidate_run, "benchmark_batches", lambda _: [("submitted", batch)])
         leaf = ROOT / "packages/audit/src/audit/checkers/uaes/U08"
-        assert candidate_run.main([str(leaf), "--benchmark", str(tmp_path), "--json"]) == 0
+        assert candidate_run.main([str(leaf), "--benchmark", "--json"]) == 0
         captured = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
         assert {row["kind"] for row in captured} == {"recognition", "timing", "checker_trial"}
     report = compare(tmp_path, [write("run.jsonl", captured)])
@@ -176,6 +177,9 @@ def test_a_failed_comparison_file_does_not_turn_a_trial_into_an_accepted_supply_
     # Combining different candidate leaves is valid only when they ran with the same selected files and roles.
     same_attempt = write("other-leaf.jsonl", [{**r, "batch": "submitted"} for r in receipts])
     assert compare(tmp_path, [tmp_path / "run.jsonl", same_attempt])["rows"] == [row]
+    repeated = write("other-run.jsonl", [{**r, "batch": "submitted"} for r in [*receipts, {**trial, "status": "PASS"}]])
+    with pytest.raises(ValueError, match="多条判定"):
+        compare(tmp_path, [tmp_path / "run.jsonl", repeated])
     retry = [receipts[0], {**receipts[1], "state": "reference", "notices": []}]
     rerecognized = write("new-attempt.jsonl", [{**r, "batch": "submitted"} for r in retry])
     with pytest.raises(ValueError, match="同批识别回执不同"):

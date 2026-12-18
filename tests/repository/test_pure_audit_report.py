@@ -98,8 +98,9 @@ def blind_run(tmp_path, monkeypatch):
     (tmp_path / source).write_bytes(b"sample")
     (tmp_path / "other.xlsx").write_bytes(b"companion")
 
-    def revision(_revision):
+    def benchmark():
         return {
+            "baseline": "current",
             "batches": [batch],
             "files": {batch: [source, "other.xlsx"]},
             "targets": {
@@ -109,7 +110,7 @@ def blind_run(tmp_path, monkeypatch):
             "reference": {(batch, source, "A:1"): {"verdict": "NG", "reason": "hidden-reason"}},
         }
 
-    monkeypatch.setitem(env, "_revision", revision)
+    monkeypatch.setitem(env, "_benchmark", benchmark)
     commands = []
 
     def record(args, **kwargs):
@@ -134,15 +135,15 @@ def blind_run(tmp_path, monkeypatch):
 
 
 def test_new_audit_resume_and_retry_only_expose_neutral_files_and_related_rules(blind_run, tmp_path):
-    options = ["run", "--revision", "example", "--all", "--name", "first", "--detach"]
-    first = blind_run(*options)
+    options = ["run", "--all", "--detach", "--name"]
+    first = blind_run(*options, "first")
     assert blind_run("resume", "first") == first
     (first / "dossier-v0.jsonl").write_text("reader snapshot")
     (first / "dossier.jsonl").write_text("audit opinion")
     (first / "results.json").write_text("previous verdict")
     rows = tmp_path / "rows.jsonl"
     rows.write_text(json.dumps(["answer-in-batch", "answer-in-filename.xlsx", "A:1"]) + "\n")
-    second = blind_run(*options[:5], "second", "--detach", "--rows", str(rows), "--reading-from", "first")
+    second = blind_run(*options, "second", "--rows", str(rows), "--reading-from", "first")
     spec = json.loads((second / "batch.json").read_text())
     assert len(spec["files"]) == 2
     (target,) = spec["targets"]
@@ -152,8 +153,27 @@ def test_new_audit_resume_and_retry_only_expose_neutral_files_and_related_rules(
     assert not (second / "results.json").exists()
 
 
+def test_changed_or_unbound_benchmark_preserves_the_original_report(blind_run):
+    run = blind_run("run", "--all", "--detach", "--name", "first").parent
+    original = {"rows": 2, "agree": 1}
+    (run / "summary.json").write_text(json.dumps(original))
+    (run / "results.jsonl").write_text("")
+    meta = json.loads((run / "meta.json").read_text())
+    for baseline in ("previous", None):
+        if baseline:
+            meta["baseline"] = baseline
+        else:
+            del meta["baseline"]
+        (run / "meta.json").write_text(json.dumps(meta))
+        for command in (["resume", "first"], ["run", "--all", "--name", "first", "--resume"], ["finish", "first"], ["report", str(run)]):
+            with pytest.raises(SystemExit, match="基准"):
+                blind_run(*command)
+        assert json.loads((run / "summary.json").read_text()) == original
+        assert (run / "results.jsonl").read_text() == ""
+
+
 def test_without_readers_only_originals_and_their_views_are_reused(blind_run):
-    options = ["run", "--revision", "example", "--all", "--detach", "--name"]
+    options = ["run", "--all", "--detach", "--name"]
     first = blind_run(*options, "first")
     (first / "dossier-v0.jsonl").write_text("reader snapshot")
     (first / "cache").mkdir()
@@ -170,7 +190,7 @@ def test_without_readers_only_originals_and_their_views_are_reused(blind_run):
 
 
 def test_replaced_original_invalidates_prior_observations(blind_run, tmp_path):
-    options = ["run", "--revision", "example", "--all", "--detach", "--name"]
+    options = ["run", "--all", "--detach", "--name"]
     first = blind_run(*options, "first")
     (first / "dossier-v0.jsonl").write_text("reader snapshot")
     (tmp_path / "other.xlsx").write_bytes(b"different")
@@ -181,7 +201,7 @@ def test_replaced_original_invalidates_prior_observations(blind_run, tmp_path):
 
 
 def test_changed_transcription_model_invalidates_cached_observations(blind_run, monkeypatch):
-    options = ["run", "--revision", "example", "--all", "--detach", "--name"]
+    options = ["run", "--all", "--detach", "--name"]
     first = blind_run(*options, "first")
     (first / "dossier-v0.jsonl").write_text("reader snapshot")
     monkeypatch.setenv("PPAP_MODEL_VISION_MODEL", "different")

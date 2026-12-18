@@ -1,6 +1,6 @@
 """Run the auditor over a benchmark and read its verdicts against the reference.
 
-    eval.py run --revision m6 --batch NAME [--batch NAME ...] [--name RUN] [--repeat 3]
+    eval.py run --batch NAME [--batch NAME ...] [--name RUN] [--repeat 3]
     eval.py run --corpus li --all
     eval.py report RUN [RUN ...] [--deep bench/deep-audit/runs/NAME]
 
@@ -45,7 +45,7 @@ from dotenv import dotenv_values
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-BENCHMARKS = ROOT / "assets/uaes/benchmarks"
+BENCHMARK = ROOT / "assets/uaes/benchmarks/HEAD"
 CORPUS = ROOT / "assets" / "corpus"
 PRICES = ROOT / "bench" / "deep-audit" / "prices.json"
 STATUS = {"PASS": "通过", "NG": "不通过", "NA": "不适用", "UNABLE": "待确认"}
@@ -61,13 +61,12 @@ def _main_checkout() -> Path:
     return Path(common).parent
 
 
-def _revision(revision: str) -> dict[str, Any]:
-    """A benchmark (its batches of originals, a model's reference judgments) and the clauses to
-    audit them by: the ones audits use, UAES's rule mainline (docs/rules.md「规则主线」). A clause is its whole text,
-    the rule and its judging details (「判定细则」); nothing is given beside it."""
-    base = BENCHMARKS / revision
-    if not (base / "expected-rows.jsonl").is_file():
-        sys.exit(f"基准 {revision} 缺少预期行清单")
+def _benchmark() -> dict[str, Any]:
+    """UAES HEAD. Only the host sees the expected rows and the model's judgments."""
+    batches = _jsonl(BENCHMARK / "batches.jsonl")
+    inventory = _jsonl(BENCHMARK / "file-inventory.jsonl")
+    expected = _jsonl(BENCHMARK / "expected-rows.jsonl")
+    reference = _jsonl(BENCHMARK / "reference-judgments.jsonl")
     # The clause files audits are given: where the compiled presets say UAES's mainline is (scripts/compile_preset_rules.py).
     clauses = (ROOT / next(preset.source_path for preset in customer_presets() if preset.customer == "UAES")).parent
     rules = {}
@@ -76,22 +75,22 @@ def _revision(revision: str) -> dict[str, Any]:
         for rule in document["rules"]:
             rules[rule["id"]] = {"id": rule["id"], "category": rule.get("category", ""), "rule_to_check": rule["rule_to_check"], "title": document["title"]}
     files: dict[str, list[str]] = defaultdict(list)
-    for row in _jsonl(base / "file-inventory.jsonl"):
+    for row in inventory:
         files[row["batch"]].append(row["file"])
     targets: dict[tuple[str, str], dict[str, Any]] = {}
-    for row in _jsonl(base / "expected-rows.jsonl"):
+    for row in expected:
         rule = rules[row["clause"]]
         target = targets.setdefault((row["batch"], row["file"]), {"document_type": row["document_type"], "title": rule["title"], "rules": []})
         target["rules"].append({key: rule[key] for key in ("id", "category", "rule_to_check")})
     return {
-        "label": f"基准 {revision}，按规则主线（{clauses.relative_to(ROOT)}）",
-        # Which wording the auditors were given: the mainline moves with every new fact, so a run names it.
-        "clauses": hashlib.sha256(json.dumps(rules, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:12],
+        "label": f"UAES 基准 HEAD，按规则主线（{clauses.relative_to(ROOT)}）",
+        # Bind a sitting to the rules, scope and reference it started with, even in an uncommitted checkout.
+        "baseline": hashlib.sha256(json.dumps([rules, batches, inventory, expected, reference], ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:12],
         "human": False,
-        "batches": [row["batch"] for row in _jsonl(base / "batches.jsonl")],
+        "batches": [row["batch"] for row in batches],
         "files": dict(files),
         "targets": targets,
-        "reference": {(row["batch"], row["file"], row["clause"]): {"verdict": row["verdict"], "reason": row["reason"]} for row in _jsonl(base / "reference-judgments.jsonl")},
+        "reference": {(row["batch"], row["file"], row["clause"]): {"verdict": row["verdict"], "reason": row["reason"]} for row in reference},
     }
 
 
@@ -132,8 +131,13 @@ def _corpus(customer: str) -> dict[str, Any]:
     }
 
 
+def _check_baseline(meta: dict[str, Any], given: dict[str, Any]) -> None:
+    if meta.get("baseline") != given.get("baseline"):
+        sys.exit("原运行与当前 UAES 条文或基准不同，请查看原报告或另起运行")
+
+
 def compared(meta: dict[str, Any]) -> dict[str, Any]:
-    given = _corpus(meta["corpus"]) if meta.get("corpus") else _revision(meta["revision"])
+    given = _corpus(meta["corpus"]) if meta.get("corpus") else _benchmark()
     only = set(meta.get("only") or [])
     rows = {tuple(row) for row in meta.get("rows") or []}
     if only or rows:
@@ -238,8 +242,6 @@ def _check_settings(meta: dict[str, Any], model: str, effort: str, vision: dict[
 
 
 def run(args: argparse.Namespace) -> None:
-    if bool(args.revision) == bool(args.corpus):
-        sys.exit("用 --revision 或 --corpus 指定对照的来源，二者取一")
     if args.detach and args.repeat > 1:
         sys.exit("--detach 一次只起一个运行，不和 --repeat 一起用")
     if getattr(args, "chosen", None) is not None:
@@ -249,7 +251,7 @@ def run(args: argparse.Namespace) -> None:
         chosen = [json.loads(line) for line in Path(args.rows).read_text(encoding="utf-8").splitlines() if line.strip()] if args.rows else []
     if args.rows and not chosen:
         sys.exit("定向重审清单为空")
-    given = compared({"revision": args.revision, "corpus": args.corpus, "only": args.only, "rows": chosen})
+    given = compared({"corpus": args.corpus, "only": args.only, "rows": chosen})
     env = _environment(_main_checkout())
     model, effort = coding_settings(env)
     vision = {"model": env.get("PPAP_MODEL_VISION_MODEL", ""), "thinking": env.get("PPAP_MODEL_VISION_REASONING_EFFORT", "")}
@@ -269,8 +271,6 @@ def run(args: argparse.Namespace) -> None:
         sys.exit("用 --batch 指定批次，或 --all 跑全部")
     width = max(2, len(str(len(args.batch))))
     image = f"ppap-auditor:{args.image_tag}"
-    if args.build or subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode:
-        subprocess.run(["docker", "build", "-f", "deploy/auditor/Dockerfile", "-t", image, "."], cwd=ROOT, check=True)
     stamp = time.strftime("%Y%m%d-%H%M")
     for repeat in range(1, args.repeat + 1):
         name = (args.name or f"{stamp}-{effort}") + (f"-r{repeat}" if args.repeat > 1 else "")
@@ -279,26 +279,25 @@ def run(args: argparse.Namespace) -> None:
             sys.exit(f"已有同名运行：{out}（接着跑用 --resume）")
         if _container_state(name) == "running":
             sys.exit(f"{name} 正在跑；先 pause 或 stop")
-        if _container_state(name) == "exited":
-            collect(out, quiet=True)
         if (out / "meta.json").is_file():
             earlier = json.loads((out / "meta.json").read_text(encoding="utf-8"))
-            _check_settings(earlier, model, effort, vision)
-            if earlier.get("corpus") != args.corpus or earlier.get("revision") != args.revision or earlier["batches"] != args.batch:
+            if earlier.get("corpus") != args.corpus or earlier["batches"] != args.batch:
                 sys.exit("续跑的对照或批次与原运行不同，请另取运行名")
+            _check_baseline(earlier, given)
+            _check_settings(earlier, model, effort, vision)
             if "types" not in earlier:
                 sys.exit("原运行含基准类型，请另取运行名重新盲审")
             if earlier["read"] != (not args.no_read):
                 sys.exit("续跑不能改变阅卷方式，请另取运行名")
-            if earlier.get("clauses") and earlier["clauses"] != given["clauses"]:
-                sys.exit(f"{out} 开跑后条文改过（{earlier['clauses']} → {given['clauses']}），接着跑就是两套条文审出来的；换一个 --name")
+            if _container_state(name) == "exited":
+                collect(out, quiet=True)
+        if repeat == 1 and (args.build or subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode):
+            subprocess.run(["docker", "build", "-f", "deploy/auditor/Dockerfile", "-t", image, "."], cwd=ROOT, check=True)
         out.mkdir(parents=True, exist_ok=True)
         challenge_mode = "off" if getattr(args, "no_challenge", False) else ("all" if args.challenge else getattr(args, "challenge_mode", "auto"))
         meta = {
             "name": name,
-            "revision": args.revision,
-            # Which wording of the clauses the auditors were given.
-            "clauses": given.get("clauses"),
+            "baseline": given.get("baseline"),
             "only": args.only,
             "rows": chosen,
             "reading_from": args.reading_from,
@@ -479,6 +478,12 @@ def collect(out: Path, quiet: bool = False) -> None:
         earlier = [*earlier, _sitting(name, True)]
         (out / "wall.json").write_text(json.dumps(earlier), encoding="utf-8")
         subprocess.run(["docker", "rm", _container(name)], capture_output=True)
+    if not meta.get("corpus") and (container == "exited" or not quiet):
+        now = _benchmark()
+        if container == "exited" and meta.get("baseline") != now["baseline"]:
+            print(f"{name} 已保留日志并回收容器，原基准与当前不同，未重算")
+            return
+        _check_baseline(meta, now)
     (_control(out) / "hold").unlink(missing_ok=True)
     width = max(2, len(str(len(meta["batches"]))))
     rows: list[dict[str, Any]] = [{"kind": "run", "seconds": sum(earlier), "sittings": len(earlier)}]
@@ -499,7 +504,7 @@ def collect(out: Path, quiet: bool = False) -> None:
             )
             rows += [{"kind": "verdict", "batch": batch, "file": source, **row} for row in target["rows"]]
     (out / "results.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
-    if meta.get("revision"):
+    if meta.get("baseline"):
         (out / "candidate-run.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in _as_candidate_run(out, meta, rows)), encoding="utf-8")
     if not quiet:
         report(argparse.Namespace(runs=[str(out)], deep=None))
@@ -593,25 +598,17 @@ def status(args: argparse.Namespace) -> None:
     print(json.dumps(now, ensure_ascii=False, separators=(",", ":") if args.detail else None))
 
 
-def _latest_revision() -> str | None:
-    """The latest benchmark with expected rows for a new full run."""
-    found = [path.parent.name for path in BENCHMARKS.glob("m*/expected-rows.jsonl")]
-    numbered = [name for name in found if re.fullmatch(r"m\d+", name)]
-    return max(numbered, key=lambda name: int(name[1:])) if numbered else None
-
-
-def _what(meta: dict[str, Any], every: int | None) -> str:
+def _what(meta: dict[str, Any], full: bool, outdated: bool) -> str:
     """What a run audits, in a few words: its scope, then each option it was started with that differs from the default."""
     options = meta.get("options", {})
     if meta.get("only"):
         scope = "只审 " + "、".join(meta["only"])
     elif meta.get("rows"):
         scope = f"指定 {len(meta['rows'])} 行"
-    elif every is not None and len(meta["batches"]) < every:
-        scope = f"{len(meta['batches'])} 个批次"
     else:
-        scope = "全量"
-    words = [scope, f"基准 {meta['revision']}" if meta.get("revision") else f"{meta.get('corpus')} 人工判定"]
+        scope = "全量" if full else f"{len(meta['batches'])} 个批次"
+    benchmark = "UAES 历史基准" if outdated else "UAES 基准 HEAD"
+    words = [scope, f"{meta['corpus']} 人工判定" if meta.get("corpus") else benchmark]
     words += [
         said
         for said, on in (
@@ -630,44 +627,34 @@ def _what(meta: dict[str, Any], every: int | None) -> str:
 
 
 def runs(args: argparse.Namespace) -> None:
-    """Every run, newest first: where it stands, what it audits, and whether the clauses changed since it began; and what
-    a new full run would audit now (the newest revision with a benchmark, the mainline's present wording)."""
-    latest = _latest_revision()
-    now = _revision(latest) if latest else None
-    every = len(now["batches"]) if now else None
+    """List saved results without rescoring them. Only current full UAES runs can stand in for HEAD."""
+    now = _benchmark()
     listed = []
-    for out in (HERE / "runs").iterdir():
-        if not (out / "meta.json").is_file():
-            continue
-        meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+    for path in (HERE / "runs").glob("*/meta.json"):
+        out = path.parent
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        uaes = not meta.get("corpus")
+        outdated = uaes and meta.get("baseline") != now["baseline"]
         where = state(out.name)
         where.pop("batches", None)
         stamps = [path.stat().st_mtime for path in (out / "meta.json", out / "wall.json", out / "summary.json") if path.is_file()]
         stamps += [kept.stat().st_mtime for kept in out.glob("batch-*/audits/*/*/result.json")][-1:] if where["state"] == "running" else []
-        full = not meta.get("only") and not meta.get("rows") and (every is None or len(meta["batches"]) >= every)
+        all_batches = set(meta["batches"]) == set(now["batches"]) if uaes and not outdated else meta.get("options", {}).get("all", False)
+        full = not meta.get("only") and not meta.get("rows") and all_batches
         listed.append(
             {
                 **where,
-                "what": _what(meta, every if meta.get("revision") == latest else None),
-                "revision": meta.get("revision"),
+                "what": _what(meta, full, outdated),
+                "uaes": uaes,
                 "full": full,
-                "outdated": bool(now and meta.get("revision") and meta.get("clauses") and (meta["revision"], meta["clauses"]) != (latest, now["clauses"])),
+                "outdated": outdated,
                 "begun": (out / "meta.json").stat().st_birthtime if hasattr(os.stat_result, "st_birthtime") else min(stamps),
                 "updated": max(stamps),
             }
         )
     listed.sort(key=lambda row: row["updated"], reverse=True)
-    through = [row for row in listed if row["full"] and row["state"] == "finished" and row.get("seconds")]
-    new = (
-        {
-            "revision": latest,
-            "clauses": now["clauses"],
-            "total": sum(len(target["rules"]) for target in now["targets"].values()),
-            "seconds": through[0]["seconds"] if through else None,
-        }
-        if now
-        else None
-    )
+    through = [row for row in listed if row["uaes"] and not row["outdated"] and row["full"] and row["state"] == "finished" and row.get("seconds")]
+    new = {"total": sum(len(target["rules"]) for target in now["targets"].values()), "seconds": through[0]["seconds"] if through else None}
     print(json.dumps({"runs": listed, "new": new}, ensure_ascii=False, separators=(",", ":")))
 
 
@@ -693,6 +680,8 @@ def finish(args: argparse.Namespace) -> None:
 def resume(args: argparse.Namespace) -> None:
     path = HERE / "runs" / args.name / "meta.json"
     meta = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    if meta and not meta.get("corpus"):
+        _check_baseline(meta, _benchmark())
     if "options" not in meta:
         sys.exit(f"{args.name} 没有记下启动时的选项（旧运行）；用 run … --resume 接着跑")
     options = {**meta["options"], **({"concurrency": args.concurrency} if args.concurrency else {})}
@@ -729,8 +718,9 @@ def _vision_usage(run_dir: Path, prices: dict[str, Any]) -> dict[str, Any] | Non
 
 def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, str, str], dict[str, Any]]]:
     meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
-    rows = _jsonl(run_dir / "results.jsonl")
     given = compared(meta)
+    _check_baseline(meta, given)
+    rows = _jsonl(run_dir / "results.jsonl")
     reference = {key: row for key, row in given["reference"].items() if key[0] in meta["batches"]}
     # The corpus may bind a clause which has no independent judgment yet.
     planned = reference.keys() | {(batch, source, rule["id"]) for (batch, source), target in given["targets"].items() if batch in meta["batches"] for rule in target["rules"]}
@@ -951,6 +941,11 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
 
 
 def report(args: argparse.Namespace) -> None:
+    if args.deep:
+        meta = json.loads((Path(args.deep) / "meta.json").read_text(encoding="utf-8"))
+        inputs = ["assets/uaes/benchmarks/HEAD/*.jsonl", "assets/uaes/rulebook/HEAD/条文/*.json"]
+        if meta.get("benchmark") != "HEAD" or not meta.get("commit") or subprocess.run(["git", "diff", "--quiet", meta["commit"], "--", *inputs], cwd=ROOT).returncode:
+            sys.exit("深度复核运行未绑定相同的 UAES 条文和基准，不能对照")
     every = []
     for run_dir in map(Path, args.runs):
         summary, lines, verdicts = _summary(run_dir)
@@ -981,8 +976,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     sub = commands.add_parser("run")
-    sub.add_argument("--revision", help="UAES 评测基准编号，例如 m6。审核条文始终取规则主线。")
-    sub.add_argument("--corpus", help="客户，如 li、nio：对照 assets/corpus 里它的人工判定表")
+    sub.add_argument("--corpus", choices=("li", "nio"), help="对照客户人工判定表，省略时使用 UAES 基准 HEAD")
     sub.add_argument("--batch", action="append", default=[], help="批次名（基准的 batches.jsonl，或人工判定表的组合ID）；可重复")
     sub.add_argument("--only", action="append", default=[], help="只审这条条款（如 PCE:2）；可重复。同一文件的其他条款不审也不对照")
     sub.add_argument("--rows", help="只审这个文件列出的行：每行一个 JSON 数组 [批次, 原件路径, 条款]；配 --all 时只跑有行的批次")

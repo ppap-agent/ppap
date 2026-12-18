@@ -1,6 +1,6 @@
 """Set a candidate benchmark run beside the benchmark's reference judgments, row by row (docs/rules.md, step 7).
 
-    uv run --no-sync python -m corpus_contracts.benchmark_diff <benchmark directory> <run JSONL> ... [--rows <selection.jsonl>] [--out <directory>]
+    uv run --no-sync python -m corpus_contracts.benchmark_diff <run JSONL> ... [--rows <selection.jsonl>] [--out <directory>]
 
 The run is ``candidate_run --benchmark --json`` output. Rows align on (batch, file, clause) over the benchmark's fixed
 expected rows. Only batches with complete recognition receipts and a target enter the clause comparison. Partial-file trials
@@ -20,6 +20,8 @@ from collections import Counter, defaultdict
 from collections.abc import Collection
 from pathlib import Path
 from typing import Any
+
+UAES_BENCHMARK = Path(__file__).resolve().parents[5] / "assets/uaes/benchmarks/HEAD"
 
 # Production gives the checker programs of one file this many seconds (agent.execution.budget).
 CHECKER_BUDGET_SECONDS = 180
@@ -122,7 +124,13 @@ def compare(benchmark: Path, runs: list[Path], *, rows_file: Path | None = None)
     reference = {(row["batch"], row["file"], row["clause"]): row for row in _jsonl(benchmark / "reference-judgments.jsonl")}
     inventory = _jsonl(benchmark / "file-inventory.jsonl")
     rows = _run_rows(runs)
-    findings = {(row["batch"], row["source"], row["clause"]): row for row in rows if row["kind"] in {"finding", "checker_trial"}}
+    findings = {}
+    for row in rows:
+        if row["kind"] in {"finding", "checker_trial"}:
+            key = row["batch"], row["source"], row["clause"]
+            if key in findings:
+                raise ValueError(f"同一批次、原件和条款有多条判定（{row['clause']}），请分别比较")
+            findings[key] = row
     recognition = {(row["batch"], row["source"]): row for row in rows if row["kind"] == "recognition"}
     ran = {row["batch"] for row in rows}
     expected_keys = {(row["batch"], row["file"], row["clause"]) for row in expected}
@@ -191,17 +199,16 @@ def compare(benchmark: Path, runs: list[Path], *, rows_file: Path | None = None)
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m corpus_contracts.benchmark_diff", description=__doc__.split("\n\n")[0])
-    parser.add_argument("benchmark", type=Path, help="基准目录")
-    parser.add_argument("runs", type=Path, nargs="+", help="candidate_run --benchmark --json 的输出")
+    parser.add_argument("runs", type=Path, nargs="+", help="将 candidate_run --benchmark --json 的输出与 UAES 基准 HEAD 对齐")
     parser.add_argument("--rows", type=Path, help="只对齐并统计所选条款行，每行一个 JSON 数组 [批次, 文件, 条款]")
     parser.add_argument("--out", type=Path, help="写出逐行对齐（alignment.jsonl）与汇总（summary.json）的目录")
     args = parser.parse_args(argv)
     try:
-        result = compare(args.benchmark, args.runs, rows_file=args.rows)
+        result = compare(UAES_BENCHMARK, args.runs, rows_file=args.rows)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     rows = result["rows"]
-    print(f"对齐 {len(rows)} 行（{len({row['batch'] for row in rows})} 批）")
+    print(f"UAES 基准 HEAD 对齐 {len(rows)} 行（{len({row['batch'] for row in rows})} 批）")
     for name, count in result["summary"].items():
         print(f"  {name}\t{count}")
     print("批次识别", dict(Counter(result["batches"].values())))

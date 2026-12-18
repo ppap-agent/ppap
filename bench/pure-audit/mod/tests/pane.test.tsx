@@ -57,7 +57,7 @@ const BATCHES = [
 ]
 
 const base = {
-  name: 'm6',
+  name: 'trial',
   total: 30,
   done: 20,
   unaudited: 0,
@@ -69,8 +69,8 @@ const base = {
   detail: DETAIL,
 }
 
-const FULL = '全量 · 基准 m6 · 审核开头附原件内容'
-const NEW: Runs['new'] = { revision: 'm6', clauses: 'abc', total: 664, seconds: 30_000 }
+const FULL = '全量 · UAES 基准 HEAD · 审核开头附原件内容'
+const NEW: Runs['new'] = { total: 664, seconds: 30_000 }
 
 function row(name: string, state: Status['state'], more: Partial<RunRow> = {}): RunRow {
   return {
@@ -80,7 +80,7 @@ function row(name: string, state: Status['state'], more: Partial<RunRow> = {}): 
     done: 20,
     concurrency: 2,
     what: FULL,
-    revision: 'm6',
+    uaes: true,
     full: true,
     outdated: false,
     begun: SINCE,
@@ -102,12 +102,12 @@ function seeded(runs: RunRow[], statuses: Record<string, Status>, more: Partial<
     confirming: false,
     ...more,
   }
-  return { value: { value: { shape: 'view-3', value }, version: 1 } }
+  return { value: { value: { shape: 'view-4', value }, version: 1 } }
 }
 
 /** One run, the only one there is. */
 function single(state: Status['state'], more: Partial<Status> = {}, outdated = false, view: Partial<View> = {}) {
-  return seeded([row('m6', state, { outdated })], { m6: { ...base, state, ...more } }, view)
+  return seeded([row('trial', state, { outdated })], { trial: { ...base, state, ...more } }, view)
 }
 
 test('at work: what it audits, both ways to stop, a finishing time, and what is being audited', async ($, on) => {
@@ -151,7 +151,7 @@ test('batches: the one under way opens with its heatmap, the others wait folded'
 })
 
 test('a batch the person opened stays open', async ($, on) => {
-  on('state.get', () => single('running', {}, false, { toggled: { 'm6\u0000F01R20V040_磁性罩': true } }))
+  on('state.get', () => single('running', {}, false, { toggled: { 'trial\u0000F01R20V040_磁性罩': true } }))
   const ui = await $.ui.mount(PANE)
 
   expect(await ui.find({ type: 'Button', text: /▾ 磁性罩/ })).toBeTruthy()
@@ -179,23 +179,41 @@ test('paused: it can be taken up again, and says how much is left', async ($, on
   await ui.unmount()
 })
 
-test('paused by rules since changed: no 继续, a new round is offered instead', async ($, on) => {
+test('paused on a previous benchmark: no 继续, a new round is offered instead', async ($, on) => {
   on('state.get', () => single('paused', {}, true))
   const ui = await $.ui.mount(PANE)
 
   expect(await ui.find({ type: 'Button', text: /继续/ })).toBeFalsy()
   expect(await ui.find({ type: 'Text', text: /这一轮不能接着跑/ })).toBeTruthy()
-  expect(await ui.find({ type: 'Text', text: /^规则主线在上次评测之后改过$/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /^当前 HEAD 还没有全量评测$/ })).toBeTruthy()
   expect(await ui.find({ type: 'Button', text: /^开始新一轮评测$/ })).toBeTruthy()
   await ui.unmount()
 })
 
-test('running by rules since changed: says its verdicts follow the old rules', async ($, on) => {
+test('running when HEAD changes: flags the outdated run', async ($, on) => {
   on('state.get', () => single('running', {}, true))
   const ui = await $.ui.mount(PANE)
 
-  expect(await ui.find({ type: 'Text', text: /这一轮的结论按的是旧规则/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /规则或基准与当前 HEAD 不同/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /已有 1 轮在跑，同时开始会互相拖慢/ })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('ended on a previous benchmark: no active run, no new score', async ($, on) => {
+  on('state.get', () => single('ended', {}, true))
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ type: 'Text', text: /不按当前基准重新计分/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /已有 .*轮在跑|正在收日志/ })).toBeFalsy()
+  expect(await ui.find({ type: 'Button', text: /继续/ })).toBeFalsy()
+  await ui.unmount()
+})
+
+test('a full manual corpus run does not cover the UAES benchmark', async ($, on) => {
+  const manual = row('nio', 'finished', { uaes: false, what: '全量 · nio 人工判定' })
+  on('state.get', () => seeded([manual], { nio: { ...base, name: 'nio', state: 'finished' } }))
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ type: 'Text', text: /UAES 基准 HEAD 共 664 条/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Button', text: /^开始新一轮评测$/ })).toBeTruthy()
   await ui.unmount()
 })
 
@@ -203,7 +221,7 @@ test('no run yet: one start, and a second press to confirm', async ($, on) => {
   on('state.get', () => seeded([], {}))
   const ui = await $.ui.mount(PANE)
   expect(await ui.find({ type: 'Text', text: /^还没有评测$/ })).toBeTruthy()
-  expect(await ui.find({ type: 'Text', text: /基准 m6 共 664 条/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /UAES 基准 HEAD 共 664 条/ })).toBeTruthy()
   expect(await ui.find({ type: 'Button', text: /^开始新一轮评测$/ })).toBeTruthy()
   expect(await ui.find({ type: 'Button', text: /确认开始/ })).toBeFalsy()
   await ui.unmount()
@@ -232,18 +250,18 @@ test('through: no button but the batch toggles, and the agreement with the refer
 })
 
 test('two in flight: each a line, the newest unfolded, the other one press away', async ($, on) => {
-  const other = row('m6-a-rules', 'running', { what: '指定 9 行 · 基准 m6', full: false, begun: SINCE - 600, total: 9, done: 3 })
+  const other = row('trial-cp', 'running', { what: '指定 9 行 · UAES 基准 HEAD', full: false, begun: SINCE - 600, total: 9, done: 3 })
   on('state.get', () =>
-    seeded([row('m6', 'running'), other], {
-      m6: { ...base, state: 'running' },
-      'm6-a-rules': { ...base, name: 'm6-a-rules', state: 'running' },
+    seeded([row('trial', 'running'), other], {
+      trial: { ...base, state: 'running' },
+      'trial-cp': { ...base, name: 'trial-cp', state: 'running' },
     }),
   )
   const ui = await $.ui.mount(PANE)
 
   expect(await ui.find({ type: 'Text', text: /^2 轮在跑$/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /合计同时审 4 条/ })).toBeTruthy()
-  expect(await ui.find({ type: 'Button', text: /^▸ 指定 9 行 · 基准 m6$/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Button', text: /^▸ 指定 9 行 · UAES 基准 HEAD$/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /^3\/9$/ })).toBeTruthy()
   // Only the one unfolded has its buttons.
   expect(await ui.findAll({ type: 'Button', text: /立即停止/ })).toHaveLength(1)
@@ -251,30 +269,30 @@ test('two in flight: each a line, the newest unfolded, the other one press away'
 })
 
 test('earlier runs: folded under one line, and one picked shows with a way back', async ($, on) => {
-  const old = row('m5', 'finished', { what: '全量 · 基准 m5', revision: 'm5', outdated: true, begun: SINCE - 86_400, rows: 600, agree: 500 })
+  const old = row('past', 'finished', { what: '全量 · UAES 历史基准', outdated: true, begun: SINCE - 86_400, rows: 600, agree: 500 })
   on('state.get', () =>
-    seeded([row('m6', 'running'), old], { m6: { ...base, state: 'running' } }, { history: true }),
+    seeded([row('trial', 'running'), old], { trial: { ...base, state: 'running' } }, { history: true }),
   )
   const ui = await $.ui.mount(PANE)
   expect(await ui.find({ type: 'Button', text: /▾ 以前的评测（1 次）/ })).toBeTruthy()
-  expect(await ui.find({ type: 'Button', text: /^全量 · 基准 m5$/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Button', text: /^全量 · UAES 历史基准$/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /^500\/600 一致$/ })).toBeTruthy()
   expect(await ui.find({ type: 'Button', text: /回到/ })).toBeFalsy()
   await ui.unmount()
 })
 
 test('a past run picked: shown in full, with the way back to the run in flight', async ($, on) => {
-  const old = row('m5', 'finished', { what: '全量 · 基准 m5', revision: 'm5', outdated: true, rows: 30, agree: 28 })
+  const old = row('past', 'finished', { what: '全量 · UAES 历史基准', outdated: true, rows: 30, agree: 28 })
   on('state.get', () =>
     seeded(
-      [row('m6', 'running'), old],
-      { m6: { ...base, state: 'running' }, m5: { ...base, name: 'm5', state: 'finished', rows: 30, agree: 28 } },
-      { focus: 'm5' },
+      [row('trial', 'running'), old],
+      { trial: { ...base, state: 'running' }, past: { ...base, name: 'past', state: 'finished', rows: 30, agree: 28 } },
+      { focus: 'past' },
     ),
   )
   const ui = await $.ui.mount(PANE)
   expect(await ui.find({ type: 'Button', text: /← 回到在跑的评测/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /28 \/ 30 行与参考一致/ })).toBeTruthy()
-  expect(await ui.find({ type: 'Text', text: /按的是旧版规则主线/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /规则或基准与当前 HEAD 不同/ })).toBeTruthy()
   await ui.unmount()
 })

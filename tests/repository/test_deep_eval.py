@@ -1,13 +1,13 @@
-"""bench/deep-audit scoring, through its report command: the program's and the reviewed verdicts beside a revision's
-reference judgments, over the benchmark's fixed rows."""
+"""Deep report scoring against the benchmark pinned by each run."""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-BENCHMARK = ROOT / "assets/uaes/benchmarks/m4"
+BENCHMARK = ROOT / "assets/uaes/benchmarks/HEAD"
 
 
 def _lines(name: str) -> list[dict]:
@@ -37,9 +37,17 @@ def _finding(row: dict, program: str, deep: str, *, state: str = "completed", de
 
 
 def _report(tmp_path, lines, meta=None, *, check=True):
+    env = None
+    if meta is None:
+        # Freeze the fixture independently of the checkout's commit and index.
+        (tmp_path / "objects").mkdir()
+        env = dict(os.environ, GIT_INDEX_FILE=str(tmp_path / "index"), GIT_OBJECT_DIRECTORY=str(tmp_path / "objects"))
+        subprocess.run(["git", "add", "--", str(BENCHMARK)], cwd=ROOT, env=env, check=True)
+        commit = subprocess.check_output(["git", "write-tree"], cwd=ROOT, env=env, text=True).strip()
+        meta = {"name": "trial", "benchmark": "HEAD", "commit": commit}
     (tmp_path / "results.jsonl").write_text("".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines), encoding="utf-8")
-    (tmp_path / "meta.json").write_text(json.dumps(meta or {"revision": "m4"}, ensure_ascii=False), encoding="utf-8")
-    done = subprocess.run([sys.executable, str(ROOT / "bench" / "deep-audit" / "deep_eval.py"), "report", str(tmp_path)], check=check, capture_output=True, text=True)
+    (tmp_path / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    done = subprocess.run([sys.executable, str(ROOT / "bench" / "deep-audit" / "deep_eval.py"), "report", str(tmp_path)], env=env, check=check, capture_output=True, text=True)
     return json.loads((tmp_path / "summary.json").read_text(encoding="utf-8")) if check else done
 
 
@@ -121,12 +129,16 @@ def test_partial_round_cannot_confirm_a_pass_even_when_the_review_reported_succe
 
 def test_summary_names_the_run_and_comparison_dataset(tmp_path):
     batch, _rows, ng = _ng_rows()
-    meta = {"name": "trial", "revision": "m4", "commit": "abc"}
-    _report(tmp_path, [*_receipts(batch), _finding(ng[0], "NG", "NG"), {"kind": "deep", "batch": batch, "seconds": 3, "targets": [], "requests": []}], meta)
+    _report(tmp_path, [*_receipts(batch), _finding(ng[0], "NG", "NG"), {"kind": "deep", "batch": batch, "seconds": 3, "targets": [], "requests": []}])
+    meta = json.loads((tmp_path / "meta.json").read_text(encoding="utf-8"))
     text = (tmp_path / "summary.md").read_text(encoding="utf-8")
-    assert "深度审核评估 trial" in text and "commit：abc" in text and "基准 m4" in text
+    assert "深度审核评估 trial" in text and meta["commit"] in text and "HEAD 基准" in text
 
 
-def test_a_dataset_without_expected_rows_is_refused(tmp_path):
-    done = _report(tmp_path, [], {"revision": "m99"}, check=False)
-    assert done.returncode != 0 and "基准 m99 缺少预期行清单" in done.stderr
+def test_report_never_rescores_an_unbound_run_or_unavailable_commit_against_today(tmp_path):
+    original = tmp_path / "summary.json"
+    original.write_text("{}", encoding="utf-8")
+    for meta in ({"name": "previous", "commit": "missing"}, {"benchmark": "HEAD", "commit": "missing"}):
+        done = _report(tmp_path, [], meta, check=False)
+        assert done.returncode != 0 and "HEAD 基准" in done.stderr
+        assert original.read_text(encoding="utf-8") == "{}"

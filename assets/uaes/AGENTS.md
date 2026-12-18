@@ -16,6 +16,6 @@
 
 ## 证据与追溯
 
-用 [templates](templates/) 核对适用版本的填写说明，用 [samples](samples/) 复查原件。按[候选程序说明](写检查程序.md)试跑或按[参考判定说明](benchmarks/参考判定.md)独立核对。基准编号只选择评测数据。
+用 [templates](templates/) 核对适用版本的填写说明，用 [samples](samples/) 复查原件。按[候选程序说明](写检查程序.md)试跑或按[参考判定说明](benchmarks/参考判定.md)独立核对。评测统一使用[联电基准 HEAD](benchmarks/HEAD/)。
 
 在 Git 中查旧版文件。问卷和已冻结的修订按客户、版本和修订号在规则页追溯。保留已登记的修订身份、条款编号和答复依据。

@@ -5,7 +5,7 @@
 ## 跑什么、对照什么
 
 - **审核依据**取镜像内编译自 [UAES 规则主线](../../assets/uaes/rulebook/HEAD/条文/) 的条文和[正式检查程序](../../packages/audit/src/audit/checkers/uaes/)。与线上版本是否一致须另行读回。
-- **评测基准**由 `--revision` 指定。例如 `--revision m6` 选择 [UAES 基准 m6](../../assets/uaes/benchmarks/m6/) 的批次、原件和模型参考判定。基准编号不参与审核规则选择。指定基准没有预期行清单时停止运行。
+- **评测基准**统一使用 [UAES 基准 HEAD](../../assets/uaes/benchmarks/HEAD/)。审核容器只从基准读取批次和原件清单。预期行和参考判定留在宿主机，按运行时的 Git 提交对照。
 - **参考判定**是带原件证据的独立模型参考；报告一致率和差异，不称准确率。
 
 ## 走的是哪条路径
@@ -24,20 +24,22 @@
 需要 Docker、平台模型配置，以及干净的工作区（镜像与基准必须是同一提交）。复核模型名、端点、密钥和推理强度均须配置。
 
 ```bash
-bench/deep-audit/run.sh --revision m6 --jobs 4
+bench/deep-audit/run.sh --jobs 4
 ```
 
 ```bash
-bench/deep-audit/run.sh --revision m6 --name effort-high --jobs 4 --effort high
+bench/deep-audit/run.sh --name effort-high --jobs 4 --effort high
 ```
 
 ```bash
-bench/deep-audit/run.sh --revision m6 --name trial --jobs 1 -- --batch F01R10DP4Z_名称待确认
+bench/deep-audit/run.sh --name trial --jobs 1 -- --batch F01R10DP4Z_名称待确认
 ```
 
-`--` 之后的参数传给 `deep_eval.py run`：`--batch`（可重复，批次名见基准的 `batches.jsonl`）。
+用 `--` 后的 `--batch` 选择批次，可重复。批次名见基准的 `batches.jsonl`。每次运行使用新名称，以免覆盖已有结果。
 
-结果写在 `bench/deep-audit/runs/<名称>/`（不入库）：`results.jsonl` 与 `candidate_run --benchmark --json` 同一格式（识别、检查用时、每条结论），结论行另带程序原结论、复核决定与理由、文件复核状态，每批一行 `deep` 记每份文件的复核状态、检查与复核耗时和逐次请求；也可以直接交给 `corpus_contracts.benchmark_diff` 看复核后的差异。`summary.json` 与 `summary.md` 为汇总，并逐条列出新增与参考不符的 PASS、改成不一致和订正被拒。重算汇总：
+结果写在 `bench/deep-audit/runs/<名称>/`，不入库。`results.jsonl` 与 `candidate_run --benchmark --json` 同一格式，结论行另带程序原结论、复核决定与理由、文件复核状态。每批一行 `deep` 记录每份文件的复核状态、检查与复核耗时和逐次请求。`summary.json` 与 `summary.md` 汇总结果，逐条列出新增与参考不符的 PASS、改成不一致和订正被拒。
+
+重算汇总时，宿主机按 `meta.json` 的 `commit` 读取当时的基准，费用按本地价格表重算。仓库缺少对应提交时先取回该提交。未绑定 HEAD 基准的运行请查阅原报告或使用运行时的代码。
 
 ```bash
 uv run --no-sync python bench/deep-audit/deep_eval.py report bench/deep-audit/runs/<名称>

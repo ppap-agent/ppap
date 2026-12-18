@@ -1,10 +1,9 @@
-"""Deep mode on a UAES benchmark, with the installed checkers, through the production deep path.
+"""Deep mode on the UAES HEAD benchmark, with the installed checkers, through the production deep path.
 
     run     inside the deep image, as root (bench/deep-audit/run.sh starts it); JSON lines per batch
-    report  anywhere; summarizes one run directory into summary.json and summary.md
+    report  in a checkout with the run's commit; summarizes one run directory into summary.json and summary.md
 
-The checkers are always the installed leaves (packages/audit/src/audit/checkers/uaes), what customers run. The revision
-names only the benchmark (assets/uaes/benchmarks/m<N>): its batches, originals and model reference judgments.
+The image supplies the installed checkers and rules. The host scores against the benchmark from the same commit.
 
 Each benchmark batch is resubmitted from its originals and submission roles alone, through the product path
 (recognition, precheck) as a sample batch is; only the audit runs the way the Controller does: the bound local gateway,
@@ -21,6 +20,7 @@ import argparse
 import dataclasses
 import json
 import statistics
+import subprocess
 import sys
 import threading
 import time
@@ -30,16 +30,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-BENCHMARKS = ROOT / "assets/uaes/benchmarks"
 PRICES = Path(__file__).with_name("prices.json")
-
-
-def benchmark_path(revision: str) -> Path:
-    """Only a dataset with a fixed list of expected rows can be evaluated."""
-    benchmark = BENCHMARKS / revision
-    if not (benchmark / "expected-rows.jsonl").exists():
-        raise SystemExit(f"基准 {revision} 缺少预期行清单（{benchmark.relative_to(ROOT)}）")
-    return benchmark
 
 
 # ---- run (inside the deep image) ------------------------------------------------------------
@@ -175,13 +166,13 @@ class _Requests:
         return out
 
 
-def run_batches(revision: str, names: list[str], shard: tuple[int, int], out: Path) -> int:
+def run_batches(names: list[str], shard: tuple[int, int], out: Path) -> int:
     import agent.execution.audit_runtime as audit_runtime
     from agent.core_program import CoreRuntime
     from agent.execution.isolation import ContainerRuntime, RuntimeConfig, local_gateway
     from agent.run import ExecutionContext
     from audit.standard_suites import predefined_directory_suites
-    from corpus_contracts.benchmark_diff import READY, batch_recognition
+    from corpus_contracts.benchmark_diff import READY, UAES_BENCHMARK, batch_recognition
     from corpus_contracts.candidate_run import benchmark_batches
     from corpus_contracts.replay import Recorder, install
     from corpus_contracts.uaes_samples import run_batch
@@ -189,13 +180,12 @@ def run_batches(revision: str, names: list[str], shard: tuple[int, int], out: Pa
     from product.settings import load_settings
     from product.store.model_credentials import platform_selection
 
-    benchmark = benchmark_path(revision)
     settings = load_settings()
     selection = platform_selection()
     identity = selection.identity
     policy = settings.deep_execution_policy(identity)
     suites = {suite.source_path: suite for suite in predefined_directory_suites()}
-    runs = benchmark_batches(benchmark)
+    runs = benchmark_batches(UAES_BENCHMARK)
     unknown = set(names) - {name for name, _ in runs}
     if unknown:
         raise SystemExit(f"基准里没有这些批次：{'、'.join(sorted(unknown))}")
@@ -371,19 +361,29 @@ def _usage(requests: list[dict], prices: dict) -> dict:
     }
 
 
-def _jsonl(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+def _jsonl(text: str) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
-def summarize(lines: list[dict], benchmark: Path, prices: dict) -> dict:
+def _benchmark_rows(commit: str, name: str) -> list[dict[str, Any]]:
+    from corpus_contracts.benchmark_diff import UAES_BENCHMARK
+
+    source = f"{commit}:{UAES_BENCHMARK.relative_to(ROOT)}/{name}"
+    data = subprocess.run(["git", "cat-file", "blob", source], cwd=ROOT, capture_output=True, encoding="utf-8")
+    if data.returncode:
+        raise SystemExit(f"无法读取运行提交 {commit} 的 HEAD 基准文件 {name}，请在含该提交的仓库重算")
+    return _jsonl(data.stdout)
+
+
+def summarize(lines: list[dict], commit: str, prices: dict) -> dict:
     """The program's and the reviewed verdicts beside the reference judgments, over the benchmark's fixed expected rows."""
     from corpus_contracts.benchmark_diff import CATEGORIES, INCOMPLETE, READY, batch_readiness, category
 
-    expected = _jsonl(benchmark / "expected-rows.jsonl")
-    reference = {(row["batch"], row["file"], row["clause"]): row for row in _jsonl(benchmark / "reference-judgments.jsonl")}
+    expected = _benchmark_rows(commit, "expected-rows.jsonl")
+    reference = {(row["batch"], row["file"], row["clause"]): row for row in _benchmark_rows(commit, "reference-judgments.jsonl")}
     findings = {(row["batch"], row["source"], row["clause"]): row for row in lines if row.get("kind") == "finding"}
     recognition = {(row["batch"], row["source"]): row for row in lines if row.get("kind") == "recognition"}
-    readiness = batch_readiness(_jsonl(benchmark / "file-inventory.jsonl"), recognition)
+    readiness = batch_readiness(_benchmark_rows(commit, "file-inventory.jsonl"), recognition)
     deep_lines = []
     for line in lines:
         if line.get("kind") != "deep":
@@ -518,7 +518,7 @@ def render(summary: dict, meta: dict) -> str:
     lines += [f"- {key}：{value}" for key, value in meta.items() if key not in {"name", "clauses"}]
     lines += [
         "",
-        f"使用已安装的 UAES 检查程序，对照基准 {meta.get('revision', '?')}。模型参考判定仅用于分析差异。",
+        "使用已安装的 UAES 检查程序，对照运行提交中的 HEAD 基准。模型参考判定仅用于分析差异。",
     ]
     rows = summary["rows"] or 1
     check, review, batch = summary["check_seconds_per_file"], summary["review_seconds_per_file"], summary["seconds_per_batch"]
@@ -639,8 +639,10 @@ def resources(path: Path) -> dict[str, dict[str, float]]:
 
 def report(run: Path) -> dict:
     meta = json.loads((run / "meta.json").read_text(encoding="utf-8"))
-    benchmark = benchmark_path(meta["revision"])
-    summary = summarize(_jsonl(run / "results.jsonl"), benchmark, json.loads(PRICES.read_text(encoding="utf-8"))["models"])
+    if meta.get("benchmark") != "HEAD" or not meta.get("commit"):
+        raise SystemExit("该运行未绑定 HEAD 基准及提交，请查阅原报告或使用运行时的代码重算")
+    lines = _jsonl((run / "results.jsonl").read_text(encoding="utf-8"))
+    summary = summarize(lines, meta["commit"], json.loads(PRICES.read_text(encoding="utf-8"))["models"])
     summary["resources"] = resources(run / "resources.tsv")
     (run / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
     (run / "summary.md").write_text(render(summary, meta), encoding="utf-8")
@@ -651,7 +653,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="execute benchmark batches inside the deep image")
-    run.add_argument("--revision", required=True, help="UAES benchmark ID, e.g. m6")
     run.add_argument("--out", type=Path, required=True)
     run.add_argument("--shard", default="0/1", help="k/n: run batches whose position modulo n is k")
     run.add_argument("--batch", action="append", default=[], help="only this benchmark batch (repeatable)")
@@ -663,7 +664,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({key: value for key, value in result.items() if key != "details"}, ensure_ascii=False, indent=1))
         return 0
     shard, shards = (int(part) for part in args.shard.split("/"))
-    return run_batches(args.revision, args.batch, (shard, shards), args.out)
+    return run_batches(args.batch, (shard, shards), args.out)
 
 
 if __name__ == "__main__":

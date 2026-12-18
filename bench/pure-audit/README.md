@@ -2,14 +2,14 @@
 
 让 [auditor](../../packages/auditor/README.md) 只凭冻结条款和原件独立盲审，从结论、原件证据定位与下一步动作反推是否忠实履行条文本身，以及重复运行结论稳不稳、花多少时间和费用（评估原则见[审核细则](../../docs/audit.md#证据读取与评估)）。对照有两种来源：
 
-- `--revision m6` 选择 [UAES 评测基准 m6](../../assets/uaes/benchmarks/m6/)。审核条文取 [UAES 规则主线](../../assets/uaes/rulebook/HEAD/条文/)，按编译产物 `preset_rules.json` 中的来源路径读取。基准编号只指定批次、原件和模型参考判定。主线更新后，参考判定可能仍沿用当时的条文。发现差异时先核对条文与原件，汇总只列差异，不计算准确率。
+- 默认使用 [UAES 评测基准 HEAD](../../assets/uaes/benchmarks/HEAD/)。审核条文取 [UAES 规则主线](../../assets/uaes/rulebook/HEAD/条文/)，按编译产物 `preset_rules.json` 中的来源路径读取。主线更新后，参考判定可能仍沿用当时的条文。发现差异时先核对条文与原件，汇总只列差异，不计算准确率。
 - `--corpus li`、`--corpus nio`：`assets/corpus` 里该客户的人工判定表和已审条款。审核代理没有针对这两家调过，用来看换一家客户、不写任何程序时能做到什么程度。
 
 对照的另一边是 [deep-audit](../deep-audit/README.md)（检查程序先判、模型再订正）。
 
 ## 给它什么、不给什么
 
-- 给：条款原文（UAES 规则主线，或人工判定表旁的 `<客户>-reviewed-rules.json`）和批次的原件。条款原文之外不另给什么：判定细则就写在条文里。条文的摘要记在运行的 `meta.json`（`clauses`）；主线改过就不能接着跑同一次运行。
+- 给：条款原文（UAES 规则主线，或人工判定表旁的 `<客户>-reviewed-rules.json`）和批次的原件。条款原文之外不另给什么：判定细则就写在条文里。UAES 续跑和重算前核对开跑时的条文、评测范围和参考判定。
 - 两层各有来源（见 [docs/rules.md](../../docs/rules.md)「条文与判定细则」）：条文来自客户，判定细则来自客户答复或产品负责人同意的裁定；通用读法写在审核代理的固定要求 [AUDITOR.md](../../packages/auditor/src/auditor/agent/AUDITOR.md) 里，只放对所有客户的所有条款都成立的读法。看了这里的差异想补什么，只能补成要人裁定的问题；裁定后将单条专属要求写进规则主线的判定细则，不把参考判定或运行结果直接写进条文或固定要求。
 - 沿用别的运行的阅卷（`--reading-from`）时，那部分的时间和新增审核费用不混入本次运行的新发生汇总；复用阶段的视觉转写用量在 `summary.json` / `summary.md` 中以 `reused_vision_usage` 单独列出。
 - 不给：检查程序及其结论、表头线索、参考判定、人工判定、期望角色。
@@ -23,11 +23,11 @@
 运行目录的 `meta.json` 记录 Coding 与视觉模型及各自的推理强度。续跑和复用阅卷要求模型配置、原件及其编号一致。使用 `--reading-from` 前确认阅卷方法仍适用。含基准类型提示的阅卷不能用于盲审。模型、通用提示或读取方法发生实质变化时，用新名称启动并单独汇总。
 
 ```bash
-uv run --no-sync python bench/pure-audit/eval.py run --revision m6 --batch "F01R10DP4Z_名称待确认" --name trial
+uv run --no-sync python bench/pure-audit/eval.py run --batch "F01R10DP4Z_名称待确认" --name trial
 ```
 
 ```bash
-uv run --no-sync python bench/pure-audit/eval.py run --revision m6 --batch "F01R20V040_磁性罩" --repeat 3 --name v040
+uv run --no-sync python bench/pure-audit/eval.py run --batch "F01R20V040_磁性罩" --repeat 3 --name v040
 ```
 
 ```bash
@@ -36,7 +36,7 @@ uv run --no-sync python bench/pure-audit/eval.py run --corpus nio --all --name n
 
 | 选项 | 含义 |
 |---|---|
-| `--revision` / `--corpus` | 对照的来源，二者取一 |
+| `--corpus` | 留空使用 UAES 基准 HEAD。指定 `li` 或 `nio` 使用对应的人工判定表 |
 | `--batch` / `--all` | 批次名（基准的 `batches.jsonl`，或人工判定表的组合ID），可重复；`--all` 是全部批次。几个批次在同一个容器里共用一组审核代理 |
 | `--only PCE:2` | 只审这条条款，可重复；同一文件的其他条款不审也不对照。用来改一处、重跑一条 |
 | `--rows 文件` | 只审文件里列出的行，每行一个 JSON 数组 `[批次, 原件路径, 条款]`；配 `--all` 时只跑有行的批次。用来重跑上一次有差异的行。与 `--only` 一样，只缩小任务范围，保留同文档关联条文及同批全部原件 |
@@ -70,20 +70,20 @@ uv run --no-sync python bench/pure-audit/eval.py report bench/pure-audit/runs/v0
 uv run --no-sync python bench/pure-audit/eval.py report bench/pure-audit/runs/trial --deep bench/deep-audit/runs/<名称>
 ```
 
-给多个运行时，另列出结论不一致的行，以及其中通过与不通过互换的行。`--deep` 与一次深度复核运行逐行对照。
+给多个运行时，另列出结论不一致的行，以及其中通过与不通过互换的行。`--deep` 仅与使用同版 UAES 条文和基准的深度复核运行逐行对照。
 
 ## 后台运行、暂停与续跑
 
 一次运行是一个以运行名命名的容器（`pure-audit-<名称>`）。加 `--detach` 起了就返回，之后它不依赖启动它的终端或会话。
 
 ```bash
-uv run --no-sync python bench/pure-audit/eval.py run --revision m6 --all --name m6 --detach
+uv run --no-sync python bench/pure-audit/eval.py run --all --name uaes --detach
 ```
 
 | 命令 | 作用 |
 |---|---|
 | `status <名称>` | 当前状态，JSON：正在审、收尾中、已停下待整理、已暂停、已跑完，以及各批次已有结论的条款数 |
-| `runs` | 所有运行，最近动过的在前，JSON：各自的状态、审什么、规则主线开跑后改过没有；以及现在开一轮全量会审多少条 |
+| `runs` | 所有运行，最近动过的在前，JSON：各自的状态、审什么、条文和基准是否仍适用；以及现在开一轮全量会审多少条 |
 | `pause <名称>` | 收尾暂停：正在审的条款审完，不再开始新的，容器自己退出。不浪费已花的费用 |
 | `stop <名称>` | 立即停止：正在审的条款作废，下次重审 |
 | `resume <名称>` | 用启动时的选项接着跑；已有结论的条款不重审。加 `--wait` 等它跑完 |
@@ -93,7 +93,7 @@ uv run --no-sync python bench/pure-audit/eval.py run --revision m6 --all --name 
 
 ### 进度面板
 
-[mod/](mod/) 是一个 Claude Code mod：在会话旁自动显示正在跑的运行（几轮同时在跑时各占一行，点开看哪一轮），没有在跑的就显示最近的一次。每个批次下逐份文件、逐条条款显示状态，按本轮各类条款的实测用时估完成时间，带「继续」「审完手上的再停」「立即停止」按钮；规则主线在开跑后改过的运行会注明，暂停了也不能接着跑。还没有一次全量运行审的是当前主线时，面板提议开始新一轮（`--revision` 取有预期行清单的最高基准编号、`--all`，并发沿用上次全量），点两下才开始。以前的运行折在底下。按钮只调用上面的命令；运行列表取自 `runs`，进度取自 `status --detail`，只读不写。关掉会话不影响运行。
+[mod/](mod/) 是一个 Claude Code mod：在会话旁自动显示正在跑的运行（几轮同时在跑时各占一行，点开看哪一轮），没有在跑的就显示最近的一次。每个批次下逐份文件、逐条条款显示状态，按本轮各类条款的实测用时估完成时间，带「继续」「审完手上的再停」「立即停止」按钮；如果 UAES 的条文或基准已变，保留原报告，不能续跑或重算。当前 HEAD 没有全量运行时，面板提议用 `--all` 开始新一轮，确认后才启动。以前的运行折在底下。按钮只调用上面的命令；运行列表取自 `runs`，进度取自 `status --detail`，只读不写。关掉会话不影响运行。
 
 ```bash
 claude --plugin-dir bench/pure-audit/mod
@@ -103,10 +103,10 @@ claude --plugin-dir bench/pure-audit/mod
 
 ## 与检查程序用同一张表对照
 
-每次出汇总时，运行目录里另写一份 `candidate-run.jsonl`，格式与 `corpus_contracts.candidate_run --benchmark --json` 的输出相同。用仓库对齐检查程序的同一个工具读它，纯审核代理和检查程序就落在同样的八类里（一致、程序通过而参考不通过、参考待确认而程序给了结论等）：
+UAES 运行收集结果时，在运行目录里另写一份 `candidate-run.jsonl`，格式与 `corpus_contracts.candidate_run --benchmark --json` 的输出相同。用仓库对齐检查程序的同一个工具读它，纯审核代理和检查程序就落在同样的八类里（一致、程序通过而参考不通过、参考待确认而程序给了结论等）：
 
 ```bash
-uv run --no-sync python -m corpus_contracts.benchmark_diff assets/uaes/benchmarks/m6 bench/pure-audit/runs/m6/candidate-run.jsonl --out bench/pure-audit/runs/m6/diff
+uv run --no-sync python -m corpus_contracts.benchmark_diff bench/pure-audit/runs/uaes/candidate-run.jsonl --out bench/pure-audit/runs/uaes/diff
 ```
 
 没审出结论的条款在这份文件里没有行，工具把它算作“没有输出”。纯审核代理不做文件识别，文件类型和角色取自基准，所以工具里“文件识别”那张表对它没有意义。只跑了部分条款的运行（`--only`、`--rows`）也能读，但没跑的行会全部落在“没有输出”里，这张表只对全量运行有意义。

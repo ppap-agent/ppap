@@ -46,7 +46,7 @@ export type Status = {
   detail?: BatchDetail[]
 }
 
-/** One run as `eval.py runs` lists it: where it stands, what it audits, whether the clauses changed since it began. */
+/** A run's progress, scope and compatibility with the current rules and benchmark. */
 export type RunRow = {
   name: string
   state: Status['state']
@@ -57,12 +57,12 @@ export type RunRow = {
   concurrency?: number
   rows?: number
   agree?: number
-  /** In a few words: scope, revision, options that differ from the default. */
+  /** Scope, benchmark and non-default options. */
   what: string
-  revision: string | null
-  /** Every clause of the revision's benchmark, not a chosen part. */
+  uaes: boolean
+  /** Every clause of the benchmark. */
   full: boolean
-  /** Begun by another wording of the mainline, or another revision, than a new run would use now. */
+  /** The rules or benchmark differ from HEAD. */
   outdated: boolean
   begun: number
   updated: number
@@ -71,7 +71,7 @@ export type RunRow = {
 /** What `eval.py runs` prints: every run, newest first, and what a new full run would audit now. */
 export type Runs = {
   runs: RunRow[]
-  new: { revision: string; clauses: string; total: number; seconds: number | null } | null
+  new: { total: number; seconds: number | null } | null
 }
 
 /**

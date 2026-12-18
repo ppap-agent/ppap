@@ -13,7 +13,7 @@ leaf in it at once.
 
     uv run --no-sync python -m corpus_contracts.candidate_run <leaf or customer directory> --part <part directory under samples>
     uv run --no-sync python -m corpus_contracts.candidate_run <leaf or customer directory> --file <file> ... [--reference <file> ...]
-    uv run --no-sync python -m corpus_contracts.candidate_run <customer directory> --benchmark <benchmark directory> [--batch <name> ...]
+    uv run --no-sync python -m corpus_contracts.candidate_run <UAES directory> --benchmark [--batch <name> ...]
 
 A benchmark (``batches.jsonl`` and ``file-inventory.jsonl``) is resubmitted batch by batch from its originals and their
 submission roles alone; every submitted file reports. Its expected types and roles and its reference judgments only
@@ -41,7 +41,7 @@ from unittest.mock import patch
 from audit.standard_suites import _load_leaf, predefined_directory_suites
 from documents.model_access import model_access_scope, platform_model_access
 
-from corpus_contracts.benchmark_diff import READY, batch_recognition
+from corpus_contracts.benchmark_diff import READY, UAES_BENCHMARK, batch_recognition
 from corpus_contracts.oracle import REPO_ROOT
 from corpus_contracts.uaes_samples import Batch, batches, run_batch
 
@@ -133,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
     where = parser.add_mutually_exclusive_group(required=True)
     where.add_argument("--part", help="assets/uaes/samples 下的零件目录，按样本批次整批提交")
     where.add_argument("--file", type=Path, action="append", help="要审核的文件，可重复")
-    where.add_argument("--benchmark", type=Path, help="基准目录，按其批次与提交角色逐批提交")
+    where.add_argument("--benchmark", action="store_true", help="按 UAES 基准 HEAD 的批次与提交角色逐批提交")
     parser.add_argument("--reference", type=Path, action="append", default=[], help="同批提交、只作比对的文件，可重复")
     parser.add_argument("--batch", action="append", default=[], help="只跑基准里的这些批次，可重复")
     parser.add_argument("--json", action="store_true", help="逐行输出 JSON")
@@ -145,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         pymupdf.set_messages(stream=sys.stderr)
     suites, installed = candidates(args.leaf.resolve())
     if args.benchmark:
-        runs = benchmark_batches(args.benchmark.resolve())
+        runs = benchmark_batches(UAES_BENCHMARK)
         unknown = set(args.batch) - {name for name, _ in runs}
         if unknown:
             raise SystemExit(f"基准里没有这些批次：{'、'.join(sorted(unknown))}")
@@ -162,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     for name, batch in runs:
         # The audit runs under the platform model, as a frozen run does; recognition reads it from the environment either way.
         with _local_catalog(suites, installed) as replaced, model_access_scope(platform_model_access):
-            found = [{**row, "batch": name} for row in run_batch(batch, replaced, allow_partial_trial=args.benchmark is not None)]
+            found = [{**row, "batch": name} for row in run_batch(batch, replaced, allow_partial_trial=args.benchmark)]
         rows = [row for row in found if row["kind"] in {"finding", "checker_trial"} and row["clause"] in clauses]
         # Files recognition left out of the audit go to stderr, so stdout stays the findings alone.
         for row in found:
