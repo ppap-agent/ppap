@@ -5,24 +5,28 @@
 ## 首选：`python -m agent.look` 快速查卷
 
 ```sh
-# 1. 先看结构概览（工作表行列/合并数/无缓存公式/图片数，或 PDF 文字页 vs 扫描页分布）
+# 1. 先看结构概览（工作表行列/合并数/无缓存公式/复选框/图片数，或 PDF 文字页 vs 扫描页分布）
 python -m agent.look outline "files/00-示例.xlsx"
 python -m agent.look outline "files/01-示例.pdf"
 
-# 2. 按坐标窗口读工作簿单元格（支持 --sheet '*' 一次横看多表，自动标明〔合并自 A5〕与〔图#1〕）
+# 2. 结构化扫描整张工作表（列投影、区分合并从格与无缓存公式的精准判空、唯一值分布、逐行公式/限值核算）
+python -m agent.look scan "files/00-示例.xlsx" --sheet "PFMEA" --range A8:P200 --columns A,B,E,H,K,L --empty E,H,K --check "E * H * K = L"
+python -m agent.look scan "files/00-示例.xlsx" --sheet "控制计划" --range A7:N120 --distinct G,M
+
+# 3. 按坐标窗口读工作簿单元格（支持 --sheet '*' 一次横看多表，自动标明〔合并自 A5〕、〔复选框〕与〔图#1〕）
 python -m agent.look cells "files/00-示例.xlsx" --sheet "控制计划" --range A1:N50
 
-# 3. 跨单文件或整个 files/ 目录检索关键词，并同时列出无法文字检索的扫描页/图片盲区
-python -m agent.look find "*" "F01R10Y776" "特殊特性"
+# 4. 跨单文件或整个 files/ 目录一次流式检索多个关键词，并同时列出无法文字检索的扫描页/图片盲区
+python -m agent.look find "*" "F01R10Y776" "特殊特性" "异常处理"
 
-# 4. 读取 PDF 指定页可见文字（与宿主 printed_text 完全一致）或 Word 段落与表格
+# 5. 读取 PDF 指定页可见文字（与宿主 printed_text 完全一致）或 Word 段落与表格
 python -m agent.look page "files/01-示例.pdf" 1
 python -m agent.look page "files/02-示例.docx"
 
-# 5. 列出或导出工作簿/PDF 内的浮动图片、印章、签名（零 LibreOffice 整本转换开销）
+# 6. 列出或导出工作簿/PDF 内的浮动图片、印章、签名（零 LibreOffice 整本转换开销）
 python -m agent.look pictures "files/00-示例.xlsx" --extract-dir pics/
 
-# 6. 渲染 PDF 指定页或局部裁剪框为 PNG（可加 --grid 叠加 A1..J10 定位网格）
+# 7. 渲染 PDF 指定页或局部裁剪框为 PNG（可加 --grid 叠加 A1..J10 定位网格）
 python -m agent.look render "files/01-示例.pdf" --page 3 --dpi 150 --grid -o page-3.png
 python -m agent.look render "files/01-示例.pdf" --page 3 --dpi 300 --clip 40,100,480,290 -o detail.png
 ```

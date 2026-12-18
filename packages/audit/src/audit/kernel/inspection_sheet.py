@@ -138,7 +138,11 @@ def importance(query: SearchInput[SingleMark]) -> ClauseProof | PreparedProof:
                 marks = findings.read(query.obligation.label, grid.right_value(label, width=grid.sheet.max_column))
                 if marks is not None and not query.obligation.accepts(text(marks.raw)):
                     findings.defect(query.obligation.label, "重要度区分应恰好勾选一个选项", f"重要度标记不规范（“{marks.raw}”）", marks.source)
-        return findings.finish()
+        finished = findings.finish()
+        proof = finished.proof if isinstance(finished, PreparedProof) else finished
+        if carrier.source_format == "pdf" and proof.status == "UNABLE":
+            return _visual_importance(query)
+        return finished
 
 
 def footers(carrier: CarrierWorkbook, roles: tuple[str, ...]) -> dict[str, RawFact[object]]:

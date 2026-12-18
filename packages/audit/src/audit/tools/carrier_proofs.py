@@ -2488,7 +2488,8 @@ class CarrierWorkbook:
                     for rect, text in outside:
                         center = (rect.tl + rect.br) / 2
                         if not any(
-                            number == page_number and value and fitz.Rect(area).contains(center) and text in "".join(value.split()) for (number, area), (_, value) in self._native_pdf_cells.items()
+                            number == page_number and value and fitz.Rect(area).contains(center) and not (rect.x0 < area[0] - 3.5 and rect.x1 > area[2] + 3.5) and text in "".join(value.split())
+                            for (number, area), (_, value) in self._native_pdf_cells.items()
                         ):
                             # A word can span several tightly spaced fields. Only presence may use a
                             # directly matching clip without a complete scalar or an adjacent owner.

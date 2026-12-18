@@ -17,7 +17,7 @@
 1. 读条款原文和附录，明确要满足什么：检查范围、全部满足还是至少一个、跨文件比较的方向与基数。
 2. 先从原件独立列出应查文件、页、表、对象和可能的豁免。注意一页多表、跨页续表、空白与合并区域。条文指定第一张表时只查第一张。逐项核对适用的每个对象，已找到一处不符合仍要查其余独立项。
 3. 再按条款与程序的取证范围逐项对照，包括程序未列出任何候选的表。对 PASS 查遗漏和反例，对 NG 同时查漏报、误报、豁免和替代条件，对 NA 查触发条件和遗漏的同批文件。对 UNABLE 区分原件难辨、条文未定与程序未查。
-4. 回查可疑位置，包括初审已采信的读数。优先使用内置只读查卷工具 `python -m agent.look`（`outline`、`cells`、`find`、`page`、`pictures`、`render`）按坐标窗口精确读取，与宿主核对证据的加载器严格一致且自动提示合并主格、无缓存公式、未显示范围与视觉盲区；PDF 从 `documents.files.printed.printed_text`（或 `python -m agent.look page`）摘录，对照原页画面。扫描页先看全页和各表表头，再放大具体行，保留列角色及相邻行。确认打码后只记录可见痕迹和受影响的位置，停止辨读被盖住的原文。继续检查不依赖该原文的要求。看图与查卷命令见 `references/review-reading.md`。
+4. 回查可疑位置，包括初审已采信的读数。优先使用内置只读查卷工具 `python -m agent.look`（`outline`、`scan`、`cells`、`find`、`page`、`pictures`、`render`）按坐标窗口或整表结构化投影精确读取，与宿主核对证据的加载器严格一致且自动提示合并主格、无缓存公式、表单复选框状态、未显示范围与视觉盲区；大表用 `scan --columns / --empty / --distinct / --check` 一次覆盖全表行与逐行算术核算，跨多文件查词用单次 `find "*" 词1 词2 ...`；PDF 从 `documents.files.printed.printed_text`（或 `python -m agent.look page`）摘录，对照原页画面。扫描页先看全页和各表表头，再放大具体行，保留列角色及相邻行。确认打码后只记录可见痕迹和受影响的位置，停止辨读被盖住的原文。继续检查不依赖该原文的要求。看图与查卷命令见 `references/review-reading.md`。
 5. 跨文件条款：按零件号、版本在 `files.json` 中找同批关联文件，只读比对所需的表、列和程序引用的位置，不要把关联文件全文读入；比较的含义见 `references/cross-file.md`，表格结构见 `references/table-reading.md`。
 6. 图片、签章、手写签名等视觉事实：用读取工具直接查看图片文件；PDF 页需要看图时先渲染成 PNG。对 `.xlsx`/`.xlsm`/`.xls` 工作簿，优先读取原生 OOXML 图表/绘图结构并用 `documents.excel.pictures.xlsx_pictures` / `xls_pictures` 提取内嵌图片、组合图形和 OLE 预览字节；严禁对整本工作簿直接运行无范围的 `libreoffice --convert-to pdf`（整本转换极慢且会导致整份复核超时作废），确需局部版面图时只能调用 `documents.excel.visual.render_xlsx_pdf` 限定单张工作表与单元格范围。单张嵌入的 EMF/WMF 矢量图不能直接查看时，将单张 `.emf`/`.wmf` 转成 PNG 再看：`libreoffice --headless -env:UserInstallation=file://$PWD/lo --convert-to png --outdir 输出目录 图片.emf`。
 

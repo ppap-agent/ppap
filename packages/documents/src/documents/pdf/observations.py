@@ -260,13 +260,21 @@ def _rectangle_inside(rect: Any, cell: list[float], tolerance: float, *, filled:
         return False
     # Exported table rules can be filled thin rectangles rather than strokes.
     # Require a full edge; crossing only one corner does not establish a rule.
+    half_border = 1.5 * tolerance
     for axis in (0, 1):
         along = 1 - axis
-        if (
-            any(max(abs(rect[axis] - cell[edge]), abs(rect[axis + 2] - cell[edge])) <= tolerance for edge in (axis, axis + 2))
-            and rect[along] <= cell[along] + tolerance
-            and rect[along + 2] >= cell[along + 2] - tolerance
-        ):
+        thickness = rect[axis + 2] - rect[axis]
+        center = (rect[axis] + rect[axis + 2]) / 2.0
+        on_edge = any(
+            max(abs(rect[axis] - cell[edge]), abs(rect[axis + 2] - cell[edge])) <= tolerance or (thickness <= 3.0 * tolerance and abs(center - cell[edge]) <= tolerance) for edge in (axis, axis + 2)
+        )
+        if not on_edge:
+            continue
+        if rect[along] <= cell[along] + half_border and rect[along + 2] >= cell[along + 2] - half_border:
+            return False
+        # A collinear border of the adjoining cell can meet this cell's corner within half a border thickness.
+        inside_along = min(rect[along + 2], cell[along + 2]) - max(rect[along], cell[along])
+        if filled and 0 < inside_along <= half_border and (rect[along + 2] - rect[along]) > 3.0 * tolerance:
             return False
     # A neighbour's background or rule can spill over a shared edge: it enters by a sliver and reaches well beyond it.
     # A thin bar straddling a reconstructed boundary is neither cell's spill and stays a mark in both.
@@ -331,6 +339,10 @@ def converted_cell_sources(extraction: Any) -> dict[tuple[int, int, int], tuple[
     sources: dict[tuple[int, int, int], tuple[int, list[float]]] = {}
     groups = [group for group in extraction.groups if group.success and group.table_grid is not None]
     for sheet, group in enumerate(groups):
+        if group.cell_sources:
+            for (row, col), source in group.cell_sources.items():
+                sources[(sheet, row, col)] = source
+            continue
         offset = 0
         pages = [page for page in group.page_results if page.success and page.page_index in group.pages]
         for page in pages:

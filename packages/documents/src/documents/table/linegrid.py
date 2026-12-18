@@ -497,7 +497,8 @@ class LineGridReconstructor:
         return closed_boundaries
 
     def _candidate_vertical_lines(self, boundary_x: float, vertical_lines: List[Line]) -> List[Line]:
-        return [line for line in vertical_lines if abs(line.x0 - boundary_x) <= self.tolerance]
+        edge_tolerance = max(self.tolerance, self._border_collapse_tolerance() * 0.5 + 0.15)
+        return [line for line in vertical_lines if abs(line.x0 - boundary_x) <= edge_tolerance]
 
     def _has_boundary_coverage(self, boundary_x: float, band_top: float, band_bottom: float, vertical_lines: List[Line]) -> bool:
         band_mid = (band_top + band_bottom) / 2
@@ -736,14 +737,34 @@ class LineGridReconstructor:
     def _has_horizontal_line_at(self, horizontal_lines: List[Line], y: float, x_start: float, x_end: float) -> bool:
         assert x_start <= x_end, "x_start should be less than or equal to x_end"
 
-        for line in horizontal_lines:
-            if (
-                abs(line.y0 - y) < self.tolerance  # Y坐标匹配
-                and line.x0 <= min(x_start, x_end) + self.tolerance  # X范围重叠
-                and line.x1 >= max(x_start, x_end) - self.tolerance
-            ):
+        collapse_tolerance = self._border_collapse_tolerance()
+        edge_tolerance = max(self.tolerance, collapse_tolerance * 0.5 + 0.15)
+        left = min(x_start, x_end)
+        right = max(x_start, x_end)
+        if right - left <= edge_tolerance:
+            return any(abs(line.y0 - y) <= edge_tolerance and min(line.x0, line.x1) <= left + edge_tolerance and max(line.x0, line.x1) >= right - edge_tolerance for line in horizontal_lines)
+
+        spans = sorted(
+            (min(line.x0, line.x1), max(line.x0, line.x1))
+            for line in horizontal_lines
+            if abs(line.y0 - y) <= edge_tolerance and max(line.x0, line.x1) >= left - edge_tolerance and min(line.x0, line.x1) <= right + edge_tolerance
+        )
+        if not spans:
+            return False
+
+        cur_start, cur_end = spans[0]
+        if cur_start > left + edge_tolerance:
+            return False
+        for seg_start, seg_end in spans[1:]:
+            if seg_start <= cur_end + collapse_tolerance:
+                cur_end = max(cur_end, seg_end)
+            elif cur_end >= right - edge_tolerance:
                 return True
-        return False
+            else:
+                if seg_start > left + edge_tolerance:
+                    return False
+                cur_start, cur_end = seg_start, seg_end
+        return cur_start <= left + edge_tolerance and cur_end >= right - edge_tolerance
 
     def _is_spanbox_overlap_vertical_line(self, spanbox: Any, vertical_lines: List[Line], min_cross_depth: float = 3.0) -> Optional[Line]:
         """

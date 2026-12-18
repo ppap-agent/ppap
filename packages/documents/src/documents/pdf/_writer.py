@@ -256,6 +256,24 @@ def _build_group_page_layouts(group: GroupExtraction) -> dict[int, dict[str, int
         return {}
     page_results.sort(key=lambda item: page_order[item.page_index])
 
+    if group.tile_layouts:
+        by_page = {tile.page_index: tile for tile in group.tile_layouts}
+        tiled_layouts: dict[int, dict[str, int | list[float]]] = {}
+        for page_result in page_results:
+            tile = by_page.get(page_result.page_index)
+            if tile is None:
+                continue
+            tiled_layouts[page_result.page_index] = {
+                "rows": page_result.table_grid.rows,
+                "cols": page_result.table_grid.cols,
+                "row_offset": tile.row_offset,
+                "col_offset": tile.col_offset,
+                "skip_rows": 0,
+                "target_row_count": max(1, len(tile.band_rows) - 1),
+                "target_col_count": max(1, tile.col_count),
+            }
+        return tiled_layouts
+
     row_counts = [max(0, len(page_result.table_grid.rows) - 1) for page_result in page_results]
     target_col_count = max(1, len(group.table_grid.cols) - 1)
 
@@ -285,9 +303,13 @@ def _map_rect_to_sheet_geometry(rect: Any, layout: dict[str, int | list[float]])
         return None
 
     row_offset_raw = layout.get("row_offset", 0)
+    col_offset_raw = layout.get("col_offset", 0)
     skip_rows_raw = layout.get("skip_rows", 0)
     row_offset = row_offset_raw if isinstance(row_offset_raw, int) else 0
+    col_offset = col_offset_raw if isinstance(col_offset_raw, int) else 0
     skip_rows = skip_rows_raw if isinstance(skip_rows_raw, int) else 0
+    target_row_count_raw = layout.get("target_row_count")
+    target_row_count = target_row_count_raw if isinstance(target_row_count_raw, int) else None
     target_col_count_raw = layout.get("target_col_count", 1)
     target_col_count = target_col_count_raw if isinstance(target_col_count_raw, int) else 1
 
@@ -296,12 +318,14 @@ def _map_rect_to_sheet_geometry(rect: Any, layout: dict[str, int | list[float]])
         value=float(rect.y0),
         row_offset=row_offset,
         skip_rows=skip_rows,
+        target_row_count=target_row_count,
     )
     y_end = _project_row_position(
         rows,
         value=float(rect.y1),
         row_offset=row_offset,
         skip_rows=skip_rows,
+        target_row_count=target_row_count,
     )
     x_start = _project_col_position(
         cols,
@@ -315,6 +339,9 @@ def _map_rect_to_sheet_geometry(rect: Any, layout: dict[str, int | list[float]])
     )
     if y_start is None or y_end is None or x_start is None or x_end is None:
         return None
+
+    x_start += float(col_offset)
+    x_end += float(col_offset)
 
     if y_end <= y_start:
         y_end = y_start + 0.1
@@ -356,6 +383,7 @@ def _project_row_position(
     value: float,
     row_offset: int,
     skip_rows: int,
+    target_row_count: int | None = None,
 ) -> float | None:
     local = _project_axis_position(rows, value=value)
     if local is None:
@@ -363,6 +391,8 @@ def _project_row_position(
     adjusted = max(local, float(skip_rows)) - float(skip_rows)
     max_adjusted = max(0.0, float(len(rows) - 1 - skip_rows))
     adjusted = min(max(0.0, adjusted), max_adjusted)
+    if target_row_count is not None and max_adjusted > 0 and int(max_adjusted) != target_row_count:
+        adjusted = adjusted * (float(target_row_count) / max_adjusted)
     return float(row_offset) + adjusted
 
 

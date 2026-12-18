@@ -263,3 +263,123 @@ def test_rotated_converter_cell_is_read_in_original_coordinates(tmp_path, rotati
                         assert set(native_cells) < {"OP10", "OP20", "1.50", "1.20"}
     book.close()
     assert seen == {"OP10", "OP20", "1.50", "1.20"}
+
+
+def _draw_thick_ruled_page(pdf, *, width: float, height: float, xs: list[float], ys: list[float], rows: list[list[str]], border_w: float = 2.6) -> None:
+    sheet = pdf.new_page(width=width, height=height)
+    half = border_w / 2.0
+    for x in xs:
+        sheet.draw_rect(pymupdf.Rect(x - half, ys[0] - half, x + half, ys[-1] + half), color=None, fill=(0, 0, 0))
+    for y in ys:
+        sheet.draw_rect(pymupdf.Rect(xs[0] + half, y - half, xs[-1] - half, y + half), color=None, fill=(0, 0, 0))
+    for r, row in enumerate(rows):
+        for c, text in enumerate(row):
+            if text:
+                sheet.insert_text((xs[c] + 6, ys[r] + 18), text)
+
+
+def test_2d_down_then_over_tiled_pages_stitch_horizontally_and_preserve_original_page_sources(tmp_path):
+    """A 2x2 Down-then-Over spreadsheet print stitches horizontally+vertically and maps every cell to its own original page."""
+    source = tmp_path / "tiled_2x2.pdf"
+    top_ys = [60.0, 120.0, 180.0, 240.0, 300.0, 360.0]
+    bot_ys = [60.0, 100.0, 140.0]
+    left_xs = [40.0, 150.0, 260.0, 360.0]
+    right_xs = [40.0, 130.0, 220.0]
+    with pymupdf.open() as pdf:
+        # Page 1: top-left
+        _draw_thick_ruled_page(
+            pdf,
+            width=400,
+            height=420,
+            xs=left_xs,
+            ys=top_ys,
+            rows=[["Seq", "Item", "Sample1"], ["1", "OD", "16.02"], ["2", "ID", "18.52"], ["3", "Wall", "1.25"], ["4", "Length", "90.10"]],
+        )
+        # Page 2: bottom-left
+        _draw_thick_ruled_page(
+            pdf,
+            width=400,
+            height=420,
+            xs=left_xs,
+            ys=bot_ys,
+            rows=[["PartNo", "X04", "Owner"], ["Date", "2026-04", "Supplier"]],
+        )
+        # Page 3: top-right
+        _draw_thick_ruled_page(
+            pdf,
+            width=400,
+            height=420,
+            xs=right_xs,
+            ys=top_ys,
+            rows=[["Sample2", "Result"], ["16.01", "OK"], ["18.51", "OK"], ["1.26", "OK"], ["90.12", "OK"]],
+        )
+        # Page 4: bottom-right
+        _draw_thick_ruled_page(
+            pdf,
+            width=400,
+            height=420,
+            xs=right_xs,
+            ys=bot_ys,
+            rows=[["", "QA-Dept"], ["ACME-Corp", ""]],
+        )
+        pdf.save(source)
+
+    spec = DEFAULT_SPEC.__class__(
+        grouping=DEFAULT_SPEC.grouping,
+        stitch=StitchSpec(drop_repeated_header=False, split_on_large_y_gap=False, column_policy=DEFAULT_SPEC.stitch.column_policy.__class__.PAD_TO_MAX),
+        output=DEFAULT_SPEC.output,
+    )
+    converted = tmp_path / "tiled.xlsx"
+    result = convert_pdf_to_excel(source, str(converted), spec=spec)
+    assert len(result.extraction.groups) == 1
+    assert len(result.extraction.groups[0].tile_layouts) == 4
+    sources = converted_cell_sources(result.extraction)
+
+    book = load_workbook(converted)
+    sheet = book.worksheets[0]
+    assert (sheet.max_row, sheet.max_column) == (7, 5)
+    assert [sheet.cell(2, c).value for c in range(1, 6)] == ["1", "OD", "16.02", "16.01", "OK"]
+    assert [sheet.cell(6, c).value for c in range(1, 6)] == ["PartNo", "X04", "Owner", None, "QA-Dept"]
+    assert sources[0, 6, 4][0] == 4  # Empty cell next to Owner still maps to Page 4
+
+    pages_seen = set()
+    with pymupdf.open(source) as pdf:
+        for row in sheet.iter_rows():
+            for cell in row:
+                if cell.value is None:
+                    continue
+                page_number, bounds = sources[0, cell.row, cell.column]
+                pages_seen.add(page_number)
+                assert pdf[page_number - 1].get_text(clip=pymupdf.Rect(bounds)).strip() == str(cell.value)
+    book.close()
+    assert pages_seen == {1, 2, 3, 4}
+
+
+def test_four_page_vertical_table_with_identical_row_bands_never_false_triggers_2d_tiling(tmp_path):
+    """Negative control: 4 full-width vertical pages sharing the exact same y-grid must stack vertically, never 2x2."""
+    source = tmp_path / "vertical_4p.pdf"
+    ys = [60.0, 130.0, 200.0, 270.0, 340.0]
+    xs = [40.0, 150.0, 260.0, 360.0]
+    with pymupdf.open() as pdf:
+        for p in range(4):
+            base = p * 4
+            _draw_thick_ruled_page(
+                pdf,
+                width=400,
+                height=400,
+                xs=xs,
+                ys=ys,
+                rows=[[f"OP{base + r + 1}", f"Step{base + r + 1}", "OK"] for r in range(4)],
+            )
+        pdf.save(source)
+
+    spec = DEFAULT_SPEC.__class__(
+        grouping=DEFAULT_SPEC.grouping,
+        stitch=StitchSpec(drop_repeated_header=False, split_on_large_y_gap=False, column_policy=DEFAULT_SPEC.stitch.column_policy.__class__.PAD_TO_MAX),
+        output=DEFAULT_SPEC.output,
+    )
+    result = extract_pdf_tables(source.read_bytes(), spec=spec)
+    assert len(result.groups) == 1
+    assert result.groups[0].tile_layouts == ()
+    assert len(result.groups[0].table_grid.rows) - 1 == 16
+    assert len(result.groups[0].table_grid.cols) - 1 == 3

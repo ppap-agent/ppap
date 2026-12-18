@@ -110,6 +110,56 @@ def test_look_cli_reads_workbooks_pdfs_and_docx_accurately(tmp_path: Path, capsy
     assert "C2=F01R10Y776" in docx_out
 
 
+def test_look_scan_separates_merged_and_uncached_blanks_and_verifies_row_arithmetic(tmp_path: Path, capsys):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "PFMEA"
+    ws.append(["工序", "失效模式", "S", "O", "D", "RPN"])
+    ws.merge_cells("A2:A3")
+    ws["A2"] = "OP10"
+    ws["B2"] = "孔径超差"
+    ws["C2"], ws["D2"], ws["E2"], ws["F2"] = 7, 4, 3, 84
+    ws["B3"] = "毛刺"
+    ws["C3"], ws["D3"], ws["E3"], ws["F3"] = 6, 3, 2, 99  # RPN mismatch: 6*3*2=36 != 99
+    ws["A4"] = "OP20"
+    ws["B4"] = "=CONCATENATE(H4,I4)"  # uncached formula, NOT blank
+    ws["C4"], ws["D4"], ws["E4"], ws["F4"] = 5, 2, 2, 20
+    ws["A5"] = ""  # true blank
+    ws["B5"] = "磕碰"
+    xlsx_path = tmp_path / "pfmea.xlsx"
+    wb.save(xlsx_path)
+    wb.close()
+
+    assert (
+        look.main(
+            [
+                "scan",
+                str(xlsx_path),
+                "--sheet",
+                "PFMEA",
+                "--range",
+                "A2:F5",
+                "--empty",
+                "A,B",
+                "--distinct",
+                "A",
+                "--check",
+                "C * D * E = F",
+                "--columns",
+                "A,B,F",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "列 A：有值 2 行；合并延续（主格有值）1 行（3）；真空白 1 行（5）" in out
+    assert "列 B：有值 3 行；公式无缓存（值未知，非空白）1 行（4）；真空白 0 行" in out
+    assert "可算 3 行：满足 2 行，不符 1 行" in out
+    assert "第 3 行（C3=6, D3=3, E3=2, F3=99）：左=36 不满足 == 右=99" in out
+    assert "R3: A3=〔合并自 A2〕OP10 | B3=毛刺 | F3=99" in out
+
+
 def _history_workbook_with_embedded_image() -> bytes:
     from openpyxl.drawing.image import Image as XlsxImage
     from PIL import Image as Raster

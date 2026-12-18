@@ -79,10 +79,9 @@ def _region_print_copy(content: bytes, *, sheet_name: str, cell_range: str | Non
         setup.attrib.update({"orientation": "landscape", "paperSize": "8", "fitToWidth": "1", "fitToHeight": "1"})
         for setting in ("scale", "firstPageNumber", "useFirstPageNumber", "paperWidth", "paperHeight"):
             setup.attrib.pop(setting, None)
-        if cell_range is not None:
-            for break_tag in ("rowBreaks", "colBreaks"):
-                for node in list(worksheet.findall(f"{{{_MAIN}}}{break_tag}")):
-                    worksheet.remove(node)
+        for break_tag in ("rowBreaks", "colBreaks"):
+            for node in list(worksheet.findall(f"{{{_MAIN}}}{break_tag}")):
+                worksheet.remove(node)
         replacements = {"xl/workbook.xml": ET.tostring(workbook, encoding="utf-8", xml_declaration=True), part: ET.tostring(worksheet, encoding="utf-8", xml_declaration=True)}
         output = io.BytesIO()
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as destination:

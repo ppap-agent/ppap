@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from ..table.models import CellRegion, TableGrid
-from .result import PageExtraction
+from .result import PageExtraction, PageTileLayout
 from .spec import ColumnPolicy, StitchMode, StitchSpec
 
 # Why stacking stopped before a page: its cells overlap once remapped, it starts far down the page, or it writes cells
@@ -24,6 +24,8 @@ class StitchOutcome:
     large_y_gap_threshold: float | None = None
     # Pages (page_index) whose first row was dropped as a repeat of the first page's heading.
     dropped_headings: tuple[int, ...] = ()
+    tile_layouts: tuple[PageTileLayout, ...] = ()
+    cell_sources: dict[tuple[int, int], tuple[int, list[float]]] = field(default_factory=dict)
 
 
 def stitch_pages_with_outcome(
@@ -61,6 +63,10 @@ def _stack_rows(
     grids = [page_result.table_grid for page_result in successful_results]
     if not successful_results:
         raise ValueError("no successful page grids to stitch")
+
+    tiled = _try_stitch_2d_tiles(successful_results, stitch)
+    if tiled is not None:
+        return tiled
 
     target_cols = _resolve_target_columns(grids, stitch.column_policy)
     if len(target_cols) < 2:
@@ -254,16 +260,207 @@ def _nearest_boundary_index(boundary: float, target_cols: list[float]) -> int:
     return min(range(len(target_cols)), key=lambda index: abs(target_cols[index] - boundary))
 
 
-def _remap_cell_columns(cell: CellRegion, boundary_map: list[int]) -> tuple[int, int]:
-    source_left_boundary = cell.col_start
-    source_right_boundary = cell.col_end + 1
-
-    mapped_left = boundary_map[source_left_boundary]
-    mapped_right = boundary_map[source_right_boundary]
-
+def _remap_axis_span(start: int, end: int, boundary_map: list[int]) -> tuple[int, int]:
+    mapped_left = boundary_map[start]
+    mapped_right = boundary_map[end + 1]
     if mapped_right <= mapped_left:
         return mapped_left, mapped_left
     return mapped_left, mapped_right - 1
+
+
+def _remap_cell_columns(cell: CellRegion, boundary_map: list[int]) -> tuple[int, int]:
+    return _remap_axis_span(cell.col_start, cell.col_end, boundary_map)
+
+
+def _rows_align(ref_rows: list[float], cur_rows: list[float], *, tolerance: float = 3.5) -> bool:
+    if len(ref_rows) < 2 or len(cur_rows) < 2:
+        return False
+    if abs(cur_rows[0] - ref_rows[0]) > tolerance or abs(cur_rows[-1] - ref_rows[-1]) > tolerance:
+        return False
+    cur_hits = sum(1 for y in cur_rows if min(abs(y - ry) for ry in ref_rows) <= tolerance)
+    ref_hits = sum(1 for ry in ref_rows if min(abs(ry - y) for y in cur_rows) <= tolerance)
+    return (cur_hits / len(cur_rows)) >= 0.85 and (ref_hits / len(ref_rows)) >= 0.80
+
+
+def _is_valid_2d_tile_matrix(matrix: list[list[PageExtraction]]) -> bool:
+    h = len(matrix)
+    w = len(matrix[0]) if h else 0
+    if h < 1 or w < 2:
+        return False
+
+    first_frame = matrix[0][0].frame
+    if first_frame is None or first_frame.width <= 0 or first_frame.height <= 0:
+        return False
+
+    for r in range(h):
+        for c in range(w):
+            frame = matrix[r][c].frame
+            grid = matrix[r][c].table_grid
+            if frame is None or abs(frame.width - first_frame.width) > 2.0 or abs(frame.height - first_frame.height) > 2.0:
+                return False
+            if len(grid.rows) < 2 or len(grid.cols) < 2:
+                return False
+
+    top_left = matrix[0][0].table_grid
+    if len(top_left.rows) < 5 or len(top_left.cols) < 3:
+        return False
+
+    if h >= 2:
+        for r in range(h - 1):
+            if matrix[r][0].table_grid.rows[-1] < first_frame.height * 0.65:
+                return False
+
+    for r in range(h):
+        ref_rows = matrix[r][0].table_grid.rows
+        for c in range(1, w):
+            if not _rows_align(ref_rows, matrix[r][c].table_grid.rows):
+                return False
+
+    if h >= 2:
+        for c in range(w):
+            top_cols = matrix[0][c].table_grid.cols
+            for r in range(1, h):
+                cur_cols = matrix[r][c].table_grid.cols
+                if abs(cur_cols[0] - top_cols[0]) > 3.5 or abs(cur_cols[-1] - top_cols[-1]) > 3.5:
+                    return False
+
+    heading_0 = [_row_texts(top_left, row) for row in range(len(top_left.rows) - 1)]
+    right_limit = first_frame.width - max(top_left.cols[0], 36.0) - 8.0
+    for c in range(1, w):
+        prev_cols = matrix[0][c - 1].table_grid.cols
+        cur_grid = matrix[0][c].table_grid
+        cur_cols = cur_grid.cols
+        if len(cur_cols) == len(top_left.cols) and max(abs(a - b) for a, b in zip(cur_cols, top_left.cols)) <= 4.0:
+            return False
+        first_row = _row_texts(cur_grid, 0)
+        if first_row and _repeats_heading(first_row, heading_0):
+            return False
+        first_col_width = cur_cols[1] - cur_cols[0]
+        if prev_cols[-1] + first_col_width < right_limit:
+            return False
+
+    return True
+
+
+def _try_stitch_2d_tiles(
+    successful_results: list[PageExtraction],
+    stitch: StitchSpec,
+) -> StitchOutcome | None:
+    count = len(successful_results)
+    if count < 2 or stitch.column_policy == ColumnPolicy.STRICT:
+        return None
+
+    chosen_matrix: list[list[PageExtraction]] | None = None
+    for w in (2, 3, 4):
+        if count % w != 0:
+            continue
+        h = count // w
+        down_then_over = [[successful_results[c * h + r] for c in range(w)] for r in range(h)]
+        if _is_valid_2d_tile_matrix(down_then_over):
+            chosen_matrix = down_then_over
+            break
+        if h >= 2:
+            over_then_down = [[successful_results[r * w + c] for c in range(w)] for r in range(h)]
+            if _is_valid_2d_tile_matrix(over_then_down):
+                chosen_matrix = over_then_down
+                break
+
+    if chosen_matrix is None:
+        return None
+
+    h = len(chosen_matrix)
+    w = len(chosen_matrix[0])
+    band_cols_list: list[list[float]] = []
+    col_counts: list[int] = []
+    for c in range(w):
+        merged_cols = _merge_close_boundaries(
+            [x for r in range(h) for x in chosen_matrix[r][c].table_grid.cols],
+            tolerance=2.5,
+        )
+        if len(merged_cols) < 2:
+            return None
+        band_cols_list.append(merged_cols)
+        col_counts.append(len(merged_cols) - 1)
+
+    col_offsets: list[int] = []
+    running_cols = 0
+    for col_count in col_counts:
+        col_offsets.append(running_cols)
+        running_cols += col_count
+
+    combined_cols: list[float] = list(band_cols_list[0])
+    for c in range(1, w):
+        shift = combined_cols[-1] - band_cols_list[c][0]
+        combined_cols.extend(x + shift for x in band_cols_list[c][1:])
+
+    combined_cells: list[CellRegion] = []
+    tile_layouts: list[PageTileLayout] = []
+    cell_sources: dict[tuple[int, int], tuple[int, list[float]]] = {}
+    row_offset = 0
+
+    for r in range(h):
+        band_rows = _merge_close_boundaries(
+            [y for c in range(w) for y in chosen_matrix[r][c].table_grid.rows],
+            tolerance=2.5,
+        )
+        if len(band_rows) < 2:
+            return None
+        band_cells: list[CellRegion] = []
+        for c in range(w):
+            tile = chosen_matrix[r][c]
+            grid = tile.table_grid
+            row_map = _build_boundary_index_map(grid.rows, band_rows)
+            col_map = _build_boundary_index_map(grid.cols, band_cols_list[c])
+            tile_layouts.append(
+                PageTileLayout(
+                    page_index=tile.page_index,
+                    row_offset=row_offset,
+                    col_offset=col_offsets[c],
+                    col_count=col_counts[c],
+                    band_rows=tuple(band_rows),
+                    band_cols=tuple(band_cols_list[c]),
+                )
+            )
+            for cell in grid.cells:
+                r_start, r_end = _remap_axis_span(cell.row_start, cell.row_end, row_map)
+                c_start, c_end = _remap_axis_span(cell.col_start, cell.col_end, col_map)
+                new_row_start = row_offset + r_start
+                new_row_end = row_offset + r_end
+                new_col_start = col_offsets[c] + c_start
+                new_col_end = col_offsets[c] + c_end
+                band_cells.append(
+                    CellRegion(
+                        row_start=new_row_start,
+                        row_end=new_row_end,
+                        col_start=new_col_start,
+                        col_end=new_col_end,
+                        content=cell.content,
+                    )
+                )
+                if tile.frame is not None:
+                    bbox = [
+                        grid.cols[cell.col_start],
+                        grid.rows[cell.row_start],
+                        grid.cols[cell.col_end + 1],
+                        grid.rows[cell.row_end + 1],
+                    ]
+                    cell_sources[(new_row_start + 1, new_col_start + 1)] = (
+                        tile.page_index + 1,
+                        tile.frame.to_original(bbox),
+                    )
+        if _has_overlapping_regions(band_cells):
+            return None
+        combined_cells.extend(band_cells)
+        row_offset += len(band_rows) - 1
+
+    combined_rows = [float(i) for i in range(row_offset + 1)]
+    return StitchOutcome(
+        table_grid=TableGrid(rows=combined_rows, cols=[float(x) for x in combined_cols], cells=combined_cells),
+        consumed_page_count=count,
+        stop_reason=None,
+        tile_layouts=tuple(tile_layouts),
+        cell_sources=cell_sources,
+    )
 
 
 def _has_overlapping_regions(cells: list[CellRegion]) -> bool:

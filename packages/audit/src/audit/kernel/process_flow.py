@@ -1033,9 +1033,9 @@ def _node_statements(read: Chart, witnessed: dict[str, SearchHit], unclear: set[
                     unclear.add(node)
 
     known_types = {name for kind in PpapDocumentType if kind != PpapDocumentType.UNKNOWN for name in kind.value}
-    # UAES also freezes file-type codes, including the reference-only purchased-parts plan.
+    # UAES also freezes file-type codes, including reference-only purchased-parts plans and engineering drawings.
     known_types.update(leaf.source_type for leaf in LEAVES["UAES"])
-    known_types.add("E12")
+    known_types.update(("E12", "图纸", "drawing"))
     classified = {item.audit_id for kind, items in read.batch.by_doc_type.items() if kind in known_types for item in items}
     pending = bool(read.batch.unavailable_files)
     unclassified: list[Original] = []
@@ -1215,13 +1215,17 @@ def _flow_regions(read: Chart, expected: list[tuple[Sheet, int, int, str]]) -> t
             if ws.sheet_state != "visible":
                 return ()
             area = native_range_site(read.doc, ws.title, 1, 1, height, width)
-            if drawing_rows(read.doc, ws.title, height, width) is None:
+            drawings = drawing_rows(read.doc, ws.title, height, width)
+            if drawings is None:
                 return ()
             if area is None or not readable_text(read.doc, ws.title, 1, height):
                 return ()
             operations = [(row, compact(step)) for sheet, row, _, step in expected if sheet.ws is ws]
             if not operations:
-                return ()
+                if drawings:
+                    return ()
+                frames.append(area)
+                continue
             detail = _route_detail(read.doc, ws.title, width, [row for row, _ in operations])
             if detail is None:
                 return ()

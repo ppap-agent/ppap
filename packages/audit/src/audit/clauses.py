@@ -417,7 +417,7 @@ def _unread_points(proof: ClauseProof) -> set[str]:
 
 def inspection_kind(plan: BoundObligation, baseline: ClauseProof, filename: str | Path) -> Literal["table", "visual"] | None:
     """Offer only views the bound layout can acquire from this original."""
-    from audit.proofs import ControlledImprint, FeatureStudies, InspectionSymbols, RequiredSearch, ResultsOrPlan
+    from audit.proofs import ControlledImprint, FeatureStudies, InspectionSymbols, RequiredSearch, ResultsOrPlan, SingleMark
     from audit.tools.carrier_proofs import DetailTableLayout
 
     if baseline.status == "ERR" or baseline.fact_questions or baseline.fact_evaluation is not None:
@@ -432,7 +432,7 @@ def inspection_kind(plan: BoundObligation, baseline: ClauseProof, filename: str 
         return "visual"
     if not _unread_points(baseline):
         return None
-    if isinstance(plan, (ControlledImprint, InspectionSymbols)):
+    if isinstance(plan, (ControlledImprint, InspectionSymbols, SingleMark)):
         return "visual" if suffix == ".pdf" else None
     if isinstance(plan, ResultsOrPlan):
         return "visual" if suffix in {".xlsx", ".xlsm"} else None

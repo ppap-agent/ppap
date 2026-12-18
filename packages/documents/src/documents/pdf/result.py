@@ -41,6 +41,16 @@ class PageExtraction:
 
 
 @dataclass(frozen=True)
+class PageTileLayout:
+    page_index: int
+    row_offset: int
+    col_offset: int
+    col_count: int
+    band_rows: tuple[float, ...]
+    band_cols: tuple[float, ...]
+
+
+@dataclass(frozen=True)
 class GroupExtraction:
     group_index: int
     pages: tuple[int, ...]
@@ -56,6 +66,8 @@ class GroupExtraction:
     group_diagnostics: tuple[str, ...] = ()
     # Pages (page_index) whose first row the stitcher dropped as a repeated heading; every row of the other pages is kept.
     dropped_headings: tuple[int, ...] = ()
+    tile_layouts: tuple[PageTileLayout, ...] = ()
+    cell_sources: dict[tuple[int, int], tuple[int, list[float]]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -80,6 +92,7 @@ __all__ = [
     "GroupExtraction",
     "OuterTextLine",
     "PageExtraction",
+    "PageTileLayout",
     "PdfSource",
     "TableRegion",
 ]

@@ -289,6 +289,8 @@ def _run_group(
                         chunk_diagnostics.append(f"stitch split before page={stopped_page} due to column_overflow (cells right of the first page's columns)")
                     else:
                         chunk_diagnostics.append(f"stitch split before page={stopped_page} due to remap overlap")
+            if outcome.tile_layouts:
+                chunk_diagnostics.append(f"stitch_2d_tiles pages={len(outcome.tile_layouts)}")
             success = bool(outcome.table_grid.rows and outcome.table_grid.cols and outcome.table_grid.cells)
             split_groups.append(
                 GroupExtraction(
@@ -305,6 +307,8 @@ def _run_group(
                     group_label=group_label,
                     group_diagnostics=tuple(chunk_diagnostics),
                     dropped_headings=outcome.dropped_headings,
+                    tile_layouts=outcome.tile_layouts,
+                    cell_sources=outcome.cell_sources,
                 )
             )
             cursor += consumed_page_count

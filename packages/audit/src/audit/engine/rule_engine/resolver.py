@@ -171,6 +171,37 @@ def _is_better_row(
     return current is None or candidate > current
 
 
+def _adjacent_split_candidates(
+    ops: ExcelOps,
+    ws: Worksheet,
+    row: int,
+    cols: tuple[int, ...],
+    col_end: int,
+    *,
+    excluded_cols: set[int] | None = None,
+) -> list[tuple[int, str]]:
+    """Recover a single heading split across two horizontally adjacent unmerged cells (e.g. a vertical page seam)."""
+    candidates: list[tuple[int, str]] = []
+    valid_cols = [c for c in cols if c <= col_end]
+    for idx in range(len(valid_cols) - 1):
+        left_col = valid_cols[idx]
+        right_col = valid_cols[idx + 1]
+        if excluded_cols and (left_col in excluded_cols or right_col in excluded_cols):
+            continue
+        merge = ops.get_detailed_merge_info(ws, row, left_col)
+        left_end = merge.max_col if merge else left_col
+        if right_col != left_end + 1:
+            continue
+        left_text = _compact_text(_header_text(_read_cell_text(ops, ws, row, left_col)))
+        right_text = _compact_text(_header_text(_read_cell_text(ops, ws, row, right_col)))
+        if not left_text or not right_text:
+            continue
+        candidates.append((left_col, left_text + right_text))
+        if len(left_text) >= 2 and len(right_text) >= 2 and left_text[-1] == right_text[0]:
+            candidates.append((left_col, left_text + right_text[1:]))
+    return candidates
+
+
 def find_header_row(
     ops: ExcelOps,
     ws: Worksheet,
@@ -191,10 +222,15 @@ def find_header_row(
     index = ops.effective_row_columns(ws)
     for row in sorted(r for r in index if r <= row_end):
         labels = [_header_text(text) for col in index[row] if col <= col_end and (text := _read_cell_text(ops, ws, row, col))]
+        split_labels = [joined for _, joined in _adjacent_split_candidates(ops, ws, row, index[row], col_end)]
         row_hits = 0
         row_score = 0
         for aliases in normalized_keyword_map.values():
             rank = max((_match_rank(label, aliases, compact_exact=compact_match) for label in labels), default=0)
+            if rank == 0 and split_labels:
+                compact_aliases = {_compact_text(alias) for alias in aliases if len(_compact_text(alias)) >= 3}
+                if any(joined in compact_aliases for joined in split_labels):
+                    rank = 1
             if rank > 0:
                 row_hits += 1
                 row_score += rank
@@ -255,6 +291,31 @@ def find_columns_near_header(
                     mapping[name] = (row, col)
                 elif require_unique and score == scores[name] and name in mapping and mapping[name][1] != col:
                     del mapping[name]
+    unresolved = [name for name in normalized_aliases if name not in scores]
+    if unresolved:
+        claimed_by_row: dict[int, set[int]] = {}
+        for r, c in mapping.values():
+            claimed_by_row.setdefault(r, set()).add(c)
+        for row in range(row_start, row_end + 1):
+            row_cols = index.get(row, ())
+            if len(row_cols) < 2:
+                continue
+            pairs = _adjacent_split_candidates(ops, ws, row, row_cols, col_end, excluded_cols=claimed_by_row.get(row))
+            if not pairs:
+                continue
+            for name in unresolved:
+                compact_aliases = {_compact_text(alias) for alias in normalized_aliases[name] if len(_compact_text(alias)) >= 3}
+                if not compact_aliases:
+                    continue
+                for left_col, joined in pairs:
+                    if joined not in compact_aliases:
+                        continue
+                    score = (1, -abs(row - header_row))
+                    if name not in scores or score > scores[name]:
+                        scores[name] = score
+                        mapping[name] = (row, left_col)
+                    elif require_unique and score == scores[name] and name in mapping and mapping[name][1] != left_col:
+                        del mapping[name]
     return mapping, keyword_map.keys() - scores.keys()
 
 
