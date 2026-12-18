@@ -508,7 +508,10 @@ def test_own_flow_scope_excludes_a_confirmed_different_part(tmp_path):
     other = flow("other", "P2", "外协：电镀")
     unresolved = flow("unknown", "", "外协：电镀")
     assert check(own).status == "PASS"
-    assert check(other).status == "NA"
+    mismatched = check(other)
+    assert mismatched.status == "NG"
+    mismatch_proof = sound(mismatched, "list.xlsx")
+    assert any(getattr(p, "left_value", None) == "P1" and getattr(p, "right_value", None) == "P2" for p in mismatch_proof.proof_points())
     joined = check(own, other)
     assert joined.status == "PASS", joined.suggestions
     assert "电镀" not in joined.suggestions and not sound(joined, "list.xlsx").proof_points()

@@ -91,6 +91,7 @@ def _text(value: Any) -> str:
 
 
 _AIRTIGHT_NAMES = frozenset({"气密", "气密性检测", "气检"})
+_LASER_MARKING_NAMES = frozenset({"激光打码", "激光打标"})
 
 
 # A drawing layer or rendering that could not be read or converted: the chart is then not completely read.
@@ -494,8 +495,11 @@ class Chart(TableRead):
     @staticmethod
     def station_name_key(name: str) -> str:
         # Whole names only: do not erase the tested object from a qualified name.
-        if compact(name) in _AIRTIGHT_NAMES:
+        folded = compact(name)
+        if folded in _AIRTIGHT_NAMES:
             return "气密"
+        if folded in _LASER_MARKING_NAMES:
+            return "激光打标"
         return _text(name)
 
     def station_target_header(self, label: str) -> bool:

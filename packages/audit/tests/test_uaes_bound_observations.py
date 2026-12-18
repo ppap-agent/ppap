@@ -61,15 +61,20 @@ def test_bytes_not_filename(tmp_path, suffix, encoding, status):
     assert photo(path).status == status
 
 
-@pytest.mark.parametrize(("slots", "seals", "status"), [(False, False, "UNABLE"), (True, True, "NG"), (False, True, "NG"), (True, False, "NG")])
+@pytest.mark.parametrize(
+    ("slots", "seals", "status"),
+    [(False, False, "UNABLE"), ("absent", False, "UNABLE"), ("absent", True, "NG"), (False, True, "NG"), ("blank", False, "NG")],
+)
 def test_coverage_of_each_obligation(tmp_path, monkeypatch, slots, seals, status):
     path = tmp_path / "document.pdf"
     with fitz.open() as doc:
         doc.new_page().insert_text((40, 40), "terms")
         doc.save(path)
+    blank = [{"kind": "supplier_slot", "label": "供方签字", "state": "blank", "bbox": [0.1, 0.1, 0.4, 0.2]}] if slots == "blank" else []
+    party = "present" if slots == "blank" else "absent" if slots == "absent" else "unclear"
     monkeypatch.setattr(
         "audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts",
-        lambda *a, **k: {"pages": [{"page": 1, "party_slots": "absent" if slots else "unclear", "seals_complete": seals, "objects": []}]},
+        lambda *a, **k: {"pages": [{"page": 1, "party_slots": party, "seals_complete": seals, "objects": blank}]} if k["response_schema"]["name"] == "order_fields" else {"visible": True},
     )
     result = order(path)
     assert result.status == status, result.suggestions

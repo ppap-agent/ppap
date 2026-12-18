@@ -43,8 +43,27 @@ def stamp_crop(page, box):
     """Include a clipped edge only when the proposed crop isolates one printed image."""
     import fitz
 
-    images = (fitz.Rect(rect) & page.rect for kind, rect in page.get_bboxlog() if kind == "fill-image")
-    candidates = [image for image in images if (image & box).get_area() > 0.5 * max(image.get_area(), box.get_area())]
+    box_area = box.get_area()
+    if box_area <= 0:
+        return box
+    images = [fitz.Rect(rect) & page.rect for kind, rect in page.get_bboxlog() if kind == "fill-image"]
+    candidates = [
+        image
+        for image in images
+        if image.get_area() > 0
+        and ((image & box).get_area() > 0.5 * max(image.get_area(), box_area) or ((image & box).get_area() >= 0.75 * box_area and (image & box).get_area() >= 0.2 * image.get_area()))
+    ]
+    if len(candidates) > 1:
+
+        def iou(rect):
+            inter = (rect & box).get_area()
+            union = rect.get_area() + box_area - inter
+            return inter / union if union > 0 else 0.0
+
+        smallest = min(candidates, key=lambda rect: rect.get_area())
+        others = [rect for rect in candidates if rect is not smallest]
+        if all(smallest.get_area() < 0.8 * other.get_area() and iou(smallest) > iou(other) for other in others):
+            candidates = [smallest]
     return candidates[0] | box if len(candidates) == 1 else box
 
 
@@ -96,7 +115,7 @@ def confirm_box(page, box, kind, state):
     desc = {
         "supplier_slot": "明确供方标记的负责人签字栏",
         "customer_slot": "明确需方标记的负责人签字栏",
-        "controlled_stamp": "真实受控印迹，章内受控标识可读，不是表格标签或商标",
+        "controlled_stamp": "受控章印迹（含半透明电子受控章，即使与表格线或工程图线条叠压），章内受控标识（如受控、CONTROLLED、EN 受控、EN CONTROL）可辨认，不是普通表格标签、账号水印或商标",
         "contract_seal": "写有合同字样的真实印章，且在图中可见的供方签署栏",
         "unreadable_stamp": "确实有疑似实体印迹图形，但印内标识客观不可辨，不是空栏、商标、水印或裁切不全",
     }

@@ -1171,7 +1171,7 @@ def test_submission_note_uses_the_same_statement_and_scope_as_the_flow(tmp_path,
     [
         ("绕线", "自动绕线", "UNABLE", True),
         ("绕线", "绕线（Winding）", "UNABLE", True),
-        ("绕线", "绕线后去毛刺", "UNABLE", False),
+        ("绕线", "绕线后去毛刺", "NG", False),
         ("喷砂", "喷丸", "NG", False),
     ],
 )
@@ -1274,3 +1274,39 @@ def test_materials_drawing_anchors_handles_ole_and_vml_shapes(tmp_path, has_unpl
     path.write_bytes(out.getvalue())
 
     assert drawing_anchors(str(path), "清单") == expected
+
+
+def test_pfmea_operation_coverage_fails_on_foreign_part_flow_and_ignores_it_when_own_flow_exists(tmp_path):
+    from audit.checker_lib.uaes.process_flow import Chart
+
+    assert Chart.station_name_key("激光打码") == Chart.station_name_key("激光打标")
+    pf = write_book(
+        tmp_path / "pfmea.xlsx",
+        ("PFMEA", [["零件号", "P-100"], ["工序号", *ANALYSIS], ["10", "压接", "", "连接松脱", "夹持偏移", 5, 4, 6, "SC"]]),
+    )
+    wrong_flow = write_book(
+        tmp_path / "wrong.xlsx",
+        ("过程流程图", [["零件号", "P-999"], ["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "电镀"], ["20", "○", "热处理"]]),
+    )
+    mismatch = checked(cover_by_number_and_name, pf, batch("过程流程图", wrong_flow))
+    assert mismatch.status == "NG", mismatch.suggestions
+    assert "电镀" not in mismatch.suggestions and "热处理" not in mismatch.suggestions
+
+    own_flow = write_book(
+        tmp_path / "own.xlsx",
+        ("过程流程图", [["零件号", "P-100"], ["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "压接"]]),
+    )
+    both = GroupContextInput(
+        by_audit_id={
+            "wrong": AuditInput(audit_id="wrong", file_url=str(wrong_flow)),
+            "own": AuditInput(audit_id="own", file_url=str(own_flow)),
+        },
+        by_doc_type={
+            "过程流程图": [
+                AuditInput(audit_id="wrong", file_url=str(wrong_flow)),
+                AuditInput(audit_id="own", file_url=str(own_flow)),
+            ]
+        },
+    )
+    passed = checked(cover_by_number_and_name, pf, both)
+    assert passed.status == "PASS", passed.suggestions

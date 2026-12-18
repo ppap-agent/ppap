@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
-from typing import Literal
+from typing import Any, Literal
 
 from audit.checker_lib.uaes.capability import (
     _EMPTY,
@@ -58,6 +58,7 @@ from audit.proofs import (
     ReadScope,
     RelationCheckpoint,
     ResultsOrPlan,
+    SupplyDefect,
     TableHeader,
     Undetermined,
     Violated,
@@ -67,8 +68,9 @@ from audit.proofs import (
 from audit.tools import survey
 from audit.tools.audit_diagnostics import LocatedComponents, operand_sources
 from audit.tools.audit_ir import Read, Unread, check_scalar
-from audit.tools.batch import kind_matches, original_name, related_files, unidentified_files
-from audit.tools.compare import all_of, any_of, compact, inline_field_value, missing
+from audit.tools.batch import kind_matches, original_name, related_files, unidentified_files, version_of
+from audit.tools.compare import all_of, any_of, compact, inline_field_value, missing, part_number_in_excerpt
+from audit.tools.part_consensus import has_batch_part_consensus
 from audit.tools.quantity_ir import TextAt, format_amount, parse_spec
 from audit.tools.read import worksheets
 from audit.tools.records import single
@@ -84,6 +86,15 @@ DIRECTORY_PAGE = "过程能力分析报告必须包含目录页"
 STUDY_COMPLETE = "目录有记录、报告内无对应研究页或研究页无可读能力值的，按“报告未齐套”判不通过"
 DRAWING_COVERAGE = "均须能在能力研究报告中找到对应研究页；缺失即不通过"
 DRAWING_SPEC = "名义值、上公差、下公差须分别数值相同"
+DRAWING_PART_MISMATCH = "同批次已提交图纸，但其零件号（物料编号）与本文件不一致、且同批次送审资料无据证实总成与子件或版本对应关系的，按比对源错配判不通过"
+
+
+def _written_part(part: str, source: EvidenceSource | None) -> str:
+    if source is None:
+        return part
+    pattern = r"\s*".join(map(re.escape, "".join(part.split())))
+    hit = re.search(pattern, source.excerpt)
+    return hit.group(0).strip() if hit else part
 
 
 def _part(read: ReportTableReads, *outcomes: PointOutcome, summary: str = "", notes: Iterable[str] = ()) -> ClauseProof:
@@ -882,15 +893,81 @@ def compare_coverage(read: ReportTableReads, scoped: DirectorySources, absent: s
     return _part(read, *outcomes, *gaps)
 
 
-def report_part(read: ReportTableReads) -> str | None:
-    """The part number this report's directory states, written as it is apart from layout spaces."""
+def report_part_with_sources(read: ReportTableReads) -> tuple[str | None, tuple[EvidenceSource, ...]]:
+    """The part number this report states (from its directory sheet first, else unified across study sheets) and its cell witnesses."""
+    if read.scope.workbook is None:
+        return None, ()
+    dirs = read.directory_sheets(read.scope)
+    if len(dirs) == 1:
+        operands: dict[str, EvidenceSource] = {}
+        values = read.identities(dirs[0], PART_LABELS, operands=operands)
+        raw = single(tuple(values))
+        if raw:
+            return layout_id(raw), (operands[raw],) if raw in operands else ()
     try:
-        own = read.directory(read.scope) if read.scope.workbook is not None else None
+        own = read.directory(read.scope)
     except ReadAbort as stop:
         if stop.decision != Decision.UNABLE:
             raise
-        return None
-    return layout_id(own[0]) if own and own[0] else None
+        own = None
+    if own and own[0]:
+        return layout_id(own[0]), ()
+    if not dirs:
+        operands = {}
+        values = set()
+        for sheet in worksheets(read.scope):
+            values.update(read.identities(sheet, PART_LABELS, operands=operands))
+        if len({layout_id(v) for v in values}) == 1 and values:
+            raw = next(iter(values))
+            sources = tuple(src for val, src in operands.items() if layout_id(val) == layout_id(raw))
+            return layout_id(raw), sources
+    return None, ()
+
+
+def report_part(read: ReportTableReads) -> str | None:
+    """The part number this report's directory states, written as it is apart from layout spaces."""
+    return report_part_with_sources(read)[0]
+
+
+def _drawing_part_violation(
+    read: ReportTableReads,
+    own_part: str,
+    own_sources: tuple[EvidenceSource, ...],
+    peer: AuditInput,
+    peer_part: str,
+    peer_source: EvidenceSource | None,
+) -> PointOutcome:
+    own_site = next((s for s in own_sources if part_number_in_excerpt(own_part, s.excerpt)), own_sources[0] if own_sources else None)
+    peer_version = version_of(peer)
+    if (
+        own_site is not None
+        and peer_source is not None
+        and has_batch_part_consensus(read.batch, own_version=read.doc.file_version_id, own_part=own_part, peer_version=peer_version, peer_part=peer_part, case_sensitive=True)
+    ):
+        candidate = SupplyDefect(
+            point_id=f"wrong-document:图纸:{own_part}:{peer_source.file_version_id}:{peer_source.locator.model_dump_json()}",
+            merge_scope="batch",
+            mode="wrong_part",
+            document="图纸",
+            part_number=own_part,
+            found_part_number=peer_part,
+            checked_versions=(read.doc.file_version_id, peer_source.file_version_id),
+            sources=(own_site, peer_source),
+        )
+        if candidate.binds_part_pair(read.doc.file_version_id, {}):
+            return Violated(defect=candidate)
+    own_written = _written_part(own_part, own_site)
+    peer_written = _written_part(peer_part, peer_source)
+    return observed_conflict(
+        f"drawing-part-mismatch:{peer_version}:{peer_part}",
+        "零件号",
+        DRAWING_PART_MISMATCH,
+        "过程能力研究报告与同批图纸的零件号（物料编号）一致",
+        f"过程能力研究报告零件号为“{own_written}”，图纸《{original_name(peer)}》零件号（物料编号）为“{peer_written}”，属比对源错配",
+        ("过程能力研究报告", own_written, own_site),
+        ("图纸", peer_written, peer_source),
+        own_sources,
+    )
 
 
 def drawing_identity(read: ReportTableReads, item: AuditInput, pages: list | None = None) -> tuple[str, set[str], str, str]:
@@ -943,22 +1020,42 @@ def complete_key_agreement(read: ReportTableReads, requirement: DrawingCoverage)
         return table_not_applicable(read, "同批次未提交图纸，本条无判定对象（缺件仅在包级计数）。")
     # A drawing whose title block states another number, compared as written (layout spaces aside), is another part's
     # drawing: for this report the batch then holds no drawing of its own part.
-    part = report_part(read)
+    part, part_sources = report_part_with_sources(read)
     if part:
         own, foreign = [], []
+        foreign_items: list[tuple[AuditInput, str, EvidenceSource | None]] = []
         for item in drawings:
-            kind, numbers, _where, field = drawing_identity(read, item, read_pages.get(item.audit_id))
+            item_pages = read_pages.get(item.audit_id)
+            if item_pages is None and str(item.file_url).lower().endswith(".pdf"):
+                try:
+                    item_pages = read.drawing_page_types(item)
+                except ReadAbort as stop:
+                    if stop.decision == Decision.ERR:
+                        raise
+                    item_pages = [{"kind": "unknown", "where": stop.message}]
+            if item_pages is not None:
+                kind, numbers, _where, field = drawing_identity_of(item_pages)
+            else:
+                kind, numbers, _where, field = drawing_identity(read, item, None)
             if kind == "parts_list":
                 continue
             if kind == "drawing" and part not in numbers:
                 foreign.append(f"《{original_name(item)}》{field}{'、'.join(sorted(numbers))}")
+                first: dict[str, Any] = next((p for p in (item_pages or ()) if p.get("kind") == "drawing"), {})
+                role_key = "part_number" if first.get("part_field") else "number"
+                peer_site = first.get("sites", {}).get(role_key)
+                for found_num in sorted(numbers):
+                    foreign_items.append((item, found_num, peer_site))
             else:
                 own.append(item)
         if not own:
             if unresolved:
                 return table_unread(read, "drawing-types", "同批次原件的类型", "同批次有未识别类型的原件，尚不能从原件确认是否为图纸：" + "、".join(unresolved[:4]) + "；不能排除其中有本零件的图纸。")
-            basis = f"同批图纸{'；'.join(foreign)}，与本报告零件号{part}不同，不是本零件的图纸；" if foreign else "同批归为图纸的原件只有零件清单；"
-            return table_not_applicable(read, f"{basis}同批没有提交本零件的图纸，本条无判定对象（缺件仅在包级计数）。")
+            if not foreign_items:
+                return table_not_applicable(read, "同批归为图纸的原件只有零件清单；同批没有提交本零件的图纸，本条无判定对象（缺件仅在包级计数）。")
+            violations = [_drawing_part_violation(read, part, part_sources, item, found_num, peer_site) for item, found_num, peer_site in foreign_items]
+            note = f"比对源错配：本报告零件号为“{part}”，同批图纸{'；'.join(foreign)}，零件号不一致且无总成与子件或版本对应依据，请核对并统一文件零件号或换交匹配版本"
+            return table_proof(read, violations, (note,))
         drawings = own
     # A PDF watermark or OCR numbers cannot establish an exhaustive drawing baseline. The
     # narrow structured path requires a drawing explicitly enumerating all marked characteristics.
@@ -977,10 +1074,17 @@ def complete_key_agreement(read: ReportTableReads, requirement: DrawingCoverage)
             return table_unread(read, "drawing-table", "图纸的特殊特性标注表", "图纸未能识别为完整的特殊特性标注表。")
         # Without a part-number field, the drawing's 图号 states its part number (identity.drawing_parts).
         part_field = read.labelled(sheet, PART_LABELS)
-        numbers = set() if part_field else read.identities(sheet, DRAWING_NUMBER_LABELS)
-        drawing_part = single(tuple(drawing_parts(read.identities(sheet, PART_LABELS), numbers, part_field=part_field)))
+        drawing_operands: dict[str, EvidenceSource] = {}
+        raw_parts = read.identities(sheet, PART_LABELS, operands=drawing_operands)
+        numbers = set() if part_field else read.identities(sheet, DRAWING_NUMBER_LABELS, operands=drawing_operands)
+        drawing_part = single(tuple(drawing_parts(raw_parts, numbers, part_field=part_field)))
         if part and drawing_part and drawing_part != layout_id(part) and not unresolved:
-            return table_not_applicable(read, f"同批图纸零件号{drawing_part}与本报告零件号{part}不同，不是本零件的图纸；同批没有提交本零件的图纸，本条无判定对象（缺件仅在包级计数）。")
+            peer_site = next((src for val, src in drawing_operands.items() if layout_id(val) == drawing_part), None)
+            violation = _drawing_part_violation(read, layout_id(part), part_sources, drawings[0], drawing_part, peer_site)
+            note = (
+                f"比对源错配：本报告零件号为“{part}”，同批图纸《{original_name(drawings[0])}》零件号为“{drawing_part}”，零件号不一致且无总成与子件或版本对应依据，请核对并统一文件零件号或换交匹配版本"
+            )
+            return table_proof(read, [violation], (note,))
         if not part or not drawing_part or drawing_part != layout_id(part):
             return table_unread(read, "drawing-part", "图纸与能力研究的零件号", "图纸和能力研究的零件号未核实一致。")
         # The strict same-row read disallows two nominal or tolerance columns from

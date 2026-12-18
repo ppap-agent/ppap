@@ -37,6 +37,7 @@ from audit.checker_lib.uaes.resources.material_list import (
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.checker_lib.uaes.workbook_drawings import native_text_table
 from audit.engine.rule_engine import Decision, ReadAbort
+from audit.kernel.table_receipts import observed_conflict
 from audit.models import EvidenceSource, ExcelCell
 from audit.proofs import (
     ClauseProof,
@@ -59,9 +60,10 @@ from audit.proofs import (
 )
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.audit_ir import Read
-from audit.tools.batch import candidate_files, counterpart_kind_matches, original_name
+from audit.tools.batch import candidate_files, counterpart_kind_matches, original_name, version_of
 from audit.tools.compare import all_of, compact, match_by_keys, missing, part_number_in_excerpt
 from audit.tools.label_binding import bind_label
+from audit.tools.part_consensus import has_batch_part_consensus
 from audit.tools.visual import is_present
 
 READ = partial(read_material_list, resource=combine(DOCUMENT), layouts=PDF_SPECS)
@@ -75,6 +77,15 @@ SEAL = "签署区只有一枚“受控文件”章、没有供应商公司名称
 DRAWING_PROJECT = "同批次必须提交与当前项目、物料编号一致的图纸独立文件"
 DRAWING_FIELDS = "分供方清单中的“零件名称”“零件号”必须分别与该图纸中的“零件名称”“零件号”一致"
 FLOW_COVERAGE = "过程流程图中的外协工序（外协加工、表面处理、热处理、焊接外委、电镀等）与核心原材料，须在分供清单中有对应记录"
+FLOW_PART_MISMATCH = "同批次已提交过程流程图，但其零件号（物料编号）与本文件不一致、且同批次送审资料无据证实总成与子件或版本对应关系的，按比对源错配判不通过"
+
+
+def _written_part(part: str, source: EvidenceSource | None) -> str:
+    if source is None:
+        return part
+    pattern = r"\s*".join(map(re.escape, "".join(part.split())))
+    hit = re.search(pattern, source.excerpt)
+    return hit.group(0).strip() if hit else part
 
 
 def _template_filler(value: Any) -> str | None:
@@ -611,24 +622,26 @@ def process_trace(form: MaterialList, selection: ProcessTrace) -> ClauseProof:
     charts = [item for item in candidate_files(form.batch, form.doc.file_version_id, selection.charts, customer="UAES").items if item.audit_id in typed or not flow_text_absent(item)]
     if not charts:
         return proof(form, [NotApplicable(basis="同批次未提交过程流程图，本条不适用（不记作通过）", witnesses=tuple(form.tables.reads.sources))])
-    fields = tuple(form.tables.cite(sheet, cell.row_index, cell.col_index) for sheet in form.lists(ctx) for cell in form.beside(ctx, sheet, selection.number))
-    part = _trace_part("分供清单", fields)
+    own_fields = tuple(form.tables.cite(sheet, cell.row_index, cell.col_index) for sheet in form.lists(ctx) for cell in form.beside(ctx, sheet, selection.number))
+    part = _trace_part("分供清单", own_fields)
     if isinstance(part, Undetermined):
         return proof(form, [part])
     outcomes: list[Violated | Undetermined] = []
     flows, others = [], []
+    mismatched: list[tuple[Any, str, tuple[EvidenceSource, ...]]] = []
     identified: dict[str, tuple[EvidenceSource, ...]] = {}
     for item in charts:
-        fields = form.flow_parts(ctx, item)
-        value = _trace_part(f"流程图《{original_name(item)}》", fields)
+        peer_fields = form.flow_parts(ctx, item)
+        value = _trace_part(f"流程图《{original_name(item)}》", peer_fields)
         if isinstance(value, Undetermined):
             outcomes.append(value)
         elif part and value and value != part:
             others.append(f"《{original_name(item)}》零件号“{value}”")
+            mismatched.append((item, value, peer_fields))
         else:
             flows.append(item)
             if value:
-                identified[value] = fields
+                identified[value] = peer_fields
     if not part and len(identified) > 1:
         area = tuple(site for group in identified.values() for site in group)
         outcomes.append(gap("trace-parts", "分供清单与流程图的归属", "同批流程图件号不同，清单未指明对应件号，不能跨件归并。", area))
@@ -636,8 +649,45 @@ def process_trace(form: MaterialList, selection: ProcessTrace) -> ClauseProof:
     if not flows:
         if outcomes:
             return proof(form, outcomes)
-        basis = f"清单零件号为“{part}”，同批次的过程流程图{'；'.join(others)}，零件号不同；同批次没有本零件的过程流程图，本条不适用（不记作通过）"
-        return proof(form, [NotApplicable(basis=basis, witnesses=tuple(form.tables.reads.sources))])
+        own_site = next((s for s in own_fields if part and part_number_in_excerpt(part, s.excerpt)), own_fields[0] if own_fields else None)
+        own_written = _written_part(part or "", own_site)
+        for item, value, peer_fields in mismatched:
+            peer_site = next((s for s in peer_fields if part_number_in_excerpt(value, s.excerpt)), peer_fields[0] if peer_fields else None)
+            peer_version = version_of(item)
+            if (
+                part
+                and own_site is not None
+                and peer_site is not None
+                and has_batch_part_consensus(form.batch, own_version=form.doc.file_version_id, own_part=part, peer_version=peer_version, peer_part=value, case_sensitive=True)
+            ):
+                candidate = SupplyDefect(
+                    point_id=f"wrong-document:过程流程图:{part}:{peer_site.file_version_id}:{peer_site.locator.model_dump_json()}",
+                    merge_scope="batch",
+                    mode="wrong_part",
+                    document="过程流程图",
+                    part_number=part,
+                    found_part_number=value,
+                    checked_versions=(form.doc.file_version_id, peer_site.file_version_id),
+                    sources=(own_site, peer_site),
+                )
+                if candidate.binds_part_pair(form.doc.file_version_id, {}):
+                    outcomes.append(Violated(defect=candidate))
+                    continue
+            peer_written = _written_part(value, peer_site)
+            outcomes.append(
+                observed_conflict(
+                    occurrence(f"flow-part-mismatch:{peer_version}", tuple(s for s in (own_site, peer_site) if s is not None)),
+                    "零件号",
+                    FLOW_PART_MISMATCH,
+                    "分供清单与同批过程流程图的零件号（物料编号）一致",
+                    f"分供清单零件号为“{own_written}”，过程流程图《{original_name(item)}》零件号为“{peer_written}”，属比对源错配",
+                    ("分供清单", own_written, own_site),
+                    ("过程流程图", peer_written, peer_site),
+                    (*own_fields, *peer_fields),
+                )
+            )
+        note = f"比对源错配：清单零件号“{part}”，同批次过程流程图{'；'.join(others)}，零件号不一致且无总成与子件或版本对应依据，请核对并统一文件零件号或换交匹配版本"
+        return proof(form, outcomes, (note,))
     records, known = form.trace_records(ctx)
     if not records:
         return proof(form, [*outcomes, gap("trace-list-unread", "分供清单的材料或外协项", "未从分供清单的原件记录行取得材料或外协项名称，不能据此判不存在。")])

@@ -414,7 +414,7 @@ class ReportTableReads(TableRead):
         return self.facts.named(place)
 
     def drawing_page_types(self, item: AuditInput):
-        return drawing_pages(item, read_image=self.transcribe, witness=self.facts.reads.record, cache={}, until_drawing=True)
+        return drawing_pages(item, read_image=self.transcribe, witness=self.facts.reads.record, cache={}, until_drawing=True, located_roles=True)
 
     @staticmethod
     def is_table(item: AuditInput, *, formats: frozenset[str] = TABLE_FORMATS) -> bool:

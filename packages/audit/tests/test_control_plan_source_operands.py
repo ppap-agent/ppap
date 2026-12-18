@@ -561,6 +561,32 @@ def test_a_controlled_dimension_does_not_settle_another_rows_unknown_operation(t
     assert any(s.locator.cell == "A3" for outcome in item.proof.outcomes if isinstance(outcome, Undetermined) for s in outcome.gap.sources)
 
 
+@pytest.mark.parametrize(
+    ("prev_op", "op", "mark", "spec", "control", "expected"),
+    [
+        ("冲压", "过程检验", "SC", "【7】35±0.1", "SC尺寸SPC管控", "PASS"),
+        ("冲压", "过程检验", "SC", "【7】35±0.1", "首末件检验", "NG"),
+        ("", "冲压", "SC", "φ13.8 +0.1/-0.05", "首末件检验", "NG"),
+        ("冲压", "过程检验", "※", "【7】35±0.1", "首末件检验", "NA"),
+        ("冲压", "过程检验", "SC", "推出力＞200N", "首末件检验", "NA"),
+        ("冲压", "过程检验", "SC", "毛刺＜0.1mm", "首末件检验", "NA"),
+        ("压装", "出货检验", "SC", "【7】35±0.1", "首末件检验", "NA"),
+        ("", "压盖入库检验", "SC", "【1】14.15±0.05", "首末件检验", "NA"),
+    ],
+)
+def test_blank_characteristic_name_racetrack_rows_in_manufacturing_and_following_in_process_inspection(tmp_path, prev_op, op, mark, spec, control, expected):
+    head = (OP, MEASURE, "产品特性", "规格/描述", "特殊特性", "控制方法")
+    prefix = [(prev_op, "模具", "送料步距", "参考作业指导书", "", "首检")] if prev_op else []
+    p = plan(tmp_path, head, *prefix, (op, "CMM", "", spec, mark, control))
+    item = cp.clause_5(p)
+    assert item.status == expected, item.suggestions
+    if expected in ("PASS", "NG"):
+        assert "请补填特性名称" in item.suggestions
+    if expected == "NG":
+        (point,) = defects(item.proof)
+        assert spec in point.observation
+
+
 def test_a_failed_capability_row_keeps_a_separate_unconfirmed_control(tmp_path):
     head = (OP, MEASURE, "产品特性", "规格/描述", "特殊特性", "控制方法")
     p = plan(tmp_path, head, ("机加工", "量规", "外径", "Φ10±0.1", "SC", "首件"), ("机加工", "量规", "长度", "20±0.2", "SC", "用于SPC培训的示例"))

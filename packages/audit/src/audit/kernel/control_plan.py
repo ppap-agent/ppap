@@ -42,9 +42,9 @@ from audit.checker_lib.uaes.control_plan import (
     _independent_name,
     _key,
     _manual_only,
-    _manufacturing,
     _marks,
     _plan_stage,
+    _racetrack_operation,
     _read_rows,
     _row_fields,
     _sampling,
@@ -52,6 +52,7 @@ from audit.checker_lib.uaes.control_plan import (
     _spec_like,
     _text,
     _tolerance,
+    _unnamed_dimension_spec,
     _without_documents,
     batch_interval,
     calendar_period,
@@ -880,6 +881,27 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
         return not temperature(row) and _dimension(read.spanned(row, *selection.fields))
 
     control_roles = ("评价测量技术", "CP频率", "CP控制方法")
+    operation_headers = ("工序名称", "操作描述", "过程名称", "processname", "operationdescription")
+
+    def previous_operation(row: PlanRow) -> str:
+        if row.sheet is None or "工序名称" not in row.columns:
+            return ""
+        col = row.columns["工序名称"]
+        own_keys = {compact(name) for name in ((row.operation,) if row.operation else row.candidates) if compact(name)}
+        for r in range(row.row - 1, 0, -1):
+            val = str(row.sheet.cell(r, col).value() or "").strip()
+            key = compact(val)
+            if not key or key in own_keys:
+                continue
+            if any(h in key for h in operation_headers):
+                break
+            return val
+        return ""
+
+    def row_in_scope(row: PlanRow) -> bool | None:
+        prev = previous_operation(row)
+        operations = {_racetrack_operation(name, prev) for name in row.owners()}
+        return operations.pop() if len(operations) == 1 else None
 
     def asserted(row: PlanRow, role: str) -> bool | None:
         # “X-ray” denotes an inspection, while “1次/4H）SPC控制” starts a separate control after the bracket.
@@ -889,10 +911,16 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
     def capability(row: PlanRow) -> bool | None:
         return any_of(asserted(row, role) for role in control_roles)
 
+    def blank_name_dimension(row: PlanRow) -> bool:
+        return not read.spanned(row, *selection.names).strip() and filled(row, "CP规格公差") and _unnamed_dimension_spec(read.spanned(row, "CP规格公差"))
+
     def manufacturing_dimension(row: PlanRow) -> bool | None:
-        operations = {_manufacturing(name) for name in row.owners()}
-        owner = operations.pop() if len(operations) == 1 else None
-        return all_of((filled(row, *selection.names), filled(row, "CP规格公差"), dimension(row), owner))
+        owner = row_in_scope(row)
+        if filled(row, *selection.names):
+            return all_of((filled(row, "CP规格公差"), dimension(row), owner))
+        if blank_name_dimension(row):
+            return all_of((True, owner))
+        return False
 
     notes = [row for row in rows if _fold(read.spanned(row, "CP特殊特性")) == "※"]
     legends = {sheet: read.racetrack_legend(sheet) for sheet in {row.sheet for row in notes if row.sheet is not None}}
@@ -955,12 +983,13 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
         else ""
     )
 
-    def with_reminder(proof: ClauseProof) -> ClauseProof:
-        return proof.model_copy(update={"notes": (*proof.notes, reminder.rstrip("。"))}) if reminder else proof
+    def with_reminder(proof: ClauseProof, *extra_notes: str) -> ClauseProof:
+        extra = tuple(note.rstrip("。") for note in (reminder, *extra_notes) if note)
+        return proof.model_copy(update={"notes": (*proof.notes, *extra)}) if extra else proof
 
     def unread_identity(row: PlanRow) -> bool:
         # Text only: a manufacturing row naming a characteristic whose mark or specification has no text.
-        if not filled(row, *selection.names) or temperature(row) or not any(_manufacturing(name) for name in row.owners()):
+        if not filled(row, *selection.names) or temperature(row) or not any(_racetrack_operation(name, previous_operation(row)) for name in row.owners()):
             return False
         if filled(row, "CP特殊特性"):
             return not filled(row, "CP规格公差")
@@ -968,6 +997,11 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
 
     states = [(row, all_of((manufacturing_dimension(row), written_mark(row)))) for row in rows]
     racetracks = [row for row, state in states if state is True]
+    unnamed_racetracks = [row for row in racetracks if not read.spanned(row, *selection.names).strip()]
+    unnamed_note = ""
+    if unnamed_racetracks:
+        unnamed_examples = "、".join(f"{read.at(row, 'CP特殊特性', 'CP规格公差')}“{' '.join(read.spanned(row, 'CP规格公差').split())}”" for row in unnamed_racetracks[:3])
+        unnamed_note = f"提示：{len(unnamed_racetracks)}个跑道尺寸行（如{unnamed_examples}）的“产品/过程特性”栏留空，请补填特性名称。"
     points: list[PointOutcome] = []
     if opened:
         points.append(_gap("capability-scope", "图纸或PGQP1的明示能力要求", "；".join(opened), read.windows(pending, *selection.fields, "CP特殊特性")))
@@ -980,7 +1014,6 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
             return with_reminder(_proof(read, points))
         if not rows or read.facts.limitation or read.graphic_in_blank(rows, "CP规格公差") or read.graphic_in_blank(rows, "CP产品特性") or read.graphic_in_blank(rows, "CP过程特性"):
             return with_reminder(_undecided(read, "控制计划的特性或规格栏未能完整读取，不能据此认定该零件没有定量尺寸特性。", key="characteristic-columns", label="控制计划的特性与规格栏"))
-        # 修订 6 (literal identification): a row whose characteristic name is blank is no race-track row. It stays a reminder.
         incomplete = [
             row
             for row in rows
@@ -988,7 +1021,7 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
             and _spec_like(read.spanned(row, "CP规格公差"))
             and not temperature(row)
             and written_mark(row)
-            and any(_manufacturing(op) for op in row.owners())
+            and any(_racetrack_operation(op, previous_operation(row)) for op in row.owners())
         ]
         hint = "提示：请供应商在控制计划或提交说明中书面确认加工或制造工序是否确无应管控的定量尺寸特性。"
         if incomplete:
@@ -1034,11 +1067,14 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
             continue
         identity = ["工序名称", *(role for role in (*selection.names, "CP特殊特性", "CP规格公差") if filled(row, role))]
         controls = [read.windows([row], role) for role in control_roles if role in row.columns]
+        raw_name = read.spanned(row, *selection.names).strip()
+        spec_text = " ".join(read.spanned(row, "CP规格公差").split())
+        subject = f"“{_said(raw_name)}”" if raw_name else f"规格“{spec_text}”（产品/过程特性栏留空）"
         point = _observed(
             CP5_QUOTE,
             f"capability:{row.where}",
             "该跑道尺寸行的“评价测量技术”“频率”“控制方法”中至少一列写明 SPC／控制图／X-R／Cpk／Ppk 等过程能力管控要求",
-            f"“{_said(read.spanned(row, *selection.names))}”的评价测量技术、频率、控制方法中没有写 SPC、控制图、X-R、Cpk、Ppk 等",
+            f"{subject}的评价测量技术、频率、控制方法中没有写 SPC、控制图、X-R、Cpk、Ppk 等",
             *(read.windows([row], role) for role in identity),
             *((explicit[id(row)],) if id(row) in explicit else ()),
             tuple(source for group in controls for source in group) if all(controls) else (),
@@ -1049,9 +1085,9 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
             points.append(_gap(f"capability:{row.where}", "跑道尺寸行的过程能力管控", reason))
         else:
             points.append(point)
-            verified.append(f"{where}“{read.spanned(row, *selection.names).strip()}”")
+            verified.append(f"{where}{subject}")
     if not verified:
-        return with_reminder(_proof(read, points))
+        return with_reminder(_proof(read, points), unnamed_note)
     listed = "、".join(verified[:8]) + ("等" if len(verified) > 8 else "")
     tail = "；另有待核实项：" + "；".join(dict.fromkeys(opened)) if opened else "。"
     return with_reminder(
@@ -1066,7 +1102,8 @@ def capability_control(read: PlanFacts, selection: CapabilityControl) -> ClauseP
             and not any(state is False and capability(row) is not True and unread_identity(row) for row, state in states),
             key="capability",
             requirement="跑道尺寸行的“评价测量技术”“频率”“控制方法”中至少一列写明 SPC／控制图／X-R／Cpk／Ppk 等过程能力管控要求",
-        )
+        ),
+        unnamed_note,
     )
 
 

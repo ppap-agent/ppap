@@ -1521,3 +1521,39 @@ def test_only_a_matching_pgqp1_graphic_blocks_report_target_fallback(tmp_path, p
     if expected == "UNABLE":
         (gap,) = found(result, UnreadGap)
         assert (plan.stem, "PGQP1", "B3") in where(gap)
+
+
+@pytest.mark.parametrize("with_consensus", [False, True])
+def test_drawing_coverage_fails_on_foreign_part_drawing_without_cross_part_feature_diff(tmp_path, with_consensus):
+    from pathlib import Path
+
+    from audit.proofs import ConflictDefect
+
+    path = source(tmp_path / "report.xlsx", {"目录": [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"]], "研究": report()})
+    drawing = source(
+        tmp_path / "drawing.xlsx",
+        {"图纸全部特殊特性": [["零件号", "XY-9"], ["特性名称", "特性类型", "尺寸规格(mm)"], ["孔深", "定量", "5±0.1"]]},
+    )
+    peers = {"图纸": drawing}
+    if with_consensus:
+        peers["控制计划"] = source(tmp_path / "cp.xlsx", {"控制计划": [["零件号", "AB-9"]]})
+    batch = audit_batch(**peers)
+    result = complete_key_agreement(path, batch)
+    assert result.status == "NG", result.suggestions
+    rule = next(row["rule_to_check"] for row in leaf_rules("UAES", "U06")["rules"] if row["id"] == "PCE:6")
+    files = {path.name: path, **{fid: Path(item.file_url) for fid, item in batch.by_audit_id.items()}}
+    checked = ProofChecker.check_evidence(
+        result.proof,
+        target_version=path.name,
+        allowed_versions=set(files),
+        rule_text=rule,
+        text_reader=proof_text_reader(files),
+    )
+    assert checked.ok, checked.errors
+    assert "孔深" not in result.suggestions
+    if with_consensus:
+        (point,) = found(result, SupplyDefect)
+        assert (point.mode, point.part_number, point.found_part_number) == ("wrong_part", "AB-9", "XY-9")
+    else:
+        (point,) = found(result, ConflictDefect)
+        assert (point.left_value, point.right_value) == ("AB-9", "XY-9")

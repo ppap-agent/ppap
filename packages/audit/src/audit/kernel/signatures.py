@@ -49,16 +49,24 @@ def prove_signatures(doc: Original, rule: OrderSignatures, facts: SignatureFacts
 
     roles = {"supplier": "供方", "customer": "需方"}
     absent: dict[str, tuple[EvidenceSource, ...]] = {}
-    signature_basis = "未见供需双方均有负责人签字"
+    signature_basis = "已设的责任签署栏未见对应负责人签字"
     seal_basis = "原件未见受控章或供方签署栏合同章。"
     blank_basis = "存在已设但空白未签的供需责任签署栏，签署不闭环。"
+    both_signed = False
+    has_slots = False
     if isinstance(reading, VisualReading):
         if doc.path.suffix.lower() == ".pdf":
             raise ClauseReadError("PDF 缺少逐页观察。", facts.evidence)
         blanks = reading.witnesses("blank", True)
         illegible = reading.witnesses("unreadable_imprint", True)
-        absent = {key: reading.witnesses(key, False) for key in roles if reading.state(key) == "absent"}
-        missing_signatures = any(reading.state(key) in ("unknown", "unreadable") for key in (*roles, "blank"))
+        absent = {key: reading.witnesses(key, False) or reading.witnesses(f"{key}_slot", True) for key in roles if reading.state(f"{key}_slot") == "present" and reading.state(key) == "absent"}
+        missing_signatures = reading.state("blank") in ("unknown", "unreadable") or any(
+            reading.state(key) != "present"
+            and (reading.state(f"{key}_slot") in ("unknown", "unreadable") or (reading.state(f"{key}_slot") == "present" and reading.state(key) in ("unknown", "unreadable")))
+            for key in roles
+        )
+        both_signed = all(reading.state(key) == "present" for key in roles)
+        has_slots = any(reading.state(f"{key}_slot") == "present" or reading.state(key) == "present" for key in roles)
         alternatives = ("controlled", "contract")
         confirmed = tuple(s for key in alternatives if reading.state(key) == "present" for s in reading.witnesses(key, True))
         no_seal = all(reading.state(key) == "absent" for key in alternatives)
@@ -90,9 +98,9 @@ def prove_signatures(doc: Original, rule: OrderSignatures, facts: SignatureFacts
         illegible = tuple(m.source for m in marks if m.kind == "unreadable_stamp")
         missing_signatures = len(slots) != count
         missing_seals = len(seals) != count
-        if not missing_signatures:
-            absent = {key: slots for key in roles if not any(m.kind == key + "_slot" for m in marks)}
-            signature_basis = f"已逐页看过原件全部{count}页，未见{'、'.join(roles[key] for key in absent)}责任签署栏的负责人签字（未见设栏）"
+        signed_roles = {m.kind for m in marks if m.kind in ("supplier_slot", "customer_slot") and m.state == "signed"}
+        both_signed = signed_roles == {"supplier_slot", "customer_slot"}
+        has_slots = any(m.kind in ("supplier_slot", "customer_slot") for m in marks)
         confirmed = tuple(m.source for m in marks if m.kind in ("controlled_stamp", "contract_seal"))
         negative = seals if not missing_seals and not confirmed else ()
         for key, role, unclear in (
@@ -110,7 +118,7 @@ def prove_signatures(doc: Original, rule: OrderSignatures, facts: SignatureFacts
         outcomes.append(observed_defect("imprint", "盖受控章，或在供方签署栏盖合同章；章内文字和受控标识清晰可辨", observation, rule.imprint_quote, illegible or negative))
     for key, witnesses in absent.items():
         name = roles[key]
-        outcomes.append(observed_defect(f"signature:{key}", f"设{name}责任签署栏，并由{name}负责人签字", f"没有{name}负责人签字。{signature_basis}", rule.signoff_quote, witnesses))
+        outcomes.append(observed_defect(f"signature:{key}", f"已设的{name}责任签署栏由{name}负责人签字", f"没有{name}负责人签字。{signature_basis}", rule.signoff_quote, witnesses))
     if facts.failure:
         if not any(isinstance(o, Violated) for o in outcomes):
             raise ClauseReadError(facts.failure, facts.evidence, checks_performed=len(sources), priority="P1")
@@ -119,7 +127,13 @@ def prove_signatures(doc: Original, rule: OrderSignatures, facts: SignatureFacts
         outcomes.append(Met(witnesses=confirmed, summary="已核实受控章或供方签署栏合同章的印迹。"))
     if not outcomes:
         if sources:
-            outcomes.append(Met(witnesses=sources, summary="受控章或供方签署栏合同章已核实，供需双方均签字且无空白责任栏。"))
+            if both_signed:
+                summary = "受控章或供方签署栏合同章已核实，供需双方均签字且无空白责任栏。"
+            elif has_slots:
+                summary = "受控章或供方签署栏合同章已核实，已设责任签署栏均已签字且无空白未签栏位。"
+            else:
+                summary = "受控章已核实；文件版式未设供需双方责任签署栏，无空白未签栏位。"
+            outcomes.append(Met(witnesses=sources, summary=summary))
         else:
             gap("original-facts", "原件事实", "未取得可追溯的原件事实。")
     return finish()

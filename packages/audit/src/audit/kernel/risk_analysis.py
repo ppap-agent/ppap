@@ -43,7 +43,7 @@ from audit.checker_lib.uaes.tables import ScanSheet, sheet_extent
 from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
 from audit.engine.rule_engine.context import unable as incomplete
-from audit.kernel.table_receipts import supply_defects, table_gap, table_met, table_proof, table_unread, with_confirmed
+from audit.kernel.table_receipts import observed_conflict, supply_defects, table_gap, table_met, table_proof, table_unread, with_confirmed
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, FileSpan, PdfCell, PdfPage, WordCell
 from audit.proofs import (
@@ -66,13 +66,15 @@ from audit.proofs import (
     SearchFacts,
     SearchHit,
     SearchResult,
+    SupplyDefect,
     Undetermined,
     UnreadGap,
     Violated,
 )
 from audit.tools.audit_ir import Read, Unread, check_scalar
 from audit.tools.batch import original_name, registered_counterparts, version_of
-from audit.tools.compare import contains_match, normalized_text_key, same_unique
+from audit.tools.compare import contains_match, normalized_text_key, part_number_in_excerpt, same_unique
+from audit.tools.part_consensus import has_batch_part_consensus
 from audit.tools.relations import matching_rows
 from audit.tools.scan_transcription import BLOCK_MARKS, UNREADABLE, text_visible
 
@@ -82,6 +84,15 @@ _LIST_KEYS = "第 3、4 项所称“特性标识一致”含特性名称、公�
 _PLAN_KEYS = "已覆盖的特性，其名称、公差/规格与特殊特性符号也须与 PGQP1 一致"
 _PLAN_PART = "同批次须存在同零件号的独立《采购件质量计划》文件，且含 PGQP1 表"
 _PROCESS = "过程流程图（PFD）中的全部主工序，均须在 PFMEA 中被覆盖并开展失效分析"
+_FLOW_PART_MISMATCH = "同批次已提交过程流程图，但其零件号（物料编号）与本文件不一致、且同批次送审资料无据证实总成与子件或版本对应关系的，按比对源错配判不通过"
+
+
+def _written_part(part: str, source: EvidenceSource | None) -> str:
+    if source is None:
+        return part
+    pattern = r"\s*".join(map(re.escape, "".join(part.split())))
+    hit = re.search(pattern, source.excerpt)
+    return hit.group(0).strip() if hit else part
 
 
 def _read_sources(read: Rows) -> tuple[EvidenceSource, ...]:
@@ -1430,6 +1441,56 @@ def cover_by_number_and_name(read: Rows, selection: OperationSources) -> ClauseP
         if attachments:
             return _proof(read, pending=attachments)
         return ClauseProof(outcomes=(NotApplicable(basis="同批次未提交过程流程图（PFD），缺件只在包级计一次。"),), scope=ReadScope(total=1, checked=1))
+    if sections is None:
+        header = read.part_header(ctx)
+        if header.number:
+            pfds, mismatched_pfds, part_gaps = read.filter_own_pfds(ctx, pfds, header.number)
+            if not pfds:
+                if pending_flow:
+                    part_gaps.append("尚有冻结原件未定类或不能读取，尚不能排除其中有本零件的过程流程图。")
+                if part_gaps or attachments:
+                    return _proof(read, gaps=part_gaps, pending=attachments)
+                own_site = next((s for s in header.sources if part_number_in_excerpt(header.number, s.excerpt)), header.sources[0] if header.sources else None)
+                own_written = _written_part(header.number, own_site)
+                mismatch_outcomes: list[PointOutcome] = []
+                others = []
+                for pfd_item, foreign, peer_sources in mismatched_pfds:
+                    others.append(f"《{original_name(pfd_item)}》零件号“{foreign}”")
+                    peer_site = next((s for s in peer_sources if part_number_in_excerpt(foreign, s.excerpt)), peer_sources[0] if peer_sources else None)
+                    peer_version = version_of(pfd_item)
+                    if (
+                        own_site is not None
+                        and peer_site is not None
+                        and has_batch_part_consensus(read.batch, own_version=read.doc.file_version_id, own_part=header.number, peer_version=peer_version, peer_part=foreign, case_sensitive=True)
+                    ):
+                        candidate = SupplyDefect(
+                            point_id=f"wrong-document:过程流程图:{header.number}:{peer_site.file_version_id}:{peer_site.locator.model_dump_json()}",
+                            merge_scope="batch",
+                            mode="wrong_part",
+                            document="过程流程图",
+                            part_number=header.number,
+                            found_part_number=foreign,
+                            checked_versions=(read.doc.file_version_id, peer_site.file_version_id),
+                            sources=(own_site, peer_site),
+                        )
+                        if candidate.binds_part_pair(read.doc.file_version_id, {}):
+                            mismatch_outcomes.append(Violated(defect=candidate))
+                            continue
+                    peer_written = _written_part(foreign, peer_site)
+                    mismatch_outcomes.append(
+                        observed_conflict(
+                            occurrence(f"flow-part-mismatch:{peer_version}", sites(own_site, peer_site)),
+                            "零件号",
+                            _FLOW_PART_MISMATCH,
+                            "PFMEA 与同批过程流程图的零件号（物料编号）一致",
+                            f"PFMEA 零件号为“{own_written}”，过程流程图《{original_name(pfd_item)}》零件号为“{peer_written}”，属比对源错配",
+                            ("PFMEA", own_written, own_site),
+                            ("过程流程图", peer_written, peer_site),
+                            (*header.sources, *peer_sources),
+                        )
+                    )
+                note = f"比对源错配：PFMEA 零件号“{header.number}”，同批次过程流程图{'；'.join(others)}，零件号不一致且无总成与子件或版本对应依据，请核对并统一文件零件号或换交匹配版本"
+                return table_proof(read, mismatch_outcomes, (note,))
     operations, pfd_gaps, pfd_errors = read.pfd_operations(ctx, pfds, sections=sections)
     if pending_flow:
         pfd_gaps.append("尚有冻结原件未定类或不能读取，无法核实其中是否有其它过程流程图及主工序。")

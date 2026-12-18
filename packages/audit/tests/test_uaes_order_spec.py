@@ -32,7 +32,8 @@ def verified(result, path):
         ({"controlled": False}, "NG", "未见受控章"),
         ({"blank": True, "controlled": None}, "NG", "空白未签"),
         ({"blank": True, "controlled": False}, "NG", "空白未签的供需责任签署栏，签署不闭环"),
-        ({"customer": False}, "NG", "未见供需双方均有负责人签字"),
+        ({"customer": False}, "NG", "没有需方负责人签字"),
+        ({"supplier_slot": False, "customer_slot": False, "supplier": False, "customer": False}, "PASS", "未设供需双方责任签署栏"),
         ({"unreadable_imprint": True}, "NG", "印迹但章内标识不可辨"),
     ],
 )
@@ -45,7 +46,17 @@ def test_office_order_checks_each_responsible_party(tmp_path, monkeypatch, facts
 
     def observe(item, fields, witness, *, existential_fields, **kwargs):
         assert existential_fields == set(fields)
-        observed = {"supplier": True, "customer": True, "blank": False, "unreadable_imprint": False, "controlled": True, "contract": False, **facts}
+        observed = {
+            "supplier_slot": True,
+            "customer_slot": True,
+            "supplier": True,
+            "customer": True,
+            "blank": False,
+            "unreadable_imprint": False,
+            "controlled": True,
+            "contract": False,
+            **facts,
+        }
         for key, value in observed.items():
             witness(
                 {**({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}), "fact": key, "observed_value": value, "coverage": "complete" if value is not None else "unreadable"}, "签署", visual=True
@@ -141,17 +152,20 @@ def test_controlled_image_includes_its_lower_edge_without_waiving_signature_chec
     def observe(*, images, prompt, response_schema):
         if response_schema["name"] == "order_fields":
             stamp = {"kind": "controlled_stamp", "label": "受控", "state": "visible", "bbox": [0.25, 0.5, 0.75, 0.7]}
+            blank_slot = {"kind": "supplier_slot", "label": "supplier signature", "state": "blank", "bbox": [0.05, 0.05, 0.45, 0.15]}
             return {
                 "pages": [
-                    {"page": 1, "party_slots": "absent", "seals_complete": True, "objects": [stamp]},
+                    {"page": 1, "party_slots": "present", "seals_complete": True, "objects": [blank_slot, stamp]},
                     {"page": 2, "party_slots": "absent", "seals_complete": True, "objects": [stamp] if other_page_unread else []},
                 ]
             }
+        if "供方标记的负责人签字栏" in prompt:
+            return {"visible": True}
         return {"visible": min(fitz.Pixmap(images[0]).samples) < 128}
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", observe)
     proof = verified(clause_1(path), path)
-    assert {point.point_id for point in proof.proof_points() if isinstance(point, ScopeDefect)} == {"signature:supplier", "signature:customer"}
+    assert {point.point_id for point in proof.proof_points() if isinstance(point, ScopeDefect)} == {"blank-slot"}
     gaps = [p for p in proof.proof_points() if isinstance(p, UnreadGap)]
     assert [point.point_id for point in gaps] == (["imprint-coverage"] if other_page_unread else [])
     if other_page_unread:
@@ -218,8 +232,8 @@ def _unsigned_order_spec(path, pages):
 @pytest.mark.parametrize(
     ("answers", "status", "phrases"),
     [
-        # Every page answers that no supplier or customer slot is set there: the missing signatures are proved.
-        ({}, "NG", ["已逐页看过原件全部6页", "未见供方、需方责任签署栏的负责人签字", "未见设栏"]),
+        # Every page answers that no supplier or customer slot is set there, and a clear controlled stamp is present: passes per ORD:1 ruling.
+        ({}, "PASS", ["受控章已核实", "未设供需双方责任签署栏"]),
         # Unclear pages stay unconfirmed, and the basis lists every one of them.
         ({n: "unclear" for n in (1, 2, 3, 5, 6)}, "UNABLE", ["第1–3、5、6页有未能核实的责任签署栏"]),
         # "absent" while listing a slot, or "present" while listing none, contradicts itself.
@@ -250,7 +264,7 @@ def test_unset_responsibility_slots_are_proved_only_by_consistent_absent_answers
     for phrase in phrases:
         assert phrase in result.suggestions
     proof = verified(result, path)
-    assert {point.point_id for point in proof.proof_points() if isinstance(point, ScopeDefect)} == ({"signature:customer", "signature:supplier"} if status == "NG" else set())
+    assert {point.point_id for point in proof.proof_points() if isinstance(point, ScopeDefect)} == set()
 
 
 @pytest.mark.parametrize("blank", [True, False])
@@ -313,3 +327,21 @@ def test_imprint_alternatives_make_one_obligation_and_require_both_negative_witn
         assert {s.locator.cell for s in imprint.sources} == {"A1", "B1"}
     else:
         assert not defects
+
+
+def test_stamp_crop_expands_tight_inner_text_box_to_padded_stamp_border_despite_large_cad_figure(tmp_path):
+    from audit.checker_lib.uaes.order_spec import stamp_crop
+
+    path = tmp_path / "cad_stamp.pdf"
+    stamp_rect = fitz.Rect(200, 482, 520, 642)
+    with fitz.open() as doc, fitz.open() as art:
+        pic = art.new_page(width=100, height=100).get_pixmap()
+        for cad_rect in (fitz.Rect(130, 430, 436, 750), fitz.Rect(131, 437, 490, 644)):
+            page = doc.new_page(width=600, height=840)
+            page.insert_image(cad_rect, pixmap=pic)
+            page.insert_image(stamp_rect, pixmap=pic)
+        doc.save(path)
+
+    with fitz.open(path) as doc:
+        assert stamp_crop(doc[0], fitz.Rect(244, 520, 479, 575)) == stamp_rect
+        assert stamp_crop(doc[1], fitz.Rect(241, 514, 480, 602)) == stamp_rect

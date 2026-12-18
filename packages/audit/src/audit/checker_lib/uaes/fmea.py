@@ -1712,6 +1712,68 @@ class Rows(TableRead):
                 drawn.extend(pictured)
         return kept, drawn
 
+    def filter_own_pfds(self, ctx: RuleContext, pfds: list[AuditInput], own_part: str | None) -> tuple[list[AuditInput], list[tuple[AuditInput, str, tuple[EvidenceSource, ...]]], list[str]]:
+        """Partition standalone submitted PFDs into eligible files, foreign-part mismatches, and ambiguous part readings."""
+        if not own_part:
+            return pfds, [], []
+        from audit.checker_lib.uaes.special_characteristics import written_parts
+
+        kept: list[AuditInput] = []
+        mismatched: list[tuple[AuditInput, str, tuple[EvidenceSource, ...]]] = []
+        gaps: list[str] = []
+        for item in pfds:
+            name = original_name(item)
+            if str(item.file_url).lower().endswith(".pdf"):
+                try:
+                    identifiers = list(written_parts(item.file_url))
+                except OSError:
+                    kept.append(item)
+                    continue
+                if not identifiers:
+                    kept.append(item)
+                    continue
+                parts = {value for value, _, _ in identifiers}
+                if parts == {own_part}:
+                    kept.append(item)
+                elif own_part in parts or len(parts) > 1:
+                    for _, site, raw in identifiers:
+                        self.facts.reads.record(site, raw, version_of(item))
+                    gaps.append(f"过程流程图《{name}》读到多个零件号（{'、'.join(sorted(parts))}），尚不能确认归属")
+                else:
+                    foreign = next(iter(parts))
+                    peer_sources = tuple(self.facts.reads.record(site, raw, version_of(item)) for value, site, raw in identifiers if value == foreign)
+                    mismatched.append((item, foreign, peer_sources))
+                continue
+            try:
+                with self.reading(item, flowchart.PDF_SPECS, ("过程流程图",)):
+                    sheets = Table(ctx).find_sheets("过程流程图")
+                    if not sheets:
+                        kept.append(item)
+                        continue
+                    sheet_parts: set[str] = set()
+                    sites: list[tuple[str, EvidenceSource]] = []
+                    for sheet in sheets:
+                        try:
+                            stop = sheet.section("流程区").resolved.header_row - 1
+                        except ReadAbort:
+                            stop = min(sheet.ws.max_row, 20)
+                        if stop >= 1:
+                            sheet_parts.update(self.header_parts(sheet, stop, sites=sites))
+            except ReadAbort as stop:
+                if not stop.unread:
+                    raise
+                gaps.append(f"过程流程图《{name}》：{stop.message}")
+                continue
+            if not sheet_parts or sheet_parts == {own_part}:
+                kept.append(item)
+            elif own_part in sheet_parts or len(sheet_parts) > 1:
+                gaps.append(f"过程流程图《{name}》读到多个零件号（{'、'.join(sorted(sheet_parts))}），尚不能确认归属")
+            else:
+                foreign = next(iter(sheet_parts))
+                peer_sources = tuple(src for num, src in sites if num == foreign)
+                mismatched.append((item, foreign, peer_sources))
+        return kept, mismatched, gaps
+
     def pfd_operations(self, ctx: RuleContext, pfds: list[AuditInput], *, sections: Mapping[str, set[str | int]] | None = None) -> tuple[list[tuple[str, str, str, str]], list[str], list[Exception]]:
         """(step, description, file, product characteristic) of every same-round PFD operation, and the PFDs not read.
 

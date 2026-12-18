@@ -564,7 +564,7 @@ def untyped_drawings(batch: GroupContextInput | None, own: str, *, read_image, w
         if item.audit_id in known_tables:
             continue
         try:
-            pages = drawing_pages(item, read_image=read_image, witness=witness, cache=cache, until_drawing=True)
+            pages = drawing_pages(item, read_image=read_image, witness=witness, cache=cache, until_drawing=True, located_roles=True)
         except ReadAbort as stop:
             if not stop.unread:
                 raise
@@ -598,7 +598,7 @@ def own_drawings(items: list[Any], original: str, *, read_image, witness, versio
     excluded: list[str] = []
     for item in items:
         try:
-            pages = drawing_pages(item, read_image=read_image, witness=witness, cache=cache, until_drawing=True)
+            pages = drawing_pages(item, read_image=read_image, witness=witness, cache=cache, until_drawing=True, located_roles=True)
         except ReadAbort as stop:
             if not stop.unread:
                 raise

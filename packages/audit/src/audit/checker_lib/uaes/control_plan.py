@@ -110,6 +110,133 @@ def _dimension(text: str) -> bool:
     return any(word in folded for word in _DIMENSION) or _RADIUS.search(folded) is not None
 
 
+_NON_PROCESS_INSPECTION = (
+    *_NOT_MAKING,
+    "进料",
+    "来料",
+    "进货",
+    "入厂",
+    "接收",
+    "终检",
+    "最终",
+    "完检",
+    "成品检",
+    "gp12",
+    "iqc",
+    "oqc",
+    "fqc",
+    "incoming",
+    "receiving",
+    "outgoing",
+    "final",
+    "审核",
+    "认可",
+    "试验",
+    "实验",
+    "audit",
+    "typetest",
+)
+
+_IN_PROCESS_INSPECTION = (
+    "过程检验",
+    "过程检查",
+    "过程检测",
+    "工序检验",
+    "工序检查",
+    "制程检验",
+    "制程检查",
+    "在线检验",
+    "在线检测",
+    "inprocessinspection",
+    "processinspection",
+)
+
+_NON_DIMENSION_SPEC_WORDS = (
+    *_NOT_DIMENSION,
+    "毛刺",
+    "温度",
+    "湿度",
+    "压力",
+    "气压",
+    "水压",
+    "油压",
+    "压强",
+    "扭矩",
+    "扭力",
+    "力矩",
+    "推力",
+    "推出力",
+    "拉力",
+    "拔出力",
+    "压入力",
+    "插入力",
+    "保持力",
+    "剥离力",
+    "电压",
+    "电流",
+    "电阻",
+    "绝缘",
+    "耐压",
+    "功率",
+    "转速",
+    "速度",
+    "时间",
+    "时长",
+    "周期",
+    "频次",
+    "重量",
+    "质量",
+    "密度",
+    "浓度",
+    "流量",
+    "容量",
+    "寿命",
+    "盐雾",
+    "膜厚",
+)
+
+_NON_DIMENSION_UNITS = re.compile(
+    r"℃|°\s*[cf]\b|(?<![a-z])(?:mpa|kpa|bar|psi|kn|kg|mg|ml|rpm|kv|mv|ma|khz|hz|sec|hrc|hrb|hv|hb)(?![a-z])"
+    r"|n\s*[·.・*]\s*m\b|(?<![a-z])n\.?m(?![a-z])|l/min|r/min|m/s|mm/s|[km]?ω|(?<![a-z])(?:ra|rz)\s*\d|%"
+    r"|\d\s*(?:n|v)\b",
+    re.I,
+)
+
+_EXPLICIT_DIMENSION_TOLERANCE = re.compile(
+    r"±|\+/-"
+    r"|(?:[+-]\s*\d+(?:\.\d+)?|(?:^|[^\d.])0)\s*/\s*[+-]\s*\d+(?:\.\d+)?"
+    r"|\+\s*\d+(?:\.\d+)?\s*/\s*0(?![\d.])"
+    r"|\d+(?:\.\d+)?\s*mm(?![a-z])"
+    r"|\d+(?:\.\d+)?\s*°\s*(?:±|[+-])",
+    re.I,
+)
+
+
+def _racetrack_operation(operation: str, previous: str = "") -> bool:
+    """Whether an operation is a manufacturing step or its immediately following in-process inspection."""
+    if _manufacturing(operation):
+        return True
+    text = compact(operation)
+    if not text or any(word in text for word in _NON_PROCESS_INSPECTION):
+        return False
+    if any(word in text for word in _IN_PROCESS_INSPECTION):
+        prev = compact(previous)
+        return bool(prev) and not any(word in prev for word in _NON_PROCESS_INSPECTION) and _manufacturing(previous)
+    return False
+
+
+def _unnamed_dimension_spec(text: str) -> bool:
+    """Whether a specification cell with a blank characteristic name explicitly states a quantitative dimension or geometric tolerance."""
+    primary = re.split(r"\n\s*(?:内控|内部控制|internal control)", str(text or ""), maxsplit=1, flags=re.I)[0]
+    primary = re.sub(r"^\s*(?:【\s*\d+\s*】|\[\s*\d+\s*\]|\d+(?:-\d+)?#)", "", unicodedata.normalize("NFKC", primary)).strip()
+    if not primary or not _spec_like(primary):
+        return False
+    folded = compact(primary)
+    if any(word in folded for word in _NON_DIMENSION_SPEC_WORDS) or _NON_DIMENSION_UNITS.search(primary):
+        return False
+    return _dimension(primary) or _EXPLICIT_DIMENSION_TOLERANCE.search(primary) is not None
+
+
 def _plan_stage(value: str) -> str | None:
     """Prototype and pre-launch first: 试生产 also contains 生产."""
     text = compact(value)
@@ -469,8 +596,9 @@ def batch_interval(text):
 def _asserted_term(value, terms):
     """Read complete, simple affirmative/negative requirements. A mere mention in other prose is unknown."""
     term = "(?:" + "|".join(map(re.escape, sorted(terms, key=len, reverse=True))) + ")"
-    yes = rf"(?:现行|现|须|必须|应)?(?:实施|使用|采用|进行|执行|监控|绘制|记录|标注|标识)?{term}(?:图|检验|检查|控制|管控|监控|分析|管理|记录|抽样|检测)?(?:[≥>]=?\d+(?:\.\d+)?)?"
-    no = rf"(?:已)?(?:停用|取消|停止|不再|无需|不用|不要求|不|无|非)(?:进行|采用|使用|实施|执行|做|作)?{term}(?:图|管控|控制|检验|检查|要求)?"
+    subject = r"(?:(?:sc|cc|yc|ys|特殊|关键|重要|跑道)?(?:尺寸|特性))?"
+    yes = rf"{subject}(?:现行|现|须|必须|应)?(?:实施|使用|采用|进行|执行|监控|绘制|记录|标注|标识)?{term}(?:图|检验|检查|控制|管控|监控|分析|管理|记录|抽样|检测)?(?:[≥>]=?\d+(?:\.\d+)?)?"
+    no = rf"{subject}(?:已)?(?:停用|取消|停止|不再|无需|不用|不要求|不|无|非)(?:进行|采用|使用|实施|执行|做|作)?{term}(?:图|管控|控制|检验|检查|要求)?"
     if re.search(term, _fold(value)) and re.search(r"假设|例如|举例|若|如果|历史|曾经|培训|示例", _fold(value)):
         return None
     states = []
