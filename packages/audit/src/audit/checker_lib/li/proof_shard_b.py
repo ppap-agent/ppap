@@ -1421,9 +1421,11 @@ def pdf_field_values(
 
 def pdf_report_numbers(report: Dpvr) -> list[Read[str]]:
     """Bind the complete report label to its printed value before testing the PDF identifier format."""
-    labels = ("试验报告编号", "检测报告编号", "报告编号", "文件编号", "编号", "Report No")
+    names = ("试验报告编号", "检测报告编号", "报告编号", "文件编号", "编号")
+    # "编号No." is the same field written in both languages, not another field.
+    labels = (*names, *(name + "No" for name in names), "Report No")
     number = r"(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9][A-Za-z0-9_-]{3,}"
-    suffix = re.compile(r"(.*?(?:编号|Report\s*No)[)）.]*)\s*(" + number + ")", re.IGNORECASE)
+    suffix = re.compile(r"(.*?(?:编号(?:\s*No)?|Report\s*No)[)）.]*)\s*(" + number + ")", re.IGNORECASE)
     fields = pdf_field_values(report, labels, next_line=True, suffix=suffix)
     return [field for field in fields if isinstance(field, Read) and re.fullmatch(number, field.raw)]
 

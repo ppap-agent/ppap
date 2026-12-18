@@ -127,5 +127,85 @@
   },
   "request_sha256": "5e172a458fbbdd459cac54d607e070be87d25be0624497e37a37db1183c38a7c",
   "answer": "{\"project\": null, \"customer\": null, \"model\": \"L6\", \"part_number\": \"LAD-82160011/LAD-\", \"part\": \"W04前后保总成\", \"blank\": []}"
+ },
+ {
+  "kind": "text",
+  "model": "gpt-6.1-sol",
+  "request": {
+   "task": "document_metadata_extraction",
+   "instructions": "你是一个专业的文档分析师，擅长从技术文档中提取关键信息。",
+   "prompt": "零件号、零件名称已按原件表格逐行读取，无需重复列出。只提取标签明确写明的项目、客户、车型，组合标签对应的值保留原文。禁止根据公司名称或文件编号猜测。缺少的值为 null，标签存在但值为空的字段名列在 blank。只返回 JSON：{\"project\": 项目, \"customer\": 客户, \"model\": 车型, \"blank\": []}\n\n文件内容：\n表单编号： JL-APQP-4-25/V1.0\n理想项目设备开发/验收清单   \n设备开发\n设备验收\n车型\nL6\n零件名称\nW04前后保总成\n零件号\nLAD-\n82160011/LAD-\n供应商\n常州新泉汽车零\n部件有限公司\n验收结论\n不通过\n序号\n产线/工序\n设备\n供应商\n设备型号\n利旧设备数量\n新采购设备数量\n设备通用情况\n计划到位时间\n实际到位时间\n验收状态\n验收结果\n整改措施\n整改计划\n3\n焊接\n前保险杠焊接分\n总成-冲焊一体机\n芜湖新宝\n冲焊一体机\n0\n1\n理想单项目专用\n9月20日\n9月20日\n已就位\n通过\n4\n前保险杠焊接分\n总成-穿刺焊接机\n芜湖新宝\n穿刺焊接机\n1\n1\n理想多项目共用\n10月15日\n11月15日\n正常推进\n条件通过\n5\n冲焊\n前保左右侧装饰\n罩-冲焊一体机\n芜湖新宝\n冲焊一体机\n2\n1\n多主机厂项目共\n用\n9月20日\n9月20日\n延期\n不通过\n6\n后保险杠焊接分\n总成-冲焊一体机\n芜湖新宝\n冲焊一体机\n3\n1\n理想单项目专用\n10月15日\n11月15日\n取消\n通过\n7\n穿刺\n后保险杠焊接分\n总成-穿刺焊接机\n芜湖新宝\n穿刺焊接机\n1\n理想多项目共用\n9月20日\n9月20日\n已就位\n条件通过\n111\n8\n后保险杠焊接分\n总成-粘焊一体机\n芜湖新宝\n粘焊一体机\n1\n多主机厂项目共\n用\n10月15日\n11月15日\n正常推进\n不通过\n222\n9\n前保左右上焊接\n支架-视觉检测设\n江苏润摸\n视觉检测设备\n0\n1\n9月20日\n9月20日\n延期\n通过\n333\n10\n360环视摄像头\n支架-视觉检测设\n江苏润摸\n视觉检测设备\n1\n1\n理想单项目专用\n10月15日\n11月15日\n取消\n条件通过\nNA\n11\n后保险杠中间焊\n接支架-视觉检测\n江苏润摸\n视觉检测设备\n2\n1\n理想多项目共用\n9月20日\n9月20日\n已就位\n不通过\nNA\n12\n后保下本体-冲\n焊一体机\n芜湖新宝\n冲焊一体机\n3\n1\n多主机厂项目共\n用\n10月15日\n11月15日\n延期\n条件通过\nNA\n13\n14\n15\n16\n17\n18\n19\n20\n编制/日期\n审核/日期\n批准/日期\n",
+   "schema": {
+    "additionalProperties": false,
+    "properties": {
+     "customer": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Customer"
+     },
+     "model": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Model"
+     },
+     "project": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Project"
+     },
+     "blank": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Blank",
+      "type": "array"
+     }
+    },
+    "title": "_Header",
+    "type": "object"
+   },
+   "max_tokens": 4000
+  },
+  "request_sha256": "e86d6a5738d9f22dc246ea136f9e60e19af12f4456efa627fdd3ead75014a6c7",
+  "answer": "{\"project\": null, \"customer\": null, \"model\": \"L6\", \"blank\": []}"
  }
 ]

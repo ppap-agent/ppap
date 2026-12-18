@@ -127,5 +127,85 @@
   },
   "request_sha256": "9c2be8c85343f65dd98bc0892ad4f8307c93f30c4924735a086598602ae86a4c",
   "answer": "{\"project\": null, \"customer\": null, \"model\": \"L6\", \"part_number\": [\"LAD-55030016\", \"LAD-55030015\"], \"part\": [\"40%靠背总成\", \"60%靠背总成\"], \"blank\": []}"
+ },
+ {
+  "kind": "text",
+  "model": "gpt-6.1-sol",
+  "request": {
+   "task": "document_metadata_extraction",
+   "instructions": "你是一个专业的文档分析师，擅长从技术文档中提取关键信息。",
+   "prompt": "零件号、零件名称已按原件表格逐行读取，无需重复列出。只提取标签明确写明的项目、客户、车型，组合标签对应的值保留原文。禁止根据公司名称或文件编号猜测。缺少的值为 null，标签存在但值为空的字段名列在 blank。只返回 JSON：{\"project\": 项目, \"customer\": 客户, \"model\": 车型, \"blank\": []}\n\n文件内容：\n表单编号： JL-APQP-4-25/V1.0\n理想项目设备开发/验收清单   \n设备开发\n设备验收\n车型\nL6\n零件名称\n40%靠背总成\n60%靠背总成\n零件号\nLAD-55030016\nLAD-55030015\n供应商\n继峰座椅（常\n州）有限公司\n验收结论\n不通过\n序号\n产线/工序\n设备\n供应商\n设备型号\n利旧设备数量\n新采购设备数量\n设备通用情况\n计划到位时间\n实际到位时间\n验收状态\n验收结果\n整改措施\n整改计划\n3\n组装\nW04二排靠背流\n水线\n浙江维日托自动\n化科技有限公司\n非标\n1\n理想单项目专用\n9月20日\n9月20日\n已就位\n通过\n2025年11月5日\n4\n组装\nW04二排座垫皮\n带线\n浙江维日托自动\n化科技有限公司\n非标\n1\n理想多项目共用\n10月15日\n11月15日\n正常推进\n条件通过\nNA\n2025年11月5日\n5\n组装\nW04二排靠背工\n装夹具\n上海衡联精密机\n械有限公司\n非标\n46\n多主机厂项目共\n用\n9月20日\n9月20日\n延期\n不通过\nNA\n2025年11月5日\n6\n组装\nW04二排靠背静\n音设备\n上海威实机电设\n备有限公司\n非标\n1\n理想单项目专用\n10月15日\n11月15日\n取消\n通过\n2025年11月5日\n7\n组装\nW04二排座垫静\n音设备\n上海威实机电设\n备有限公司\n非标\n1\n理想多项目共用\n9月20日\n9月20日\n已就位\n条件通过\nNA\n2025年11月5日\n8\n组装\nW04二排靠背电\n检设备\n上海威实机电设\n备有限公司\n非标\n1\n多主机厂项目共\n用\n10月15日\n11月15日\n正常推进\n不通过\nNA\n2025年11月5日\n9\n组装\nW04二排座垫电\n检设备\n上海威实机电设\n备有限公司\n非标\n1\n9月20日\n9月20日\n延期\n通过\n2025年11月5日\n10\n组装\nW04二排靠背蒸\n汽发生器001\n箨镤机械科技\n（上海）有限公\n非标\n1\n理想单项目专用\n10月15日\n11月15日\n取消\n条件通过\n2025年11月5日\n11\n组装\nW04二排靠背蒸\n汽发生器002\n箨镤机械科技\n（上海）有限公\n非标\n1\n理想多项目共用\n9月20日\n9月20日\n已就位\n不通过\nNA\n2025年11月5日\n12\n组装\nW04二排座垫蒸\n汽发生器003\n箨镤机械科技\n（上海）有限公\n非标\n1\n多主机厂项目共\n用\n10月15日\n11月15日\n延期\n条件通过\n2025年11月5日\n13\n组装\nW04二排靠背通\n风检测设备\n苏州聚视兴华智\n能装备有限公司\n非标\n1\n理想单项目专用\n10月15日\n11月15日\n取消\n条件通过\n14\n组装\nW04二排座垫通\n风检测设备\n苏州聚视兴华智\n能装备有限公司\n非标\n1\n理想多项目共用\n9月20日\n9月20日\n已就位\n不通过\n2025年11月5日\n15\n组装\nW04二排靠背\nCCD检测设备\n常州宇拓\n非标\n1\n多主机厂项目共\n用\n10月15日\n11月15日\n延期\n条件通过\n2025年11月5日\n16\n组装\nW04二排头枕涂\n油机\n常州宇拓\n非标\n1\n理想单项目专用\n9月20日\n9月20日\n已就位\n通过\n2025年11月5日\n17\n18\n19\n20\n编制/日期\n审核/日期\n批准/日期\n",
+   "schema": {
+    "additionalProperties": false,
+    "properties": {
+     "customer": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Customer"
+     },
+     "model": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Model"
+     },
+     "project": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Project"
+     },
+     "blank": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Blank",
+      "type": "array"
+     }
+    },
+    "title": "_Header",
+    "type": "object"
+   },
+   "max_tokens": 4000
+  },
+  "request_sha256": "481766e6e865bc5bfeb0cfc98aad118f2a28bdcf19a99048ef11d29685102ddc",
+  "answer": "{\"project\": null, \"customer\": null, \"model\": \"L6\", \"blank\": []}"
  }
 ]

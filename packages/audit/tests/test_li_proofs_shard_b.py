@@ -811,7 +811,7 @@ def test_dpvr_pdf_part_or_order_number_is_not_a_report_number(tmp_path, converte
     assert run(clause_of("L03", 1), path).status == "NG"
 
 
-@pytest.mark.parametrize("label", ["报告编号(Report No).:", "Report No.", "编号"])
+@pytest.mark.parametrize("label", ["报告编号(Report No).:", "Report No.", "编号", "编号No.：", "编号No.", "文件编号 No："])
 def test_dpvr_pdf_report_number_is_read_with_its_whole_label(tmp_path, converted, label):
     path = dpvr_pdf(tmp_path, f"{label} E-NJ24010196A0", converted, dpvr(number=None))
 
