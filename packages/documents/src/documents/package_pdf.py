@@ -15,6 +15,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from datetime import datetime
+from itertools import groupby
 from zoneinfo import ZoneInfo
 
 from documents.audit_pdf import deep_review_notice
@@ -300,6 +301,25 @@ def _files(package: dict) -> list:
     return [Table("表 2-1 逐文件结果", FILE_HEAD, rows, empty="本轮没有送审文件。", nowrap=(0, 2, 3, 4, 5)), f"<p class='meta'>{text(files_note(package))}</p>"]
 
 
+def _check_tables(package: dict) -> list[Table]:
+    caption = "表 3-2 待核对项"
+    checks = check_cells(package)
+    # On long runs put the file in the caption, repeated on every continuation page.
+    runs = [(name, list(rows)) for name, rows in groupby(checks, key=lambda row: row[1])]
+    if len(checks) > len(runs) * 2:
+        return [
+            Table(
+                f"{caption} · {name}",
+                ("编号", "位置", "核对内容"),
+                [(text(number), breakable(place), text(check)) for number, _, place, check in rows],
+                nowrap=(0,),
+            )
+            for name, rows in runs
+        ]
+    rows = [(text(number), breakable(name), breakable(place), text(check)) for number, name, place, check in checks]
+    return [Table(caption, CHECK_HEAD, rows, empty="本轮没有待核对项。", nowrap=(0,))]
+
+
 def _problems(package: dict) -> list:
     if package["conclusion"] == "INCOMPLETE" and package.get("execution") != "completed":
         return [f"<p>{text(counts_line(package))}</p>"]
@@ -307,17 +327,16 @@ def _problems(package: dict) -> list:
         (text(level), breakable(name), text(clause), text(problem), _stacked(fixes), _stacked(asked), _stacked(who, width=0))
         for level, name, clause, problem, fixes, asked, who in problem_cells(package)
     ]
-    checks = [(text(number), breakable(name), breakable(place), text(check)) for number, name, place, check in check_cells(package)]
     return [
         f"<p>{text(counts_line(package))}</p>",
         Table("表 3-1 问题简表", PROBLEM_HEAD, rows, empty="本轮没有不符合的条款。", nowrap=(0, 4, 5, 6)),
         f"<p class='meta'>{text(problems_note(package))}</p>",
-        Table("表 3-2 待核对项", CHECK_HEAD, checks, empty="本轮没有待核对项。", nowrap=(0,)),
+        *_check_tables(package),
         "<p class='meta'>待核对项由审核员核实证据或由业务负责人澄清条款，不是补件指令。</p>",
     ]
 
 
-def _clause_table(detail: dict, clause: dict, said: dict[str, str]) -> Table:
+def _clause_tables(detail: dict, clause: dict, said: dict[str, str]) -> list[Table]:
     heading = f"{clause['clause']} · {clause['title']}" if clause["clause"] else clause["title"]
     caption = f"{detail['file']} · {heading}　{level_word(clause['level'])}"
     # Each clause's text once: a later block of the same clause points to where it is written.
@@ -327,12 +346,24 @@ def _clause_table(detail: dict, clause: dict, said: dict[str, str]) -> Table:
         said.setdefault(clause["text"], f"{detail['file']} · {heading}")
     empty = "本条没有供应商整改项。"
     cells: list[tuple[str, ...]]
+    # A shared instruction belongs only to this file and clause. Keep the original
+    # item numbers even when two non-adjacent items have the same instruction.
+    groups: dict[str, list[dict]] = {}
+    for row in clause["rows"]:
+        groups.setdefault(clause["fix"] or row["fix"], []).append(row)
+    if groups and len(groups) * 2 <= len(clause["rows"]) and all(fix and len(fix) <= 160 for fix in groups):
+        tables = []
+        for fix, rows in groups.items():
+            cells = [(text(row["number"]), text(row["problem"]), breakable(row["location"] or "—")) for row in rows]
+            tables.append(Table(f"{caption}　怎么改：{fix}", ("编号", "问题", "位置"), cells, nowrap=(0,), lead=lead))
+            lead = ""
+        return tables
     if clause["fix"]:
         lead += f"<p>怎么改：{text(clause['fix'])}</p>"
         cells = [(text(row["number"]), text(row["problem"]), breakable(row["location"] or "—")) for row in clause["rows"]]
-        return Table(caption, ("编号", "问题", "位置"), cells, empty=empty, nowrap=(0,), lead=lead)
+        return [Table(caption, ("编号", "问题", "位置"), cells, empty=empty, nowrap=(0,), lead=lead)]
     cells = [(text(row["number"]), text(row["problem"]), text(row["fix"]), breakable(row["location"] or "—")) for row in clause["rows"]]
-    return Table(caption, ("编号", "问题", "怎么改", "位置"), cells, empty=empty, nowrap=(0,), lead=lead)
+    return [Table(caption, ("编号", "问题", "怎么改", "位置"), cells, empty=empty, nowrap=(0,), lead=lead)]
 
 
 def _details(package: dict) -> list:
@@ -347,7 +378,7 @@ def _details(package: dict) -> list:
     for detail in package["details"]:
         blocks.append(f"<h3>{breakable(detail['file'])}" + (f"（{text(detail['type'])}）" if detail.get("type") else "") + "</h3>")
         for clause in detail["clauses"]:
-            blocks.append(_clause_table(detail, clause, said))
+            blocks.extend(_clause_tables(detail, clause, said))
             notes = [f"另需审核员核对：{'、'.join(clause['checks'])}（见表 3-2）。"] if clause["checks"] else []
             notes.append(f"复验依据：{clause['recheck']}。")
             blocks.append(f"<p class='meta'>{'<br/>'.join(text(note) for note in notes)}</p>")

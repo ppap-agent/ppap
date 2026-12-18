@@ -3,9 +3,10 @@
 from collections.abc import Iterator
 from datetime import datetime
 from html import escape
+from itertools import groupby
 from zoneinfo import ZoneInfo
 
-from documents.diagnostic_actions import GENERIC_FIX, diagnostic_is_complete, report_checks, reviewer_actions
+from documents.diagnostic_actions import GENERIC_FIX, PLACEHOLDERS, diagnostic_is_complete, report_checks, reviewer_actions
 from documents.evidence_index import EvidenceIndex, evidence_index
 from documents.location import file_places, location_label
 from documents.report_layout import Chapter, Table, breakable, chapter_title, dash, render_report, text
@@ -165,18 +166,21 @@ def _item(check: dict) -> str:
     return f"{text(rule['id'])} · {text(rule['category'])}"
 
 
-def _explanation(check: dict, *, steps: bool = True) -> str:
-    """What the result says; ``steps`` lists the diagnostic steps here too (chapter six lists them in their own table)."""
+def _explanation(check: dict, number: int) -> str:
+    """Keep the original finding even when the action list explains only part of it."""
     finding = check.get("finding") or {}
     lines = [finding.get("suggestions") or finding.get("classification")]
     if not finding and not check.get("scope_notice"):
         lines.append("本条要求没有取得自动审核结果，待人工审核。")
-    if steps:
-        lines.extend(dict.fromkeys(row["instruction"] for row in check.get("diagnostic_actions", ())))
-        if check.get("diagnostic_actions") and not diagnostic_is_complete(check):
-            lines.append("上列步骤只说明已定位的要点，不能代替本条的完整检查说明。")
-    elif check.get("diagnostic_actions"):
-        lines.append("证据缺口见表 6-2。")
+    if actions := check.get("diagnostic_actions"):
+        if _code(check) == "NG":
+            chapter = "五" if _level(check) == "C" else "四"
+            lines.append(f"问题明细见第{chapter}章第 {number} 项。")
+            lines.extend(dict.fromkeys(row["instruction"] for row in actions if row["kind"] in PLACEHOLDERS))
+            if not diagnostic_is_complete(check):
+                lines.append("明细只说明已定位的要点，不能代替本条的完整检查说明。")
+        elif _code(check) != "PASS":
+            lines.append("证据缺口见表 6-2。")
     lines.append(_grading_note(check))
     # The scope is said once: the checked range below already says it when part of it is unknown.
     if (scope := check.get("scope")) and "检查范围说明" not in (check.get("scope_notice") or ""):
@@ -367,7 +371,7 @@ def _register(source: dict) -> list:
     """Every clause without a verdict, and apart, row by row, the evidence gaps that keep each open."""
     audit = source["audit"]
     open_checks = [(number, check) for number, check in enumerate(audit["checks"], 1) if _code(check) not in {"PASS", "NG"}]
-    rows = [(str(number), _item(check), _status(check), _explanation(check, steps=False), breakable(_places(source, check["evidence"]))) for number, check in open_checks]
+    rows = [(str(number), _item(check), _status(check), _explanation(check, number), breakable(_places(source, check["evidence"]))) for number, check in open_checks]
     gaps = [row for number, check in open_checks for row in _gap_rows(source, number, check)]
     blocks: list = [
         Table("表 6-1 待审核与不适用项", ("序号", "审核项", "状态", "说明", "位置"), rows, empty="本次没有待审核或不适用的审核项。", nowrap=(0, 2)),
@@ -405,11 +409,10 @@ def _remediation_items(source: dict) -> list[dict]:
 
     def add(level, location: str, action: str, basis: str, self_check: str, identity: tuple[str, ...], places: tuple[str, ...]) -> None:
         if (found := by_action.get(identity)) is None:
-            found = by_action[identity] = {"level": level, "location": location, "action": action, "basis": [], "self_check": [], "related": {}}
+            found = by_action[identity] = {"level": level, "location": location, "action": action, "self_check": [], "related": {}}
             items.append(found)
         elif (*LEVELS, None).index(level) < (*LEVELS, None).index(found["level"]):
             found["level"] = level  # The shared point takes the most urgent level among its problems.
-        found["basis"].append(basis)
         found["self_check"].append(self_check)
         related = found["related"].setdefault(basis, [])
         related.extend(place for place in places if place != found["location"] and place not in related)
@@ -441,12 +444,17 @@ def _remediation(source: dict) -> list:
         merged.setdefault((item["level"], item["location"]), []).append(item)
     groups = [(level, location, entries) for (level, location), entries in merged.items()]
 
-    def points(entries: list[dict]) -> list[str]:
-        return [f"{marks[index] if len(entries) > 1 and index < len(marks) else ''}{entry['action']}" for index, entry in enumerate(entries)]
+    def mark(i: int) -> str:
+        return marks[i] if i < len(marks) else f"（{i + 1}）"
 
-    # One row per point, so a long merged location never makes a row taller than a page.
-    overview = [(PRIORITY[level], breakable(point), breakable(location), DEADLINE[level]) for level, location, entries in groups for point in points(entries)]
-    parts: list = [Table("表 7-1 整改要点速览", ("优先级", "整改要点", "位置", "建议截止日"), overview, nowrap=(0, 3))]
+    overview = []
+    for number, (level, location, entries) in enumerate(groups, 1):
+        if len(entries) > 4 or sum(len(entry["action"]) for entry in entries) > 200:
+            brief = f"共 {len(entries)} 项，见下方整改要点 {number}。"
+        else:
+            brief = "<br/>".join((mark(i) if len(entries) > 1 else "") + breakable(entry["action"]) for i, entry in enumerate(entries))
+        overview.append((str(number), PRIORITY[level], brief, breakable(location), DEADLINE[level]))
+    parts: list = [Table("表 7-1 整改要点速览", ("序号", "优先级", "整改要点", "位置", "建议截止日"), overview, nowrap=(0, 1, 4))]
     index = 0
     for level in (*LEVELS, None):
         selected = [group for group in groups if group[0] == level]
@@ -459,17 +467,20 @@ def _remediation(source: dict) -> list:
         for _level, location, entries in selected:
             index += 1
             lines = [f"<h3>整改要点 {index}</h3>"]
-            lines += [f"<p>整改要点：{breakable(point)}</p>" for point in points(entries)]
-            lines.append(f"<p>位置：{breakable(location)}</p>")
-            for entry in entries:
-                for basis in entry["basis"]:
+            # Share a basis only for consecutive actions citing the same clauses and related places.
+            for related, run in groupby(enumerate(entries), key=lambda pair: pair[1]["related"]):
+                for basis, places in related.items():
                     lines.append(f"<p class='meta'>依据：{text(basis)}</p>")
-                    lines.extend(f"<p class='meta'>相关证据位置：{breakable(place)}</p>" for place in entry["related"].get(basis, ()))
+                    lines.extend(f"<p class='meta'>相关证据位置：{breakable(place)}</p>" for place in places)
+                for i, entry in run:
+                    prefix = mark(i) if len(entries) > 1 else "整改要点："
+                    lines.append(f"<p>{prefix}{breakable(entry['action'])}</p>")
+            lines.append(f"<p>位置：{breakable(location)}</p>")
             lines.append(f"<p>建议截止日：{DEADLINE[level]}</p>")
             lines.append(f"<p>整改益处：{BENEFIT[level]}</p>")
             parts.append("".join(lines))
     checks = [
-        f"<p>□ {number}. {breakable(location)}：" + "；".join(text(check) for entry in entries for check in entry["self_check"]) + "</p>"
+        f"<p>□ {number}. {breakable(location)}：" + "；".join(dict.fromkeys(text(check) for entry in entries for check in entry["self_check"])) + "</p>"
         for number, (_level, location, entries) in enumerate(groups, 1)
     ]
     parts.append("<h2>修订后自查要点</h2>" + "".join(checks))
@@ -491,7 +502,7 @@ def _limits(source: dict) -> list:
 
 def _appendix(source: dict, evidence: EvidenceIndex) -> list:
     rows = [
-        (str(number), _item(check), _status(check), dash(_level(check)), text(check["rule_item"]["rule_to_check"]), _explanation(check), evidence.summaries[number - 1])
+        (str(number), _item(check), _status(check), dash(_level(check)), text(check["rule_item"]["rule_to_check"]), _explanation(check, number), evidence.summaries[number - 1])
         for number, check in enumerate(source["audit"]["checks"], 1)
     ]
     return [

@@ -296,6 +296,29 @@ def test_a_long_problem_table_runs_over_pages_with_its_header_repeated():
     assert later.startswith("表3-1问题简表（续表）级别文件条款问题整改项待核对谁处理")
 
 
+def test_recurring_instructions_and_check_files_remain_identifiable_on_each_page():
+    source = package()
+    fixes = ["按记录更新检验频次", "核对工序对应的工装编号"]
+    rows = [{"number": f"1-{i}", "problem": f"工序{i}数据不符", "fix": fixes[i % 2], "location": f"第{i}行"} for i in range(1, 151)]
+    source["details"][0]["clauses"][0]["rows"] = rows
+    source["checks"] = [{"number": f"1-S{i}", "file": "工装核对.pdf" if i <= 80 else "频次核对.pdf", "location": f"第{i}页", "check": f"核对记录{i}内容"} for i in range(1, 161)]
+    original = deepcopy(source)
+    with pymupdf.open(stream=render_package_report_pdf(source), filetype="pdf") as document:
+        pages = _pages(document)
+        assert not _overflow(document)
+    assert source == original
+    for row in rows:
+        token = row["number"] + row["problem"]
+        [page] = [part for part in pages if token in part]
+        assert row["location"] in page and row["fix"] in page
+    for check in source["checks"]:
+        [page] = [part for part in pages if check["check"] in part]
+        assert all(check[field] in page for field in ("file", "number", "location"))
+    # A common instruction and a shared source should not consume a column on every line.
+    for value in (*fixes, "工装核对.pdf", "频次核对.pdf"):
+        assert 0 < sum(page.count(value) for page in pages) < 75
+
+
 def test_a_re_audit_of_a_round_that_did_not_finish_says_so_and_gives_it_no_counts():
     source = package()
     source["round_number"] = 2

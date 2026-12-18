@@ -662,6 +662,29 @@ def test_levels_order_remediation_and_overrides_are_explained():
         assert "3个工作日" in remediation and "7个工作日" in remediation and "15个工作日" in remediation
 
 
+def test_long_action_list_shares_one_location_but_keeps_every_step_and_its_basis():
+    source = _graded_source([("A", None), ("A", None)])
+    first, second = source["audit"]["checks"]
+    second["evidence"] = first["evidence"]
+    fields = [f"工序{n:02d}的测量记录" for n in range(1, 21)]
+    for check, names in ((first, fields[:-1]), (second, fields[-1:])):
+        _typed(check, *({"kind": "missing_required_field", "field": name, "point_id": name, "sources": check["evidence"]} for name in names))
+    first["finding"]["suggestions"] = "计划中的量具也需核对。"
+    first["finding"]["locator"]["semantic"]["diagnostic_complete"] = False
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        body = "".join(_pages(document))
+    chapter = _chapter(body, "七、整改建议汇总")
+    overview, detail = chapter.split("P1立即整改", 1)
+    assert "20项" in overview and "工作表「检验」A1" in overview and "3个工作日" in overview
+    assert all(chapter.count(name) == 1 for name in fields)
+    assert detail.count("审核项R1") == detail.count("审核项R2") == 1
+    assert detail.index("审核项R1") < detail.index(fields[-2]) < detail.index("审核项R2") < detail.index(fields[-1])
+    assert detail.count("已对照原件补齐并复核该项") == 1
+    appendix = _chapter(body, "九、附录 · 检查项全量结果")
+    assert "计划中的量具也需核对" in appendix and "已定位" in appendix
+    assert "第四章第1项" in appendix and fields[-2] not in appendix
+
+
 def test_an_undecided_clause_is_counted_beside_the_rating_and_never_as_a_problem():
     source = _graded_source([("C", None)])
     undecided = deepcopy(source["audit"]["checks"][0])
