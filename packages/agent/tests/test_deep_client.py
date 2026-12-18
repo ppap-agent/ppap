@@ -136,6 +136,10 @@ def test_undelivered_request_can_explicitly_recover_without_changing_frozen_iden
             assert spec.model_dump_json() == original_json
             assert authorized == reads == executions == progress == []
 
+        if endpoint == "ordinary_file":
+            # Restoring the endpoint requires its owner to clear the obstruction.
+            assert path.read_bytes() == b"not a socket"
+            path.unlink()
         server = UnixControllerServer(str(path), controller)
         try:
             server.start()
