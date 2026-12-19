@@ -2485,15 +2485,21 @@ class CarrierWorkbook:
                 if outside:
                     if len(outside) != len(words):
                         return None
+                    wb_value = self.workbook[loc.sheet][loc.cell].value
+                    wb_text = "" if wb_value is None else str(wb_value).strip()
                     for rect, text in outside:
                         center = (rect.tl + rect.br) / 2
                         if not any(
-                            number == page_number and value and fitz.Rect(area).contains(center) and not (rect.x0 < area[0] - 3.5 and rect.x1 > area[2] + 3.5) and text in "".join(value.split())
+                            number == page_number
+                            and value
+                            and fitz.Rect(area).contains(center)
+                            and not (wb_text and rect.x0 < area[0] - 3.5 and rect.x1 > area[2] + 3.5)
+                            and text in "".join(value.split())
                             for (number, area), (_, value) in self._native_pdf_cells.items()
                         ):
                             # A word can span several tightly spaced fields. Only presence may use a
                             # directly matching clip without a complete scalar or an adjacent owner.
-                            if not presence_only or original != str(self.workbook[loc.sheet][loc.cell].value).strip():
+                            if not presence_only or original != wb_text:
                                 return None
                             break
                     else:
