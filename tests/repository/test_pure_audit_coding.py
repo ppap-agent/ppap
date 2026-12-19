@@ -21,7 +21,9 @@ def test_coding_selection_follows_environment_through_pi_and_resume(tmp_path, mo
     assert coding_settings(bench["_environment"](tmp_path)) == ("local/first", "medium")
     monkeypatch.setenv("PPAP_MODEL_CODING_MODEL", "second")
     monkeypatch.setenv("PPAP_MODEL_CODING_REASONING_EFFORT", "xhigh")
+    monkeypatch.setenv("PPAP_MODEL_VISION_REASONING_EFFORT", "high")
     env = bench["_environment"](tmp_path)
+    assert env["PPAP_MODEL_VISION_REASONING_EFFORT"] == "high"
     model, effort = coding_settings(env)
     assert (model, effort) == ("local/second", "xhigh")
     for key, value in env.items():
@@ -32,6 +34,8 @@ def test_coding_selection_follows_environment_through_pi_and_resume(tmp_path, mo
     assert json.loads(config)["providers"]["local"]["apiKey"] == "$PPAP_MODEL_CODING_API_KEY"
     (registered,) = json.loads(config)["providers"]["local"]["models"]
     assert registered["id"] == "second" and registered["thinkingLevelMap"][effort] == effort
+    # The outer tools already produce bounded PNG views. Pi must not resize them again as JPEG.
+    assert json.loads((tmp_path / "settings.json").read_text())["images"]["autoResize"] is False
 
     check = bench["_check_settings"]
     previous = {"model": model, "thinking": effort}
@@ -39,6 +43,11 @@ def test_coding_selection_follows_environment_through_pi_and_resume(tmp_path, mo
     for changed in ({"model": "local/first"}, {"thinking": "low"}, {"hard_thinking": "high"}):
         with pytest.raises(SystemExit):
             check({**previous, **changed}, model, effort)
+    vision = {"model": "vision", "thinking": "high"}
+    check({**previous, "vision": vision}, model, effort, vision)
+    for changed in (None, {**vision, "thinking": "low"}, {**vision, "model": "different"}):
+        with pytest.raises(SystemExit, match="视觉"):
+            check({**previous, "vision": changed}, model, effort, vision)
 
 
 @pytest.mark.parametrize("missing", ["PPAP_MODEL_CODING_MODEL", "PPAP_MODEL_CODING_REASONING_EFFORT"])

@@ -17,8 +17,9 @@ def test_visual_cache_is_part_of_input_and_missing_usage_is_unpriced(tmp_path):
     rates = {"vision": {"input": 2, "cached_input": 1, "output": 10}}
     assert usage(tmp_path, rates) is None
     known = {"model": "vision", "input_tokens": 50, "cached_tokens": 10, "output_tokens": 7}
-    (tmp_path / "vision-usage.jsonl").write_text(json.dumps(known) + "\n" + json.dumps({**known, "output_tokens": None}) + "\n")
-    assert usage(tmp_path, rates) == {"requests": 2, "unpriced": 1, "priced_usd": 0.00016}
+    attempts = [known, {**known, "outcome": "no_response", "output_tokens": None}, {"outcome": "queue_expired"}, {"outcome": "connect_failed"}]
+    (tmp_path / "vision-usage.jsonl").write_text("".join(json.dumps(item) + "\n" for item in attempts))
+    assert usage(tmp_path, rates) == {"requests": 2, "not_sent": 2, "unpriced": 1, "priced_usd": 0.00016}
 
 
 def test_failed_sessions_and_missing_batches_cannot_score_as_unable(tmp_path, monkeypatch):
@@ -71,9 +72,9 @@ def test_cost_uses_individual_requests_and_counts_shared_reading_only_once(tmp_p
     meta = {"name": "example", "batches": ["batch"], "model": "local/model", "thinking": "high", "seconds": 0, "challenge": False}
     (tmp_path / "meta.json").write_text(json.dumps(meta))
     short = {"input_tokens": 500, "cached_input_tokens": 400, "cache_write_tokens": 100, "output_tokens": 10}
-    requests = [short, {**short, "cached_input_tokens": 401}]
+    requests = [{key: 0 for key in short}, short, {**short, "cached_input_tokens": 401}]
     totals = {key: sum(req[key] for req in requests) for key in short}
-    step = {**totals, "request_tokens": requests, "phase": "audit", "requests": 2, "seconds": 1, "tool_calls": 0, "timed_out": False}
+    step = {**totals, "request_tokens": requests, "phase": "audit", "requests": 3, "seconds": 1, "tool_calls": 0, "timed_out": False, "recovered_error": "no response"}
     row = {"kind": "file", "batch": "batch", "file": "file", "document_type": "A", "refused": 0, "looks": 0, "steps": [step, step, {**step, "reused": True}]}
     (tmp_path / "results.jsonl").write_text(json.dumps(row) + "\n")
     result, _, _ = summary(tmp_path)
@@ -81,6 +82,91 @@ def test_cost_uses_individual_requests_and_counts_shared_reading_only_once(tmp_p
     assert result["cost_usd"] == pytest.approx(expected)
     assert result["phases"]["audit"]["cost_usd"] == pytest.approx(expected)
     assert result["tokens"]["cache_write_tokens"] == 400
+    assert result["missing_coding_usage"] == 2
+    assert result["session_errors"] == {"no response": 2}
+
+    # A connection failure can stop a batch before results.json exists, after
+    # billable work and a continuation. A clause's latest result includes its retries.
+    monkeypatch.setitem(summary.__globals__, "_container_state", lambda name: None)
+    for subdir in ("read/01", "read/01/attempt-1", "read/02", "audits/01/A-1", "audits/01/A-1/attempt-1"):
+        dest = tmp_path / "batch-01" / subdir
+        dest.mkdir(parents=True)
+        if subdir.startswith("read"):
+            (dest / "step.json").write_text(json.dumps({**step, "phase": "read", "reused": subdir == "read/02"}))
+        else:
+            (dest / "result.json").write_text(json.dumps({"steps": [step]}))
+    (tmp_path / "wall.json").write_text("[253]")
+    summary.__globals__["collect"](tmp_path, quiet=True)
+    result, _, _ = summary(tmp_path)
+    assert result["failed_batches"] == ["batch"] and not result["statuses"]
+    assert result["wall"] == {"total": 253}
+    assert result["cost_usd"] == pytest.approx(expected * 1.5)
+    assert result["missing_coding_usage"] == 3
+
+    # No final clause result was saved before the host stopped. Log collection
+    # must not turn a partial reply into either a verdict or a free request.
+    interrupted = tmp_path / "batch-01/audits/01/A-2"
+    (interrupted / "logs/session-audit").mkdir(parents=True)
+    (interrupted / "clause.txt").write_text("A:2")
+    (interrupted / "files.json").write_text("[]")
+    (interrupted / "logs/audit.jsonl").write_text('{"type":"message_end","message":{"role":"assistant","usage":{"input":251}}}\n')
+    (interrupted / ".audit").mkdir()
+    for turn in (1, 2):
+        # A continuation appends to the role's log. The first checkpoint
+        # remains in place if the host dies again before the new one lands.
+        with (interrupted / "logs/focus.jsonl").open("a") as stream:
+            stream.write('{"type":"message_start","message":{"role":"assistant"}}\n')
+            stream.write('{"type":"message_end","message":{"role":"assistant","usage":{"output":11}}}\n')
+            stream.write('{"type":"message_start","message":{"role":"assistant"}}\n')
+        for name in ("seen", "looks", "refused"):
+            with (interrupted / f".audit/{name}.jsonl").open("a") as stream:
+                stream.write('{"phase":"focus","seconds":5}\n')
+        for _ in range(2):
+            summary.__globals__["collect"](tmp_path, quiet=True)
+            result, _, _ = summary(tmp_path)
+            assert result["missing_coding_usage"] == 3 + turn and not result["statuses"]
+            assert result["cost_usd"] == pytest.approx(expected * 1.5 + (251 + 55 * turn) * 1e-6)
+            checkpoint = json.loads((interrupted / "result.json").read_text())
+            assert checkpoint["looks"] == checkpoint["refused"] == turn
+            assert sum(s["look_seconds"] for s in checkpoint["steps"]) == turn * 5
+            assert checkpoint["row"]["unaudited"] and checkpoint["row"]["pending_review"] == "audit"
+
+
+def test_resumed_frozen_runner_can_leave_both_clause_and_batch_receipts_stale(tmp_path, monkeypatch):
+    collect = runpy.run_path(str(BENCH))["collect"]
+    monkeypatch.setitem(collect.__globals__, "_container_state", lambda name: None)
+    batch = tmp_path / "batch-01"
+    work = batch / "audits/01/A-2"
+    (work / "logs").mkdir(parents=True)
+    (work / "clause.txt").write_text("A:2")
+    (work / "files.json").write_text("[]")
+    (batch / "names.json").write_text('{"01.xlsx":"book"}')
+    (tmp_path / "meta.json").write_text('{"name":"demo","thinking":"high","batches":["batch"],"types":{"batch":{"book":"A"}}}')
+    row = {"clause": "A:2", "unaudited": True, "pending_review": "audit"}
+    # One separate attempt, then two sittings of the same audit. A copy of
+    # the receipt without logs is not an additional attempt.
+    archived = work / "attempt-1"
+    (archived / "logs").mkdir(parents=True)
+    previous = {"row": row, "steps": [{"phase": "audit", "input_tokens": 7}], "looks": 0, "refused": 0}
+    (archived / "result.json").write_text(json.dumps(previous))
+    previous["steps"].append({"phase": "audit", "input_tokens": 23, "unconfirmed_requests": 1})
+    (work / "attempt-2").mkdir()
+    (work / "attempt-2/result.json").write_text(json.dumps(previous))
+    kept = work / "result.json"
+    kept.write_text(json.dumps(previous))
+    os.utime(kept, (1, 1))
+    target = {"name": "01.xlsx", "rows": [row], "steps": [*previous["steps"], {"phase": "read", "file": "01.xlsx", "input_tokens": 3}], "looks": 0, "refused": 0}
+    (batch / "results.json").write_text(json.dumps({"targets": [target], "other_steps": [], "prepare": {}, "notes": 0, "wall": {}}))
+    for phase, tokens in (("audit", 23), ("focus", 11)):
+        response = {"type": "message_end", "message": {"role": "assistant", "usage": {"input": tokens}}}
+        (work / f"logs/{phase}.jsonl").write_text(json.dumps(response) + '\n{"type":"message_start","message":{"role":"assistant"}}\n')
+    for _ in range(2):
+        collect(tmp_path, quiet=True)
+        rows = [json.loads(line) for line in (tmp_path / "results.jsonl").read_text().splitlines()]
+        steps = next(row["steps"] for row in rows if row["kind"] == "file")
+        assert sum(s["input_tokens"] for s in steps) == 7 + 23 + 11 + 3
+        assert sum(s.get("unconfirmed_requests", 0) for s in steps) == 2
+        assert next(row["unaudited"] for row in rows if row["kind"] == "verdict")
 
 
 @pytest.fixture
@@ -229,6 +315,6 @@ def test_reused_reading_surfaces_prior_vision_usage_in_summary(tmp_path, monkeyp
     (second / "results.jsonl").write_text("")
 
     result, lines, _ = summary(second)
-    assert result["reused_vision_usage"] == {"from": "first", "requests": 1, "unpriced": 0, "priced_usd": 0.00028}
+    assert result["reused_vision_usage"] == {"from": "first", "requests": 1, "not_sent": 0, "unpriced": 0, "priced_usd": 0.00028}
     assert any("复用自 first 的前期视觉转写 1 次" in line for line in lines)
     assert any("质证定向" in line for line in lines)

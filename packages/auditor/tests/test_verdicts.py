@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -78,6 +80,20 @@ def test_merged_cell_reads_as_its_top_left_and_zero_is_a_value(work: Path, capsy
     assert task.original("01.xlsx").text_at("流程!B2") == "0"
     assert tools.main(["cells", "01.xlsx", "--range", "A3"]) == 0
     assert "气密" in capsys.readouterr().out
+
+
+def test_shell_truncation_or_line_filtering_cannot_prove_an_area_was_checked(work: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv("AUDIT_WORK", str(work))
+    assert tools.main(["cells", "01.xlsx", "--range", "A1:B3"]) == 0
+    result = capsys.readouterr().out
+    task = Task()
+    log = work / "logs/audit.jsonl"
+    log.parent.mkdir()
+    with log.open("w") as stream:
+        for delivered in (result.split("\n", 1)[1], result.replace("气密", ""), result):
+            event = {"type": "tool_execution_end", "toolName": "bash", "result": {"content": [{"type": "text", "text": delivered}]}}
+            print(json.dumps(event), file=stream, flush=True)
+            assert (task.looked("01.xlsx", "流程!A1:B3") is None) == (delivered == result)
 
 
 def test_embedded_value_has_a_location_but_no_quotable_error(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -211,7 +227,7 @@ def test_pdf_tall_cells_show_row_positions_without_carrying_a_value_into_another
     assert "同行印字 7" not in line and "同行印字 group" not in line
 
 
-def test_what_was_seen_on_a_page_with_text_is_still_on_record_when_read_again(work: Path) -> None:
+def test_what_was_seen_on_a_page_with_text_is_still_on_record_when_read_again(view: Callable, work: Path) -> None:
     import fitz
 
     document = fitz.open()
@@ -230,6 +246,11 @@ def test_what_was_seen_on_a_page_with_text_is_still_on_record_when_read_again(wo
     stamp["clip"] = "J10"
     assert task.check(signed)[0] is None
     stamp["clip"] = "A1"
+    assert task.check(signed)[0] is None
+    view(work, error=True)
+    view(work, "challenge")
+    assert task.check(signed)[0] is None
+    view(work)
     assert task.record(signed) == [("PFD:1", [])]
     point = task.recorded()["PFD:1"]["points"][0]
     evidence = task.exchange_point(point)["evidence"][0]
@@ -238,6 +259,7 @@ def test_what_was_seen_on_a_page_with_text_is_still_on_record_when_read_again(wo
     assert locator["kind"] == "pdf_page" and locator["page"] == 1 and locator["region"] == pytest.approx([0, 0, 59.5, 84.2])
     assert task.looked("02.pdf", "page:1", visual=True) is not None
     assert tools.main(["render", "02.pdf", "--page", "1"]) == 0
+    view(work)
     assert task.looked("02.pdf", "page:1", visual=True) is None
 
 
@@ -403,7 +425,7 @@ def test_declaring_a_range_outside_the_sheet_does_not_prove_absence(work: Path) 
     assert Task().looked("01.xlsx", "流程!X999:Z1000") is not None
 
 
-def test_flattened_pdf_picture_keeps_its_printed_size_pixels_and_location(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_flattened_pdf_picture_keeps_its_printed_size_pixels_and_location(view: Callable, work: Path, capsys: pytest.CaptureFixture[str]) -> None:
     import fitz
 
     with fitz.open() as document, fitz.open() as source:
@@ -420,6 +442,8 @@ def test_flattened_pdf_picture_keeps_its_printed_size_pixels_and_location(work: 
         assert tools.main(request) == 0
         printed = capsys.readouterr().out
         assert "p1-1" in printed and "150×0.72 pt" in printed and "250×50 px" in printed
+    assert Task().looked("02.pdf", "image:p1-1") is not None
+    view(work)
     assert Task().looked("02.pdf", "image:p1-1") is None
 
 
@@ -436,6 +460,23 @@ def test_reading_only_the_last_raw_pdf_slice_does_not_prove_full_page_coverage(w
     for offset in ["0", "10"]:
         assert tools.main(["page", "02.pdf", "1", "--raw", "--offset", offset]) == 0
     assert Task().looked("02.pdf", "page:1") is None
+
+
+def test_scanned_page_exposes_all_transcription_slices_without_claiming_an_image_read(work: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import fitz
+
+    with fitz.open() as pdf:
+        pdf.new_page()
+        pdf.save(work / "files/02.pdf")
+    (work / "files.json").write_text(json.dumps([{"name": "02.pdf", "path": "files/02.pdf"}]))
+    monkeypatch.setattr(Original, "transcription", lambda *_: "第一页表格下半页表格")
+    monkeypatch.setattr(tools, "BUDGET", 5)
+    assert tools.main(["page", "02.pdf", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "--offset 5" in out and "下半页表格" not in out
+    assert tools.main(["page", "02.pdf", "1", "--offset", "5"]) == 0
+    assert "下半页表格" in capsys.readouterr().out
+    assert Task().looked("02.pdf", "page:1") is not None
 
 
 def test_clause_lookup_uses_the_current_assignment_in_a_shared_batch(work: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -461,6 +502,177 @@ def test_repeated_drawing_anchors_share_one_transcription(work: Path, monkeypatc
     assert [anchor["cell"] for anchor in document.drawings[0]] == ["A1", "B4"]
 
 
+def test_scan_prepares_the_composed_page_and_keeps_tiles_for_on_demand_reading(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fitz
+    from auditor import originals
+
+    path = work / "files/02.pdf"
+    with fitz.open() as pdf, fitz.open() as source:
+        page = pdf.new_page(width=200, height=200)
+        tile = source.new_page(width=200, height=100).get_pixmap()
+        for top in (0, 100):
+            page.insert_image(fitz.Rect(0, top, 200, top + 100), pixmap=tile)
+        pdf.save(path)
+    document = originals.Original(path, work / "cache")
+    requests = []
+    monkeypatch.setattr(originals, "transcribe", lambda image: requests.append(image) or "表")
+    with ThreadPoolExecutor(2) as vision:
+        document.warm(vision)
+    assert requests == [document.render(1, 200)]
+    assert len(document.drawings[0]) == 2
+    assert all(document.picture(item["name"]).is_file() for item in document.drawings[0])
+
+
+@pytest.mark.parametrize("overlay", [{"render_mode": 3}, {"fill_opacity": 0}])
+def test_invisible_ocr_cannot_supply_native_values_or_erase_visible_rows(work: Path, view: Callable, overlay: dict) -> None:
+    import fitz
+
+    with fitz.open() as pdf, fitz.open() as scan:
+        raster = scan.new_page(width=200, height=200)
+        raster.insert_text((16, 65), "A 18")
+        raster.insert_text((16, 155), "B 17")
+        page = pdf.new_page(width=200, height=200)
+        page.insert_image(page.rect, pixmap=raster.get_pixmap())
+        page.insert_text((16, 30), "Measurements")
+        for index in range(10):
+            page.insert_text((16, 50 + index * 12), "A 10 units", **overlay)
+        assert len(page.get_text()) > 64
+        pdf.new_page().insert_text((16, 30), "B 17")
+        pdf.save(work / "files/02.pdf")
+
+    (work / "files.json").write_text(json.dumps([{"name": "02.pdf", "path": "files/02.pdf"}]))
+    task = Task(work)
+    original = task.original("02.pdf")
+    assert original.text_at("page:1") is None and not original.page_tables(1)
+    assert "A 10" not in original.page_outside(1)
+    assert isinstance(task.citation({"file": "02.pdf", "where": "page:1", "quote": "A 10"}), str)
+    assert task.citation({"file": "02.pdf", "where": "page:2", "quote": "B 17"})["verified"] == "text"
+    assert tools.main(["render", "02.pdf", "--page", "1"]) == 0
+    view(work)
+    assert task.citation({"file": "02.pdf", "where": "page:1", "quote": "B 17"})["verified"] == "seen"
+
+
+@pytest.mark.parametrize("layer", ["rectangle", "rounded", "picture", "alpha", "frame", "skew", "shade"])
+def test_obscured_values_stay_hidden_but_opaque_cell_backgrounds_are_readable(tmp_path: Path, layer: str) -> None:
+    import io
+
+    import fitz
+    from PIL import Image
+
+    with fitz.open() as pdf:
+        for front in (True, False):
+            page = pdf.new_page(width=160, height=100)
+            page.insert_text((30, 40), "18")
+            color = (0.75, 0.75, 0.75)
+            if layer in ("picture", "alpha"):
+                picture = Image.new("RGBA" if layer == "alpha" else "RGB", (40, 33))
+                picture.paste((192, 192, 192), (3, 3, 37, 30))
+                data = io.BytesIO()
+                picture.save(data, format="PNG")
+                page.insert_image((20, 22, 60, 55), stream=data.getvalue(), overlay=front)
+            elif layer == "frame":
+                page.draw_rect((24, 35, 90, 64), color=color, width=17, overlay=front)
+            elif layer == "skew":
+                page.draw_quad(fitz.Quad((24, 35), (90, 34), (23, 64), (89, 63)), color=color, width=17, overlay=front)
+            else:
+                page.draw_rect((20, 22, 60, 55), radius=0.3 if layer == "rounded" else None, color=None, fill=color, fill_opacity=0.999 if layer == "shade" else 1, overlay=front)
+            samples = page.get_pixmap(matrix=fitz.Matrix(3, 3), clip=fitz.Rect(29, 31, 43, 41)).samples
+            assert (max(samples) - min(samples) <= 1) == front
+            page.draw_rect((20, 22, 60, 55))
+        pdf.save(tmp_path / "mask.pdf")
+    document = Original(tmp_path / "mask.pdf", tmp_path)
+    assert document.text_at("page:1") is None
+    assert "18" in document.text_at("page:2")
+
+
+def test_transparent_image_does_not_expose_underlying_pixel_values(tmp_path: Path) -> None:
+    from PIL import Image
+
+    picture = tmp_path / "label.png"
+    Image.new("RGBA", (60, 40), (0, 0, 0, 0)).save(picture)
+    with Image.open(Original(picture, tmp_path).render(1, 100)) as visible:
+        assert visible.convert("RGB").getpixel((20, 20)) == (255, 255, 255)
+
+
+def test_large_embedded_picture_is_bounded_and_keeps_visible_marks(tmp_path: Path) -> None:
+    import fitz
+    from PIL import Image
+
+    with fitz.open() as pdf, fitz.open() as scan:
+        page = pdf.new_page(width=1600, height=200)
+        tile = scan.new_page(width=160, height=20)
+        tile.draw_rect(tile.rect, fill=(0, 0, 0))
+        page.insert_image(page.rect, pixmap=tile.get_pixmap())
+        page.draw_rect((600, 0, 1000, 200), color=None, fill=(1, 1, 1))
+        pdf.save(tmp_path / "wide.pdf")
+    picture = Original(tmp_path / "wide.pdf", tmp_path).picture("p1-1")
+    with Image.open(picture) as view:
+        assert view.format == "PNG" and view.width <= 2200
+        assert view.getpixel((view.width // 4, view.height // 2)) == (0, 0, 0)
+        assert view.getpixel((view.width // 2, view.height // 2)) == (255, 255, 255)
+
+
+def test_visible_page_decides_uncertain_overlap_including_clipped_marks(tmp_path: Path) -> None:
+    import fitz
+    from PIL import Image, ImageChops
+
+    with fitz.open() as pdf:
+        for kind in ("plain", "white", "multiple", "pen", "clipped", "black", "grey"):
+            page = pdf.new_page(width=80, height=40)
+            color = ({"white": 1, "grey": 0.5}.get(kind, 0),) * 3
+            if kind in {"black", "grey"}:
+                page.draw_rect(page.rect, fill=color, color=None)
+            page.insert_text((8, 33), "0.1", color=color)
+            if kind == "multiple":
+                shape = page.new_shape()
+                shape.draw_rect((14, 31, 17, 34))  # covers just the point
+                shape.draw_rect((60, 10, 72, 20))
+                shape.finish(color=None, fill=(0, 0, 0))
+                shape.commit()
+            if kind == "pen":
+                page.draw_line((6, 28), (32, 28), width=13)
+            if kind == "clipped":
+                page.draw_rect((4, 18, 36, 35), fill=(0, 0, 0))
+                ref = page.get_contents()[-1]
+                pdf.update_stream(ref, b"q 50 0 30 40 re W n\n" + pdf.xref_stream(ref) + b"\nQ")
+        pdf.save(tmp_path / "marks.pdf")
+    original = Original(tmp_path / "marks.pdf", tmp_path)
+    assert "0.1" in original.text_at("page:1")
+    assert all(original.text_at(f"page:{page}") is None for page in (2, 3, 4, 6, 7))
+    for page in (6, 7):
+        with Image.open(original.render(page, 144)) as patch:
+            assert all(low == high for low, high in patch.getextrema())
+    # A shape's unclipped bounds alone cannot establish that the text is hidden.
+    with Image.open(original.render(1, 160)) as plain, Image.open(original.render(5, 160)) as clipped:
+        assert ImageChops.difference(plain, clipped).getbbox() is None
+
+
+@pytest.mark.parametrize(("angle", "region", "cell"), [(90, [260, 20, 280, 40], (1, 1, 2)), (180, [160, 260, 180, 280], (1, 2, 2))])
+def test_rotated_pdf_picture_is_located_in_the_visible_table(work: Path, angle: int, region: list[int], cell: tuple[int, ...]) -> None:
+    import fitz
+    from PIL import Image
+
+    path = work / "files/02.pdf"
+    with fitz.open() as pdf, fitz.open() as source:
+        page = pdf.new_page(width=200, height=300)
+        for n in (10, 60, 110):
+            page.draw_line((10, n), (110, n))
+            page.draw_line((n, 10), (n, 110))
+        page.insert_text((64, 45), "Item")
+        page.insert_text((20, 150), "Note")
+        tile = source.new_page(width=20, height=20)
+        tile.draw_rect(tile.rect, color=(1, 0, 0), fill=(1, 0, 0))
+        page.insert_image(fitz.Rect(20, 20, 40, 40), pixmap=tile.get_pixmap())
+        page.set_rotation(angle)
+        pdf.save(path)
+    original = Original(path, work / "cache")
+    assert original.page_pictures(1)[0]["cell"] == cell
+    assert original.native_locator("image:p1-1") == {"kind": "pdf_page", "page": 1, "region": region}
+    assert original.page_outside(1) == "Note"
+    with Image.open(original.picture("p1-1")) as image:
+        assert image.getpixel((image.width // 2, image.height // 2)) == (255, 0, 0)
+
+
 def test_transcription_only_uses_the_visible_answer(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import httpx
     from auditor.originals import Unreadable, transcribe
@@ -474,18 +686,27 @@ def test_transcription_only_uses_the_visible_answer(work: Path, monkeypatch: pyt
     receipts = work / "vision.jsonl"
     monkeypatch.setenv("AUDIT_VISION_USAGE", str(receipts))
     response = {"status": "incomplete", "output": output}
-    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: httpx.Response(200, json=response, request=httpx.Request("POST", "https://example.invalid")))
+
+    def stream(*args, **kwargs):
+        assert kwargs["json"]["stream"] is True
+        assert kwargs["json"]["store"] is False
+        payload = {"type": "response." + response["status"], "response": response}
+        return nullcontext(httpx.Response(200, text="data: " + json.dumps(payload) + "\n\n", request=httpx.Request("POST", "https://example.invalid")))
+
+    monkeypatch.setattr(httpx, "stream", stream)
     picture = work / "image.png"
     picture.write_bytes(b"sample")
     with pytest.raises(Unreadable):
         transcribe(picture)
     response["status"] = "completed"
-    response["usage"] = {"input_tokens": 50, "input_tokens_details": {"cached_tokens": 10}, "output_tokens": 7}
+    response["usage"] = {"input_tokens": 50, "input_tokens_details": {"cached_tokens": 10}, "output_tokens": 7, "output_tokens_details": {"reasoning_tokens": 3}}
     assert transcribe(picture) == "A1已勾"
     assert transcribe(picture) == "A1已勾"
     failed, success = [json.loads(line) for line in receipts.read_text().splitlines()]
-    assert failed["input_tokens"] is None
-    assert success == {"model": "test", "input_tokens": 50, "cached_tokens": 10, "output_tokens": 7}
+    assert failed["input_tokens"] is None and failed["outcome"] == "incomplete"
+    assert success["outcome"] == "completed"
+    assert (success["model"], success["input_tokens"], success["cached_tokens"], success["output_tokens"]) == ("test", 50, 10, 7)
+    assert success["reasoning_tokens"] == 3 and failed["reasoning_tokens"] is None
 
 
 def test_identical_image_reads_share_only_the_transcription(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -502,7 +723,7 @@ def test_identical_image_reads_share_only_the_transcription(work: Path, monkeypa
         output = [{"type": "message", "content": [{"type": "output_text", "text": text}]}]
         return httpx.Response(200, json={"status": "completed", "output": output}, request=httpx.Request("POST", "https://example.invalid"))
 
-    monkeypatch.setattr(httpx, "post", respond)
+    monkeypatch.setattr(httpx, "stream", lambda *args, **kwargs: nullcontext(respond(*args, **kwargs)))
     a, b, c = (work / name for name in ("first.png", "copy.png", "different.png"))
     a.write_bytes(b"same drawing")
     b.write_bytes(a.read_bytes())
@@ -513,7 +734,87 @@ def test_identical_image_reads_share_only_the_transcription(work: Path, monkeypa
     assert transcribe(c) == "观察3"
     assert transcribe(b, "抄编号") == "观察4"
     monkeypatch.setenv("PPAP_MODEL_VISION_MODEL", "other")
-    assert transcribe(a, "抄编号") == "观察5"
+    assert transcribe(b, "抄编号") == "观察5"
+    monkeypatch.setenv("PPAP_MODEL_VISION_REASONING_EFFORT", "high")
+    assert transcribe(b, "抄编号") == "观察6"
+    separate = work / "files" / "copy.png"
+    separate.write_bytes(b.read_bytes())
+    assert transcribe(separate, "抄编号") == "观察7"
+    b.write_bytes(c.read_bytes())
+    assert transcribe(b, "抄编号") == "观察8"
+
+
+def test_unknown_receipts_block_only_the_same_effective_request_for_this_original(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from auditor.originals import Unreadable, transcribe
+
+    for key in ("BASE_URL", "API_KEY", "MODEL"):
+        monkeypatch.setenv("PPAP_MODEL_VISION_" + key, "test")
+    prompts: list[str] = []
+
+    def timeout(*args, **kwargs):
+        prompts.append(kwargs["json"]["input"][0]["content"][0]["text"])
+        raise httpx.ReadTimeout("no receipt")
+
+    monkeypatch.setattr(httpx, "stream", timeout)
+    a, b, separate = work / "first.png", work / "copy.png", work / "files" / "first.png"
+    for path in (a, b, separate):
+        path.write_bytes(b"drawing")
+    with pytest.raises(Unreadable):
+        transcribe(a)
+    for path, ask in [(b, ""), (a, prompts[0])]:
+        with pytest.raises(Unreadable):
+            transcribe(path, ask)
+    assert len(prompts) == 1
+    a.write_bytes(b"revised")
+    for path, ask in [(a, ""), (separate, ""), (b, "读图号")]:
+        with pytest.raises(Unreadable):
+            transcribe(path, ask)
+    assert len(prompts) == 4
+
+
+def test_vision_receipts_require_a_consistent_framed_result_and_keep_confirmed_usage(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from auditor.originals import Unreadable, transcribe
+
+    for key in ("BASE_URL", "API_KEY", "MODEL"):
+        monkeypatch.setenv("PPAP_MODEL_VISION_" + key, "test")
+    receipts = work / "receipts.jsonl"
+    monkeypatch.setenv("AUDIT_VISION_USAGE", str(receipts))
+    picture = work / "image.png"
+    picture.write_bytes(b"sample")
+    request = httpx.Request("POST", "https://example.invalid")
+    answer = {"status": "completed", "usage": {"input_tokens": 23, "output_tokens": 4}, "output": [{"type": "message", "content": [{"type": "output_text", "text": "18"}]}]}
+    frame = 'data: {"type":"response.completed","response":' + json.dumps(answer) + "}\n\n"
+    multiline = ": keepalive\r\n\r\nevent: response.completed\r\n" + frame.replace(',"response":', ',\r\ndata: "response":')
+    success = multiline + frame + "data: [DONE]\n\n"
+    monkeypatch.setattr(httpx, "stream", lambda *a, **k: nullcontext(httpx.Response(200, text=success, request=request)))
+    assert transcribe(picture) == "18"
+
+    def broken_stream():
+        yield frame.encode()
+        raise httpx.ReadError("answer followed by a broken connection")
+
+    for name, response in (
+        ("partial", httpx.Response(200, text=frame.rstrip() + "\n", request=request)),
+        ("envelope", httpx.Response(200, text="event: response.failed\n" + frame, request=request)),
+        ("status", httpx.Response(200, text=frame.replace("response.completed", "response.incomplete"), request=request)),
+        ("contradiction", httpx.Response(200, text=frame + 'data: {"type":"response.failed","response":{"status":"failed"}}\n\n', request=request)),
+        ("two_answers", httpx.Response(200, text=frame + frame.replace("18", "19"), request=request)),
+        ("lost_tail", httpx.Response(200, content=broken_stream(), request=request)),
+        ("missing", httpx.Response(200, json={"output": answer["output"]}, request=request)),
+        ("queued", httpx.Response(200, json={"status": "queued"}, request=request)),
+        ("timeout", httpx.Response(408, request=request)),
+        ("gateway", httpx.Response(502, request=request)),
+    ):
+        monkeypatch.setattr(httpx, "stream", lambda *a, reply=response, **k: nullcontext(reply))
+        for _ in range(2):
+            with pytest.raises(Unreadable):
+                transcribe(picture, name)
+    rows = [json.loads(line) for line in receipts.read_text().splitlines()]
+    assert [r["http_status"] for r in rows] == [200] * 9 + [408, 502]
+    assert [r["outcome"] for r in rows].count("completed") == 1
+    assert [(r["input_tokens"], r["output_tokens"]) for r in rows if r["input_tokens"]] == [(23, 4)] * 4
 
 
 def test_workbook_outline_indent_and_spanning_drawing_appear_in_readings(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -613,12 +914,13 @@ def test_look_scan_checks_arithmetic_separates_uncached_formulas_and_bounds_rece
     assert "不符：PFMEA!B3=6，PFMEA!C3=5，PFMEA!D3=3，PFMEA!E3=80（算得 90 vs 80）" in out
 
     task = Task(work)
-    # Scanned columns B..E on rows 2..5 count as read, while unscanned column A does not.
+    assert task.looked("01.xlsx", "PFMEA!B2:E5") is not None
+    assert tools.main(["scan", "01.xlsx", "--sheet", "PFMEA", "--rows", "2:5", "--check", "B * C * D = E", "--show-rows"]) == 0
     assert task.looked("01.xlsx", "PFMEA!B2:E5") is None
     assert task.looked("01.xlsx", "PFMEA!A2:E5") is not None
 
 
-def test_cross_file_absence_and_visual_clip_gates_reject_incomplete_coverage(work: Path) -> None:
+def test_cross_file_absence_and_visual_clip_gates_reject_incomplete_coverage(view: Callable, work: Path) -> None:
     import fitz
 
     doc = fitz.open()
@@ -656,9 +958,11 @@ def test_cross_file_absence_and_visual_clip_gates_reject_incomplete_coverage(wor
     # A 110 dpi full-page render cannot back a localized clip visual claim, whereas a covering clip can;
     # and four quadrant clips together cover the full page visually.
     assert tools.main(["render", "02.pdf", "--page", "1", "--dpi", "110"]) == 0
+    view(work)
     clipped_claim = verdict("PASS", {"need": "右下角签章清晰", "result": "met", "evidence": [{"file": "02.pdf", "where": "page:1", "clip": "H8:J10", "quote": "合格章", "seen": True}]})
     assert Task(work).check(clipped_claim)[0] is None
     assert tools.main(["render", "02.pdf", "--page", "1", "--clip", "F6:J10"]) == 0
+    view(work)
     assert Task(work).check(clipped_claim)[0] is not None
 
     # Test tiled visual page coverage on a fresh page without a full-page render.
@@ -667,6 +971,617 @@ def test_cross_file_absence_and_visual_clip_gates_reject_incomplete_coverage(wor
         append_doc.saveIncr()
     for quad in ("A1:E5", "F1:J5", "A6:E10"):
         assert tools.main(["render", "02.pdf", "--page", "2", "--clip", quad]) == 0
+        view(work)
     assert Task(work).looked("02.pdf", "page:2", visual=True) is not None
     assert tools.main(["render", "02.pdf", "--page", "2", "--clip", "F6:J10"]) == 0
+    view(work)
     assert Task(work).looked("02.pdf", "page:2", visual=True) is None
+
+
+def test_quotes_keep_complete_numbers(work: Path) -> None:
+    book = Workbook()
+    book.active.append([-1, 0.5, "20%", "− 8", "检验值 10.01 mm", 1, 2])
+    book.save(work / "files/01.xlsx")
+    task = Task(work)
+    for cell, quote in [("A1", "1"), ("B1", "5"), ("C1", "20"), ("D1", "8"), ("E1", "10.0"), ("F1:G1", "12")]:
+        assert isinstance(task.citation(cite("Sheet!" + cell, quote)), str)
+    for cell, quote in [("A1", "-1"), ("B1", "0.5"), ("C1", "20%"), ("D1", "−8"), ("E1", "10.01")]:
+        assert isinstance(task.citation(cite("Sheet!" + cell, quote)), dict)
+
+
+def test_scan_summary_hidden_columns_long_fields_and_unresolved_rows(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["x" * 121 + "p", "y" * 121 + "A", 0])
+    sheet.append(["x" * 121 + "q", "=SUM(A1:A2)", 1])
+    book.save(work / "files/01.xlsx")
+    args = ["scan", "01.xlsx", "--sheet", "Sheet", "--columns", "B", "--distinct", "A"]
+    assert tools.main(args) == 0
+    out = capsys.readouterr().out
+    assert "不同值 2 种" in out and "y" * 120 not in out
+    task = Task()
+    absence = verdict("NG", {"need": "缺字段", "result": "unmet", "fix": "补填", "searched": [{"file": "01.xlsx", "where": "Sheet!B1:B2"}]})
+    assert task.check(absence)[0] is None
+    assert tools.main(args + ["--show-rows"]) == 0
+    assert "y" * 121 + "A" in capsys.readouterr().out
+    assert task.looked("01.xlsx", "Sheet!A1:A2") is not None
+    assert task.looked("01.xlsx", "Sheet!B1:B2") is None
+    rejected, problems = task.check(absence)
+    assert rejected is None and "Sheet!B2" in problems[0]
+    assert tools.main(["scan", "01.xlsx", "--sheet", "Sheet", "--where", "B=", "--columns", "C"]) == 0
+    out = capsys.readouterr().out
+    assert "0/2" in out and "Sheet!B2" in out
+    assert tools.main(["scan", "01.xlsx", "--sheet", "Sheet", "--check", "1 / C = 1"]) == 0
+    assert "相符 1 行，不符 0 行，非纯数值/未知 1 行" in capsys.readouterr().out
+
+
+def test_unresolved_vision_requests_distinguish_http_and_stream_errors(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from auditor.originals import Unreadable, transcribe
+
+    for key in ("BASE_URL", "API_KEY", "MODEL"):
+        monkeypatch.setenv("PPAP_MODEL_VISION_" + key, "test")
+    picture = work / "image.png"
+    picture.write_bytes(b"truncated")
+    receipts = work / "attempts.jsonl"
+    monkeypatch.setenv("AUDIT_VISION_USAGE", str(receipts))
+    for status in (httpx.PoolTimeout, httpx.InvalidURL, httpx.UnsupportedProtocol, httpx.ConnectError, httpx.ReadTimeout, 400, 200):
+
+        def stream(*args, code=status, **kwargs):
+            if not isinstance(code, int):
+                raise code("response not received")
+            return nullcontext(httpx.Response(code, text='data: {"type":"response.output_text.delta","delta":"8"}\n\ndata: [DONE]\n\n', request=httpx.Request("POST", "https://example.invalid")))
+
+        monkeypatch.setattr(httpx, "stream", stream)
+        ask = "另一处" if isinstance(status, int) else "正文"
+        with pytest.raises(Unreadable):
+            transcribe(picture, ask)
+        if status in (httpx.ReadTimeout, 200):
+            # A later phase may ask for exactly this same reading. Neither expiry
+            # after sending nor a stream with no terminal response permits replay.
+            with pytest.raises(Unreadable):
+                transcribe(picture, ask)
+    observed = [json.loads(line) for line in receipts.read_text().splitlines()]
+    assert [(r["http_status"], r["outcome"]) for r in observed] == [(None, "queue_expired"), *[(None, "connect_failed")] * 3, (None, "no_response"), (400, "http_error"), (200, "no_terminal_event")]
+    assert observed[-3]["error_type"] == "ReadTimeout" and observed[-3]["elapsed_ms"] >= 0
+    assert "response not received" not in receipts.read_text() and "example.invalid" not in receipts.read_text()
+
+
+def test_rotated_crop_keeps_the_original_page_coordinates(work: Path, view: Callable) -> None:
+    from PIL import Image
+
+    Image.new("RGB", (800, 400), "white").save(work / "files/02.png")
+    (work / "files.json").write_text(json.dumps([{"name": "02.png", "path": "files/02.png"}]))
+    assert tools.main(["render", "02.png", "--page", "1", "--clip", "A1:E5", "--rotate", "90"]) == 0
+    receipt = json.loads((work / ".audit/seen.jsonl").read_text())
+    with Image.open(receipt["path"]) as crop:
+        assert crop.size == (200, 400)
+    view(work)
+    evidence = {"file": "02.png", "where": "page:1", "seen": True, "quote": "记录"}
+    assert isinstance(Task().citation({**evidence, "clip": "B2"}), dict)
+    assert isinstance(Task().citation({**evidence, "clip": "J9"}), str)
+    assert tools.main(["note", "--topic", "字段", "--file", "02.png", "--where", "page:1", "--seen", "--clip", "B2", "--quote", "记录", "--fact", "字段所在区域"]) == 0
+    assert Task().notes()[0]["clip"] == "B2"
+
+
+def test_each_object_requires_all_claims_and_unresolved_objects_survive_a_violation(work: Path) -> None:
+    task = Task(work)
+    task.saw("01.xlsx", kind="cells", sheet="流程", area=[2, 1, 3, 2])
+    area = {"file": "01.xlsx", "where": "流程!A2:B3", "section": "正文", "checks": ["工序", "记录"], "objects": ["A2:B2", "A3:B3"]}
+    first = ["A2:B2", ["met", "气密"], ["unmet", "0"]]
+    second = ["A3:B3", ["met", "气密"], ["unknown", "记录角色未确定"]]
+    from auditor.originals import Unreadable
+
+    for invalid in ([first], [first, first], [first, second[:-1]], [first, ["A3:B3", ["met", "气密"], ["met", "0"]]]):
+        with pytest.raises(Unreadable):
+            task.add_scope({**area, "rows": invalid})
+    task.add_scope({**area, "rows": [first, second]})
+    name = {"need": "有工序", "each": "工序", "result": "met", "evidence": [cite("流程!A2", "气密")]}
+    violation = {"need": "记录大于零", "each": "记录", "result": "unmet", "fix": "复核记录", "evidence": [cite("流程!B2", "0")]}
+    assert task.check(verdict("PASS", name))[0] is None
+    assert task.check(verdict("PASS", name, {**name, "each": "记录"}))[0] is None
+    pending = {"need": "记录单位", "result": "unknown", "why": "记录角色未确定", "verify": "核实第3行"}
+    assert task.check(verdict("NG", name, violation))[0] is None
+    row = verdict("NG", name, violation, pending)
+    assert task.record(row) == [("PFD:1", [])]
+    task.add_scope({**area, "rows": [first, ["A3:B3", ["met", "气密"], ["met", "检验"]]]})
+    assert task.recorded()["PFD:1"]["scope"][0]["rows"] == [first, second]
+
+
+def test_scope_details_support_recalculation_without_granting_another_session_credit(work: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    task = Task(work)
+    task.saw("01.xlsx", kind="cells", sheet="流程", area=[2, 2, 3, 2])
+    first = {"file": "01.xlsx", "where": "流程!B2", "section": "正文", "checks": ["记录"], "objects": ["B2"], "rows": [["B2", ["unmet", "0"]]]}
+    second = {**first, "where": "流程!B3", "objects": ["B3"], "rows": [["B3", ["met", "检验"]]]}
+    task.add_scope([{**first, "rows": [["B2", ["unknown", "尚待核实"]]]}, second])
+    monkeypatch.setenv("AUDIT_PHASE", "focus")
+    monkeypatch.setenv("AUDIT_ANSWERS_FOR", "audit,focus")
+    Task().add_scope(first)
+    assert tools.main(["scope", "--json", "1"]) == 0
+    assert json.loads(capsys.readouterr().out) == [first]
+    assert tools.main(["scope", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == [first, second]
+    monkeypatch.setenv("AUDIT_PHASE", "challenge")
+    monkeypatch.delenv("AUDIT_ANSWERS_FOR")
+    assert tools.main(["scope", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert Task().looked("01.xlsx", "流程!B2") is not None
+
+
+def test_a_new_check_across_groups_keeps_verified_values_and_reports_every_unfinished_group(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    task = Task(work)
+    task.saw("01.xlsx", kind="cells", sheet="流程", area=[2, 1, 3, 2])
+    groups = []
+    for n in (2, 3):
+        cell = f"A{n}:B{n}"
+        groups.append({"file": "01.xlsx", "where": f"流程!{cell}", "section": "正文", "checks": ["工序"], "objects": [cell], "rows": [[cell, ["met", "气密"]]]})
+    task.add_scope(groups)
+    before, _ = task.progress(None)
+    named = {"need": "有工序名称", "each": "工序", "result": "met", "evidence": [cite("流程!A2", "气密")]}
+    pending = {"need": "有记录", "each": "记录", "result": "unknown", "why": "第二组未查", "verify": "复查第二组"}
+
+    def add_record(group: dict, quote: str, outcome: str = "met") -> None:
+        task.add_scope({**group, "checks": ["工序", "记录"], "rows": [[*group["rows"][0], [outcome, quote]]]})
+
+    add_record(groups[0], "0")
+    assert task.progress(None)[0] > before
+    draft = verdict("UNABLE", named, pending)
+    assert task.check(draft)[0] is None
+    assert task.record({**draft, "remaining": "第二组记录"}) == [("PFD:1", [])]
+    first = task.recorded()["PFD:1"]
+    assert "A3:B3" in first["unassessed_regions"][0] and "记录" in first["unassessed_regions"][0]
+    assert first["scope"][0]["rows"][0][2] == ["met", "0"] and first["scope"][1] == groups[1]
+    met = {"need": "有记录", "each": "记录", "result": "met", "evidence": [cite("流程!B2", "0")]}
+    assert task.check(verdict("PASS", named, met))[0] is None
+    other = {"need": "其他", "result": "unknown", "why": "有其他缺口", "verify": "复查"}
+    assert task.check({**verdict("UNABLE", named, met, other), "remaining": "有其他缺口"})[0] is None
+
+    before, _ = task.progress(None)
+    add_record(groups[1], "跨组比对未做", "pending")
+    assert task.progress(None)[0] == before
+    assert task.check(draft)[0] is None
+    assert task.record({**draft, "remaining": "按工序对照两组记录"}) == [("PFD:1", [])]
+    assert tools.main(["status"]) == 0
+    message = capsys.readouterr().out
+    assert "按工序对照两组记录" in message and "A3:B3" in message
+
+    add_record(groups[1], "已核对，两组记录计量基准不清", "unknown")
+    assert task.progress(None)[0] > before
+    unresolved = {**pending, "why": "两组记录计量基准不清", "verify": "确认计量基准"}
+    assert task.check(verdict("UNABLE", named, unresolved))[0] is not None
+
+    add_record(groups[1], "检验")
+    assert task.record(verdict("PASS", named, met)) == [("PFD:1", [])]
+    complete = task.recorded()["PFD:1"]
+    assert complete and "unassessed_regions" not in complete
+    assert complete["scope"][0] == first["scope"][0]
+    # A corrected row cannot keep an earlier PASS live if the session stops before resubmission.
+    add_record(groups[1], "需回查第二组的计量基准", "unknown")
+    assert "PFD:1" not in task.recorded()
+    assert task.record(verdict("UNABLE", named, unresolved)) == [("PFD:1", [])]
+    assert task.recorded()["PFD:1"]["status"] == "UNABLE"
+
+
+def test_visual_scope_cannot_substitute_totals_a_missing_page_or_an_unseen_crop(work: Path, view: Callable, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fitz
+    from auditor.originals import Unreadable
+
+    with fitz.open() as pdf:
+        pdf.new_page()
+        pdf.new_page()
+        pdf.save(work / "files/02.pdf")
+    (work / "files.json").write_text(json.dumps([{"name": "02.pdf", "path": "files/02.pdf"}]))
+    (work / "clauses.json").write_text(json.dumps({"file": "02.pdf", "rules": []}))
+    task = Task()
+    for page in ("1", "2"):
+        assert tools.main(["render", "02.pdf", "--page", page]) == 0
+        view(work)
+    block = {"file": "02.pdf", "where": "page:1", "clip": "A2:J4", "section": "上表", "checks": ["数量"], "objects": ["对象甲"], "rows": [["对象甲", ["met", "8"]]]}
+    point = {"need": "数量足够", "result": "met", "evidence": [{"file": "02.pdf", "where": "page:1", "quote": "8", "seen": True}]}
+    row = verdict("PASS", point)
+    assert task.check(row)[0] is None
+    single = {**verdict("PASS", dict(point)), "single": "只要求存在一个"}
+    assert task.check(single)[0] is not None
+    assert task.check({**row, "remaining": "还有未读行"})[0] is None
+    task.add_scope([{"file": "02.pdf", "where": "page:1", "regions": {"上表": "A2:J4", "下表": "A7:J9"}}, {"file": "02.pdf", "where": "page:2", "regions": {"上表": "A2:J4"}}])
+    point["each"] = "数量"
+    with pytest.raises(Unreadable):
+        task.add_scope(block)
+    with pytest.raises(Unreadable):
+        task.add_scope({**block, "rows": [["对象甲", ["unknown", "扫描重叠"]]]})
+    with pytest.raises(Unreadable):
+        task.add_scope({**block, "clip": "", "rows": [["对象甲", ["unknown", "扫描重叠"]]]})
+    assert tools.main(["render", "02.pdf", "--page", "1", "--clip", "A1:J10"]) == 0
+    view(work)
+    with pytest.raises(Unreadable):
+        task.add_scope(block)
+    assert tools.main(["render", "02.pdf", "--page", "1", "--clip", "A2:J4"]) == 0
+    view(work)
+    with pytest.raises(Unreadable):
+        task.add_scope({**block, "section": "上表（说明）"})
+    task.add_scope({**block, "clip": "A2:J3"})
+    with pytest.raises(Unreadable):
+        task.add_scope({"file": "02.pdf", "where": "page:1", "regions": {"上表": "A2:J3"}})
+    assert task.check(row)[0] is None
+    assert task.check({**single, "scope": []})[0] is None
+    assert task.check({**single, "phase": "audit"})[0] is None
+    unknown = {"need": "范围", "result": "unknown", "why": "未完成", "verify": "核实第二页"}
+    draft, _ = task.check({**verdict("UNABLE", point, unknown), "remaining": "未查第二页"})
+    assert draft and len(draft["unassessed_regions"]) == 3
+    task.add_scope(block)
+    assert tools.main(["render", "02.pdf", "--page", "2", "--clip", "A2:J4"]) == 0
+    view(work)
+    other = {**block, "where": "page:2", "objects": ["对象甲", "对象乙"], "rows": [["对象甲", ["met", "9"]], ["对象乙", ["met", "7"]]]}
+    (work / "second.json").write_text(json.dumps(other))
+    assert tools.main(["scope", "second.json"]) == 0
+    assert task.check(row)[0] is None  # Both pages have witnesses, but one table is still unchecked.
+    assert tools.main(["render", "02.pdf", "--page", "1", "--clip", "A7:J9"]) == 0
+    view(work)
+    task.add_scope({"file": "02.pdf", "where": "page:1", "section": "下表", "clip": "A7:J9", "empty": "说明表无适用行"})
+    accepted, problems = task.check(row)
+    assert accepted and not problems and len(accepted["scope"]) == 3
+    from auditor import run
+
+    monkeypatch.setattr(run, "transcribe", lambda *_: "8")
+    risks = run._confirm_seen(task, accepted)
+    assert all(any("page:2" in risk and obj in risk and "数量" in risk for risk in risks) for obj in other["objects"])
+    assert task.record(row) == [("PFD:1", [])]
+    monkeypatch.setenv("AUDIT_PHASE", "challenge")
+    review = Task()
+    assert set(review.unviewed()) == {"02.pdf page:1 全页", "02.pdf page:2 全页", "02.pdf page:1 A2:J4", "02.pdf page:1 A7:J9", "02.pdf page:2 A2:J4"}
+    for page in ("1", "2"):
+        for args in ([], ["--clip", "A2:J4"]):
+            assert tools.main(["render", "02.pdf", "--page", page, *args]) == 0
+            view(work, "challenge")
+    assert review.uphold("PFD:1", "看了两页上表") and review.unviewed() == ["02.pdf page:1 A7:J9"]
+    assert tools.main(["render", "02.pdf", "--page", "1", "--clip", "A7:J9"]) == 0
+    view(work, "challenge")
+    assert review.uphold("PFD:1", "两个上表均已核对，下表只有说明") is None and not review.unviewed()
+    assert "PFD:1" in task.upheld()
+    review.add_scope({**block, "rows": [["对象甲", ["unknown", "数字不清"]]]})
+    assert not task.upheld() and "PFD:1" in task.recorded("audit")
+    task.add_scope({"file": "02.pdf", "where": "page:2", "regions": {"附表": "B7:D8"}})
+    assert "PFD:1" not in task.recorded("audit")
+
+
+def test_same_row_label_in_two_sections_does_not_clear_a_disputed_embedded_number(work: Path, view: Callable, monkeypatch: pytest.MonkeyPatch) -> None:
+    from openpyxl.drawing.image import Image as Drawing
+    from PIL import Image
+
+    book = Workbook()
+    for cell, color in [("A1", "blue"), ("C1", "green")]:
+        image = work / f"{cell}.png"
+        Image.new("RGB", (240, 240), color).save(image)
+        book.active.add_image(Drawing(image), cell)
+    book.save(work / "files/01.xlsx")
+    where = "image:xl/media/image1.png"
+    group = {"file": "01.xlsx", "where": where, "objects": ["甲"], "checks": ["数量"]}
+    point = {"need": "正数", "each": "数量", "result": "met", "evidence": [{"file": "01.xlsx", "where": where, "quote": "88", "seen": True}]}
+    answer = verdict("PASS", point)
+    for phase in ("audit", "challenge", "arbitrate"):
+        monkeypatch.setenv("AUDIT_PHASE", phase)
+        monkeypatch.setenv("AUDIT_REREAD", "1" if phase == "challenge" else "0")
+        task = Task()
+
+        def display(name: str, *extra: str) -> None:
+            assert tools.main(["picture", "01.xlsx", name, *extra]) == 0
+            view(work, phase)
+
+        if phase == "arbitrate":
+            display("image1.png", "--clip", "A1:E10")
+            assert task.looked("01.xlsx", where) is not None
+        display("image1.png")
+        task.add_scope({**group, "section": "上表", "rows": [["甲", ["met", "88"]]]})
+        task.add_scope({**group, "section": "下表", "rows": [["甲", ["met", "33" if phase == "audit" else "88"]]]})
+        if phase == "arbitrate":
+            display("image2.png", "--clip", "F1:J10")
+            assert task.check(answer)[0] is None
+            display("image1.png", "--clip", "F1:J10")
+        assert task.record(answer) == [("PFD:1", [])]
+
+
+def test_blank_cell_requires_the_read_objects_own_empty_slot(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import zipfile
+
+    from auditor.originals import Unreadable
+    from auditor.run import _clause_intrinsic_risks
+    from openpyxl.drawing.image import Image as Drawing
+    from PIL import Image
+
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["批号", "复核人", "字样", "数量", "状态", "公式", "区域", "结果", "签章", "备注", "备注"])
+    sheet.append(["甲", None, "空白", 0, False, "=1+1", None, '=IF(D2,"有","")'])
+    sheet.append(["乙"])
+    sheet.merge_cells("G1:G2")
+    sheet.merge_cells("J2:K2")
+    Image.new("RGB", (12, 12), "black").save(work / "cover.png")
+    sheet.add_image(Drawing(work / "cover.png"), "I2")
+    source = work / "files/01.xlsx"
+    book.save(source)
+    with zipfile.ZipFile(source) as old:
+        parts = {name: old.read(name) for name in old.namelist()}
+    # Explicit cached string result. An untyped empty <v/> does not attest to a value.
+    tab = "xl/worksheets/sheet1.xml"
+    parts[tab] = parts[tab].replace(b'<c r="H2">', b'<c r="H2" t="str">')
+    with zipfile.ZipFile(source, "w") as new:
+        for name, content in parts.items():
+            new.writestr(name, content)
+    task = Task()
+    group = {"file": "01.xlsx", "where": "Sheet!A2:K2", "section": "明细", "objects": ["A2:K2"], "checks": ["复核人"]}
+
+    def register(address: str) -> None:
+        task.add_scope({**group, "rows": [["A2:K2", ["unmet", {"blank": address}]]]})
+
+    with pytest.raises(Unreadable):
+        register("B2")
+    assert tools.main(["cells", "01.xlsx", "--range", "A1:K3"]) == 0
+    text = capsys.readouterr().out
+    assert "F2=〔公式无缓存值" in text and "H2=〔已存空字符串" in text and "I2=〔图 " in text
+    scan = ["scan", "01.xlsx", "--rows", "2:2"]
+    assert tools.main(scan + ["--empty", "B", "F", "H", "I", "K", "--show-rows"]) == 0
+    table = capsys.readouterr().out
+    assert "空：Sheet!B2" in table and "H2=〔已存空字符串" in table and "K2=〔合并自 J2" in table
+    assert tools.main(scan + ["--where", "H="]) == 0 and "0/1" in capsys.readouterr().out
+    for wrong in ("B3", "C2", "D2", "E2", "F2", "G2", "H2", "I2", "K2"):
+        with pytest.raises(Unreadable):
+            register(wrong)
+
+    def search(area: str) -> dict:
+        return verdict("NG", {"need": "须签章", "result": "unmet", "fix": "核实签章", "searched": [{"file": "01.xlsx", "where": "Sheet!" + area}]})
+
+    assert task.looked("01.xlsx", "Sheet!I2") is None
+    assert task.check(search("I2"))[0] is None
+    broad, _ = task.check(search("I2:K2"))
+    assert broad and _clause_intrinsic_risks(broad, [], [])
+    register("B2")
+    point = {"each": "复核人", "need": "须填写复核人", "result": "unmet", "fix": "核实并补填", "searched": [{"file": "01.xlsx", "where": "Sheet!B2"}]}
+    assert task.record(verdict("NG", point)) == [("PFD:1", [])]
+    assert task.recorded()["PFD:1"]["scope"][0]["rows"][0][1] == ["unmet", {"blank": "B2"}]
+
+
+def test_interrupted_audit_can_continue_without_claiming_an_earlier_groups_review(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def inspect(row: int) -> tuple[Task, dict]:
+        task = Task()
+        task.saw("01.xlsx", kind="cells", sheet="流程", area=[row, 2, row, 2])
+        cell = f"B{row}"
+        value = "0" if row == 2 else "检验"
+        task.add_scope({"file": "01.xlsx", "where": "流程!" + cell, "section": "明细", "objects": [cell], "checks": ["有值"], "rows": [[cell, ["met", value]]]})
+        return task, {"need": "逐项填写", "result": "met", "each": "有值", "evidence": [cite("流程!" + cell, value)]}
+
+    pending = {"need": "范围", "result": "unknown", "why": "部分未查", "verify": "复核未查范围"}
+    first, a = inspect(2)
+    assert first.record({**verdict("UNABLE", a, pending), "remaining": "下段未查"}) == [("PFD:1", [])]
+    monkeypatch.setenv("AUDIT_PHASE", "challenge")
+    review, b = inspect(3)
+    assert review.record({**verdict("UNABLE", b, pending), "scope_from": "first", "remaining": "上段未复读"}) == [("PFD:1", [])]
+    draft = review.recorded("challenge")["PFD:1"]
+    assert draft["unreviewed_scope"] == [1] and [g["where"] for g in draft["scope"]] == ["流程!B2", "流程!B3"]
+    final = {**verdict("PASS", b), "scope_from": "first"}
+    assert review.check(final)[0] is None
+    review.saw("01.xlsx", kind="cells", sheet="流程", area=[2, 2, 2, 2])
+    assert review.check(final)[0] is not None
+
+
+def test_empty_region_needs_an_observation_and_review_only_replaces_rechecked_groups(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from auditor.originals import Unreadable
+    from auditor.run import _review_text
+
+    task = Task()
+    empty = {"file": "01.xlsx", "where": "流程!A1:B1", "section": "表头", "empty": "仅列名"}
+    with pytest.raises(Unreadable):
+        task.add_scope(empty)
+    task.saw("01.xlsx", kind="cells", sheet="流程", area=[1, 1, 3, 2])
+    task.add_scope(empty)
+    na = {"need": "有适用行", "result": "na", "why": "只有表头"}
+    record, errors = task.check(verdict("NA", na))
+    assert not errors and record and record["scope"][0]["rows"] == []
+    point = {"need": "有记录", "result": "met", "evidence": [cite("流程!B2", "0")]}
+    assert task.check(verdict("PASS", point))[0] is None
+    area = {"file": "01.xlsx", "where": "流程!*", "section": "正文", "checks": ["记录"], "objects": ["B2", "B3"], "rows": [["B2", ["met", "0"]], ["B3", ["met", "检验"]]]}
+    with pytest.raises(Unreadable):
+        task.add_scope({**area, "empty": "只有表头"})
+    task.add_scope(area)
+    point["each"] = "记录"
+    assert task.record(verdict("PASS", point)) == [("PFD:1", [])]
+    first = task.recorded()["PFD:1"]
+    monkeypatch.setenv("AUDIT_PHASE", "challenge")
+    task = Task()
+    task.saw("01.xlsx", kind="cells", sheet="流程", area=[2, 1, 3, 2])
+    change = {"scope_from": "first", "file": "01.xlsx", "where": "流程!*", "section": "正文", "rows": [["B2", ["unmet", "0"]]]}
+    review = {**verdict("NG", {**point, "result": "unmet", "fix": "核实零值"}), "scope_from": "first"}
+    scoped, errors = task.check({**verdict("PASS", point), "scope_from": "first"})
+    assert not errors and scoped and scoped["unreviewed_scope"] == [1, 2]
+    assert not any(task.progress(scoped)) and task.uphold("PFD:1", "全部复核")
+    with pytest.raises(Unreadable):
+        task.add_scope(change)
+    task.saw("01.xlsx", kind="cells", sheet="流程", area=[1, 1, 1, 2])
+    for invalid in ({"section": "表头"}, {"rows": [["B1", ["met", "0"]]]}, {"rows": [["B2", ["met", "检验"]]]}, {"rows": [["B2"]]}):
+        with pytest.raises(Unreadable):
+            task.add_scope({**change, **invalid})
+    task.add_scope(change)
+    assert task.uphold("PFD:1", "维持未更改的汇总")
+    assert task.check({**verdict("PASS", point), "scope_from": "first"})[0] is None
+    assert task.record(review) == [("PFD:1", [])]
+    second = task.recorded("challenge")["PFD:1"]
+    assert second["scope"][0] == first["scope"][0] and second["scope"][1]["rows"][0][1][0] == "unmet"
+    second["scope"][1]["objects"].reverse()
+    prompt = json.loads(_review_text(second, first, index=True))
+    indexed = prompt["scope"][1]
+    assert prompt["scope"][0] == {"same_as_first": 1}
+    assert dict(zip(indexed["objects"], indexed["results"], strict=True)) == {"B2": ["unmet"], "B3": ["met"]}
+    monkeypatch.setenv("AUDIT_PHASE", "arbitrate")
+    arbitration = Task()
+    arbitration.saw("01.xlsx", kind="cells", sheet="流程", area=[1, 1, 1, 2])
+    # An agreed header may be carried forward, a body in dispute may not.
+    missed = {**point, "evidence": [cite("流程!A1", "工序")]}
+    disputed, problems = arbitration.check({**verdict("PASS", missed), "scope_from": "first"})
+    assert disputed is None and any("分歧" in problem for problem in problems)
+    arbitration.saw("01.xlsx", kind="cells", sheet="流程", area=[1, 1, 3, 2])
+    arbitration.add_scope([{**change, "scope_from": "challenge", "rows": [row]} for row in [["B3", ["unmet", "检验"]], ["B2", ["met", "0"]]]])
+    correction = {**review["points"][0], "evidence": [cite("流程!B3", "检验")], "fix": "核实文字记录"}
+    assert arbitration.record({**verdict("NG", correction), "scope_from": "challenge"}) == [("PFD:1", [])]
+    final = arbitration.recorded("arbitrate")["PFD:1"]
+    assert final["scope"][1]["rows"] == [["B2", ["met", "0"]], ["B3", ["unmet", "检验"]]]
+    assert final["points"][0]["evidence"][0]["where"] == "流程!B3"
+
+
+def test_multi_anchor_embedded_picture_resolves_bare_name_while_distinct_duplicates_fail(work: Path) -> None:
+    import io
+    import zipfile
+
+    from auditor.originals import Original, Unreadable
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (40, 40), "red").save(buf, format="PNG")
+    png = buf.getvalue()
+    book = Workbook()
+    book.active["A1"] = "图例"
+    source = work / "files/01.xlsx"
+    book.save(source)
+    # Attach one shared media file via two anchors in drawing1.xml
+    drawing_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        + "".join(
+            f"<xdr:twoCellAnchor><xdr:from><xdr:col>{c}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>"
+            f"<xdr:to><xdr:col>{c + 1}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>"
+            '<xdr:pic><xdr:blipFill><a:blip r:embed="rId1"/></xdr:blipFill></xdr:pic><xdr:clientData/></xdr:twoCellAnchor>'
+            for c in (0, 2)
+        )
+        + "</xdr:wsDr>"
+    )
+    drawing_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/shared.png"/>'
+        "</Relationships>"
+    )
+    sheet_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rIdDraw1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>'
+        "</Relationships>"
+    )
+    with zipfile.ZipFile(source) as old:
+        parts = {name: old.read(name) for name in old.namelist()}
+    parts["xl/worksheets/sheet1.xml"] = parts["xl/worksheets/sheet1.xml"].replace(b"</worksheet>", b'<drawing r:id="rIdDraw1"/></worksheet>')
+    if b"xmlns:r=" not in parts["xl/worksheets/sheet1.xml"]:
+        parts["xl/worksheets/sheet1.xml"] = parts["xl/worksheets/sheet1.xml"].replace(
+            b"<worksheet ",
+            b'<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ',
+        )
+    parts["xl/worksheets/_rels/sheet1.xml.rels"] = sheet_rels.encode()
+    parts["xl/drawings/drawing1.xml"] = drawing_xml.encode()
+    parts["xl/drawings/_rels/drawing1.xml.rels"] = drawing_rels.encode()
+    parts["xl/media/shared.png"] = png
+    with zipfile.ZipFile(source, "w") as archive:
+        for name, data in parts.items():
+            archive.writestr(name, data)
+
+    orig = Original(source, work / "cache")
+    assert len([p for p in orig.drawings[0] if p["name"] == "xl/media/shared.png"]) == 2
+    assert orig.picture_name("shared.png") == "xl/media/shared.png"
+    assert tools.main(["picture", "01.xlsx", "shared.png"]) == 0
+
+    # Distinct media paths sharing the same basename remain ambiguous and must fail closed.
+    parts["xl/media/sub/shared.png"] = png
+    ambiguous = work / "files/03.xlsx"
+    with zipfile.ZipFile(ambiguous, "w") as archive:
+        for name, data in parts.items():
+            archive.writestr(name, data)
+    with pytest.raises(Unreadable):
+        Original(ambiguous, work / "cache").picture_name("shared.png")
+
+
+def test_thick_ruled_open_pdf_table_and_horizontal_page_alignment(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import fitz
+
+    # Positive: 2-page horizontally split table with 2.88pt filled border rules, page 2 is single-column continuation.
+    pdf_pos = work / "files/02.pdf"
+    with fitz.open() as doc:
+        p1 = doc.new_page(width=595, height=842)
+        for y in (70.0, 90.0, 120.0, 140.0):
+            p1.draw_rect(fitz.Rect(50, y - 1.44, 450, y + 1.44), fill=(0, 0, 0), width=0)
+        for x in (50.0, 250.0, 450.0):
+            p1.draw_rect(fitz.Rect(x - 1.44, 70.0, x + 1.44, 140.0), fill=(0, 0, 0), width=0)
+        p1.insert_text((60, 83), "Owner")
+        p1.insert_text((60, 108), "Date")
+        p1.insert_text((60, 133), "PartNo")
+        p1.insert_text((260, 108), "2026-01-01")
+        p1.insert_text((260, 133), "P-100")
+
+        p2 = doc.new_page(width=595, height=842)
+        for y in (70.0, 90.0, 120.0, 140.0):
+            p2.draw_rect(fitz.Rect(50, y - 1.44, 220, y + 1.44), fill=(0, 0, 0), width=0)
+        for x in (50.0, 220.0):
+            p2.draw_rect(fitz.Rect(x - 1.44, 70.0, x + 1.44, 140.0), fill=(0, 0, 0), width=0)
+        # Row 1 intentionally blank; rows 2 and 3 filled
+        p2.insert_text((60, 108), "Approved")
+        p2.insert_text((60, 133), "Rev-A")
+        doc.save(pdf_pos)
+
+    # Negative control: 2-page vertical continuation with different row count/bands must NOT claim horizontal alignment.
+    pdf_neg = work / "files/04.pdf"
+    with fitz.open() as doc:
+        p1 = doc.new_page(width=595, height=842)
+        for y in (70.0, 95.0, 120.0, 145.0):
+            p1.draw_line((50, y), (450, y))
+        for x in (50.0, 250.0, 450.0):
+            p1.draw_line((x, 70.0), (x, 145.0))
+        p1.insert_text((60, 86), "Item")
+        p1.insert_text((260, 86), "Val")
+        p1.insert_text((60, 111), "A")
+        p1.insert_text((260, 111), "1")
+        p1.insert_text((60, 136), "B")
+        p1.insert_text((260, 136), "2")
+
+        p2 = doc.new_page(width=595, height=842)
+        for y in (100.0, 140.0, 180.0, 220.0):
+            p2.draw_line((50, y), (450, y))
+        for x in (50.0, 250.0, 450.0):
+            p2.draw_line((x, 100.0), (x, 220.0))
+        p2.insert_text((60, 125), "C")
+        p2.insert_text((260, 125), "3")
+        p2.insert_text((60, 165), "D")
+        p2.insert_text((260, 165), "4")
+        p2.insert_text((60, 205), "E")
+        p2.insert_text((260, 205), "5")
+        doc.save(pdf_neg)
+
+    (work / "files.json").write_text(json.dumps([{"name": "02.pdf", "path": "files/02.pdf"}, {"name": "04.pdf", "path": "files/04.pdf"}]))
+    assert tools.main(["outline", "02.pdf"]) == 0
+    out_pos = capsys.readouterr().out
+    assert "表格 3 行 × 1 列" in out_pos
+    assert "横向分页对齐：第 1 页与第 2 页（3 行）" in out_pos
+    assert tools.main(["page", "02.pdf", "2"]) == 0
+    page2_out = capsys.readouterr().out
+    assert "（行 1 为空）" in page2_out and "行2 | 1=Approved" in page2_out and "行3 | 1=Rev-A" in page2_out
+
+    assert tools.main(["outline", "04.pdf"]) == 0
+    out_neg = capsys.readouterr().out
+    assert "横向分页对齐" not in out_neg
+
+
+def test_multipage_look_page_records_only_complete_pages_within_budget(work: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import fitz
+
+    pdf_path = work / "files/02.pdf"
+    with fitz.open() as doc:
+        for idx in range(1, 4):
+            p = doc.new_page()
+            p.insert_text((72, 72), f"Page-{idx} " + ("content " * 25))
+        doc.save(pdf_path)
+    (work / "files.json").write_text(json.dumps([{"name": "02.pdf", "path": "files/02.pdf"}]))
+    # Cap BUDGET so pages 1-2 fit in one call while page 3 is deferred cleanly.
+    monkeypatch.setattr(tools, "BUDGET", 480)
+    assert tools.main(["page", "02.pdf", "1-3"]) == 0
+    out = capsys.readouterr().out
+    assert "Page-1" in out and "Page-2" in out and "Page-3" not in out
+    assert "未显示：第 3 页" in out
+    task = Task()
+    assert task.looked("02.pdf", "page:1-2") is None
+    assert task.looked("02.pdf", "page:1-3") is not None

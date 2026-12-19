@@ -41,6 +41,7 @@ from typing import Any
 
 from audit.presets import customer_presets
 from auditor.coding import CODING_KEYS, coding_settings
+from auditor.run import recover_interrupted, target_result
 from dotenv import dotenv_values
 
 HERE = Path(__file__).resolve().parent
@@ -225,19 +226,18 @@ def _control(out: Path) -> Path:
 def _environment(main: Path) -> dict[str, str]:
     """Pass only Coding and transcription settings to the auditor container."""
     values = dotenv_values(main / ".env")
-    keys = (*CODING_KEYS, "PPAP_MODEL_VISION_API_KEY", "PPAP_MODEL_VISION_BASE_URL", "PPAP_MODEL_VISION_MODEL")
-    env = {key: os.environ.get(key, values.get(key) or "") for key in keys}
+    keys = (*CODING_KEYS, "PPAP_MODEL_VISION_API_KEY", "PPAP_MODEL_VISION_BASE_URL", "PPAP_MODEL_VISION_MODEL", "PPAP_MODEL_VISION_REASONING_EFFORT")
     for line in (ROOT / "deploy" / "tke" / "current.yaml").read_text(encoding="utf-8").splitlines():
         key, _, value = line.strip().partition(":")
         if key == "PPAP_MODEL_VISION_REASONING_EFFORT":
-            env[key] = value.strip().strip('"')
-    return env
+            values.setdefault(key, value.strip().strip('"'))
+    return {key: os.environ.get(key, values.get(key) or "") for key in keys}
 
 
 def _check_settings(meta: dict[str, Any], model: str, effort: str, vision: dict[str, str] | None = None) -> None:
     if meta["model"] != model or meta["thinking"] != effort or meta.get("hard_thinking", effort) != effort:
         sys.exit("已有结果的 Coding 模型或推理强度不同，请另取运行名重新阅卷和审核")
-    if "vision" in meta and meta["vision"] != vision:
+    if meta.get("vision") != vision:
         sys.exit("视觉模型或推理强度已变，请另取运行名重新阅卷和审核")
 
 
@@ -289,8 +289,7 @@ def run(args: argparse.Namespace) -> None:
                 sys.exit("原运行含基准类型，请另取运行名重新盲审")
             if earlier["read"] != (not args.no_read):
                 sys.exit("续跑不能改变阅卷方式，请另取运行名")
-            if _container_state(name) == "exited":
-                collect(out, quiet=True)
+            collect(out, quiet=True)
         if repeat == 1 and (args.build or subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode):
             subprocess.run(["docker", "build", "-f", "deploy/auditor/Dockerfile", "-t", image, "."], cwd=ROOT, check=True)
         out.mkdir(parents=True, exist_ok=True)
@@ -492,12 +491,25 @@ def collect(out: Path, quiet: bool = False) -> None:
         if not (work / "results.json").is_file():
             if not quiet:
                 print(f"{batch}：没有跑完，见 {out / 'container.log'}", file=sys.stderr)
-            rows.append({"kind": "failed", "batch": batch})
+            # A stopped batch has no verdict yet. Reader steps are individual
+            # attempts, whereas each current clause receipt already includes retries.
+            attempts = [json.loads(p.read_text(encoding="utf-8")) for p in (work / "read").rglob("step.json")]
+            for clause in work.glob("audits/*/*"):
+                if clause.is_dir():
+                    attempts.extend(recover_interrupted(clause, meta["thinking"]).get("steps", []))
+            rows.append({"kind": "failed", "batch": batch, "steps": attempts})
             continue
         names = json.loads(_names(work).read_text(encoding="utf-8"))
         result = json.loads((work / "results.json").read_text(encoding="utf-8"))
         rows.append({"kind": "batch", "batch": batch, "wall": result["wall"], "prepare": result["prepare"], "notes": result["notes"], "steps": result["other_steps"]})
-        for target in result["targets"]:
+        for place, target in enumerate(result["targets"], 1):
+            # A prior partial batch summary can survive a crash during its
+            # continuation. Only per-clause receipts include the new work.
+            if any(row.get("unaudited") for row in target["rows"]):
+                folder = work / "audits" / f"{place:02d}"
+                parts = [recover_interrupted(folder / re.sub(r"[^0-9A-Za-z]+", "-", row["clause"]), meta["thinking"]) for row in target["rows"]]
+                if all(parts):
+                    target = target_result(target["name"], parts, target["steps"])
             source = names[target["name"]]
             rows.append(
                 {"kind": "file", "batch": batch, "file": source, "document_type": meta["types"][batch][source], "steps": target["steps"], "refused": target["refused"], "looks": target["looks"]}
@@ -705,7 +717,8 @@ def _vision_usage(run_dir: Path, prices: dict[str, Any]) -> dict[str, Any] | Non
     path = _control(run_dir) / "vision-usage.jsonl"
     if not path.is_file():
         return None
-    requests = _jsonl(path)
+    attempts = _jsonl(path)
+    requests = [item for item in attempts if item.get("outcome") not in ("queue_expired", "connect_failed")]
     counted = []
     for request in requests:
         rate = prices.get(request["model"].removeprefix("local/"))
@@ -713,7 +726,7 @@ def _vision_usage(run_dir: Path, prices: dict[str, Any]) -> dict[str, Any] | Non
             cached = request["cached_tokens"]
             usage = {**request, "input_tokens": request["input_tokens"] - cached, "cached_input_tokens": cached, "requests": 1}
             counted.append(_cost([usage], rate))
-    return {"requests": len(requests), "unpriced": len(requests) - len(counted), "priced_usd": round(sum(counted), 8) if counted else None}
+    return {"requests": len(requests), "not_sent": len(attempts) - len(requests), "unpriced": len(requests) - len(counted), "priced_usd": round(sum(counted), 8) if counted else None}
 
 
 def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, str, str], dict[str, Any]]]:
@@ -740,6 +753,7 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
     files = [{**row, "steps": [step for step in row["steps"] if not step.get("reused")]} for row in rows if row["kind"] == "file"]
     batches = [{**row, "steps": [step for step in row["steps"] if not step.get("reused")]} for row in rows if row["kind"] == "batch"]
     steps = [step for row in [*files, *batches] for step in row["steps"]]
+    steps.extend(step for row in rows if row["kind"] == "failed" for step in row.get("steps", []) if not step.get("reused"))
     table: Counter[tuple[str, str]] = Counter()
     first_agree = final_agree = 0
     differences = []
@@ -770,10 +784,12 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
             phase["cost_usd"] = round(phase["cost_usd"], 8)
     whole = next((row for row in rows if row["kind"] == "run"), None)
     wall = {key: sum(row["wall"][key] for row in batches) for key in ("total", "prepare", "read", "audit")} if batches else {}
-    if wall and whole:
+    if whole:
         # Batches run side by side: the run's own clock is the time that passed.
         wall["total"] = whole["seconds"]
-    errors = Counter(str(step["error"])[:80] for step in steps if step.get("error"))
+    errors = Counter(str(error)[:80] for step in steps if (error := step.get("error") or step.get("recovered_error")))
+    missing_usage = sum(step.get("unconfirmed_requests", 0) + sum(not any(request.values()) for request in step.get("request_tokens", ())) for step in steps)
+    requests = sum(step["requests"] for step in steps)
     # Whether prompts found their beginning already computed: a session's first request (the shared
     # beginning) and its later ones (its own conversation so far). Missed means under half was cached.
     firsts = [step["first_request"] for step in steps if step.get("first_request")]
@@ -824,16 +840,17 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
             "text": len(cited) - len(seen),
             "seen": len(seen),
             "seen_transcription_agrees": sum(1 for item in seen if item.get("transcription_agrees")),
-            "seen_checked": sum(1 for item in seen if "transcription_agrees" in item),
+            "seen_checked": sum(1 for item in seen if item.get("transcription_agrees") is not None),
         },
         "failed_batches": [row["batch"] for row in rows if row["kind"] == "failed"],
         "session_errors": dict(errors),
-        "seconds_per_request": round(sum(step["seconds"] for step in steps) / max(1, sum(step["requests"] for step in steps)), 1),
+        "missing_coding_usage": missing_usage,
+        "seconds_per_request": round(sum(step["seconds"] for step in steps) / max(1, requests), 1),
         "wall": wall,
         "prepare": {key: sum(row["prepare"].get(key, 0) for row in batches) for key in ("pages", "pictures", "transcriptions")},
         "notes": sum(row["notes"] for row in batches),
         "clause_seconds": {"median": spent[len(spent) // 2], "max": spent[-1]} if spent else {},
-        "cost_usd": round(_cost(steps, price), 8) if price else None,
+        "cost_usd": round(_cost(steps, price), 8) if price and requests > missing_usage else None,
         "tokens": {key: sum(step.get(key, 0) for step in steps) for key in ("input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens")},
         "cache": cache,
         "phases": {phase: dict(counts) for phase, counts in by_phase.items()},
@@ -851,7 +868,9 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         summary["reused_vision_usage"] = {"from": meta["reading_from"], **reused_vision}
     vision_label = "未取得视觉转写的独立用量记录。"
     if vision:
-        vision_label = f"视觉转写共 {vision['requests']} 次，其中 {vision['unpriced']} 次用量或单价未知。"
+        vision_label = f"视觉转写请求 {vision['requests']} 次，其中 {vision['unpriced']} 次用量或单价未知。"
+        if vision["not_sent"]:
+            vision_label += f"另有 {vision['not_sent']} 次排队过期或连接失败，未发出请求。"
         if vision["priced_usd"] is not None:
             vision_label += f"可计价部分按价格表另计约 {vision['priced_usd']} 美元。"
     if reused_vision:
@@ -859,7 +878,9 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         vision_label += f"另复用自 {meta['reading_from']} 的前期视觉转写 {reused_vision['requests']} 次{reused_cost}。"
     hard = meta.get("hard_thinking", meta["thinking"])
     extra = f"（专审与裁决 {hard}）" if hard != meta["thinking"] else ""
-    cost_label = f"按公开价约 {summary['cost_usd']} 美元" if price else "模型未定价，费用未知"
+    cost_label = f"按公开价约 {summary['cost_usd']} 美元" if summary["cost_usd"] is not None else "费用未知"
+    if missing_usage:
+        cost_label = f"{missing_usage} 次编码请求无用量回执，费用未知。" + (f"其余部分{cost_label}" if requests > missing_usage else "")
     challenge_label = "开" if meta["challenge"] is True else ("定向" if meta["challenge"] == "auto" else "关")
     lines = [
         f"# {meta['name']}",
@@ -867,7 +888,7 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         f"{given['label']}，模型 {meta['model']}，推理强度 {meta['thinking']}{extra}，每条条款审核时限 {meta['seconds']} 秒，"
         f"同时 {meta.get('concurrency', '?')} 个审核代理。"
         f"阅卷{'开' if meta.get('read') else '关'}，质证{challenge_label}。",
-        "对照的是人工判定。" if given["human"] else "参考判定是模型判定，不是人工真值：下面只是差异，不是准确率。",
+        "无独立参考，仅报告覆盖和用量。" if not reference else "对照的是人工判定。" if given["human"] else "对照的是模型判定，一致率仅表示两次判定的差异。",
         "",
         *(
             [
@@ -875,7 +896,9 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
                 f"一条条款从开审到定论中位 {summary['clause_seconds'].get('median', '?')} 秒，最长 {summary['clause_seconds'].get('max', '?')} 秒",
                 f"- 准备：分析 PDF {summary['prepare']['pages']} 页，取出图片 {summary['prepare']['pictures']} 张，预先转写 {summary['prepare']['transcriptions']} 处；案卷 {summary['notes']} 条",
             ]
-            if wall
+            if batches and not summary["failed_batches"]
+            else [f"- 全程 {wall['total']} 秒。批次未完成，按已保存的回执统计用量。"]
+            if whole
             else []
         ),
         f"- 应审 {summary['planned']} 项，已得到结论 {len(verdicts)} 项。无独立参考 {summary['without_reference']} 项，只计覆盖情况。",
@@ -886,7 +909,8 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         f"- 提交被退回 {summary['refused_submissions']} 次；查看原件 {summary['looks']} 次",
         f"- 模型请求平均 {summary['seconds_per_request']} 秒一次；会话报错 {sum(errors.values())} 次"
         + ("：" + "；".join(f"{text} ×{count}" for text, count in errors.most_common(5)) if errors else ""),
-        f"- 证据：逐字核对通过 {summary['citations']['text']} 项；所见类 {summary['citations']['seen']} 项，其中经视觉模型转写印证 {summary['citations']['seen_transcription_agrees']}/{summary['citations']['seen_checked']} 项",  # noqa: E501
+        f"- 证据：逐字核对通过 {summary['citations']['text']} 项，所见类 {summary['citations']['seen']} 项。"
+        f"转写与引文相符 {summary['citations']['seen_transcription_agrees']}/{summary['citations']['seen_checked']} 项，不能据此认定原值。",
         f"- 用量为新输入 {summary['tokens']['input_tokens']}、缓存读 {summary['tokens']['cached_input_tokens']}、缓存写 {summary['tokens']['cache_write_tokens']}、输出 {summary['tokens']['output_tokens']}。{cost_label}（不含转写）",  # noqa: E501
         f"- {vision_label}",
         *(
@@ -951,8 +975,11 @@ def report(args: argparse.Namespace) -> None:
         summary, lines, verdicts = _summary(run_dir)
         (run_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
         (run_dir / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        cost = f"约 {summary['cost_usd']} 美元" if summary["cost_usd"] is not None else "费用未知"
-        print(f"{summary['name']}：{summary['agree']}/{summary['rows']} 与参考一致，未审 {summary['unaudited']}，{cost} → {run_dir / 'summary.md'}")
+        score = f"{summary['agree']}/{summary['rows']} 与参考一致" if summary["rows"] else f"{len(verdicts)}/{summary['planned']} 已审核，无参考"
+        cost = f"编码已知用量约 {summary['cost_usd']} 美元" if summary["cost_usd"] is not None else "编码费用未知"
+        if vision := summary["vision_usage"]:
+            cost += f"，转写已知用量另计约 {vision['priced_usd']} 美元" if vision["priced_usd"] is not None else "，转写费用未知"
+        print(f"{summary['name']}：{score}，未审 {summary['unaudited']}，{cost} → {run_dir / 'summary.md'}")
         every.append((summary["name"], verdicts))
     if args.deep:
         deep = {(row["batch"], row["source"], row["clause"]): row["status"] for row in _jsonl(Path(args.deep) / "results.jsonl") if row.get("kind") == "finding"}

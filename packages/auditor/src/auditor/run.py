@@ -10,7 +10,7 @@
 A clause is a session of its own, with its own time limit: a hard clause cannot starve the others.
 A step runs only when the one before left it something to do.
 
-Every prompt of a batch is the same text up to the point where its work begins (the batch's files,
+Except for an independent image reading, a batch shares the opening of each prompt (the batch's files,
 their outlines, the dossier as it stood when reading ended, then the file under audit), and nothing
 already sent is changed: what differs (the clause, the verdict to weigh, the time) comes after it.
 The model keeps what it has computed for a beginning it has seen, so a beginning shared by many
@@ -34,15 +34,16 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from typing import Any
 
 from auditor.coding import coding_settings
-from auditor.originals import Original, Unreadable, parse_clip, squeeze, transcribe
-from auditor.verdicts import Task
+from auditor.originals import Original, Unreadable, parse_clip, squeeze, transcribe, vision_phase
+from auditor.verdicts import NUMBER, Task, visual_block_supported, visual_readings
 
 AGENT = Path(__file__).parent / "agent"
 # Seconds between the limit an auditor is told and the moment its session is stopped.
@@ -52,7 +53,7 @@ CLOSE = 240
 # The dossier as it stood when reading ended: what every auditor of the batch is given, unchanged while they work.
 SNAPSHOT = "dossier-v0.jsonl"
 # A failed answer that says the model service is overloaded or out of reach, not that the request was wrong.
-STRAINED = re.compile(r"connection|timed? ?out|terminated|overload|rate.?limit|\b(429|502|503|504)\b", re.IGNORECASE)
+STRAINED = re.compile(r"connection|timed? ?out|terminated|overload|rate.?limit|stream ended|econnrefused|getaddrinfo|\b(429|502|503|504)\b", re.IGNORECASE)
 # So many such answers within the window, and the desk takes fewer auditors at once (about two thirds as many).
 STRAIN_LIMIT = 6
 STRAIN_WINDOW = 600.0
@@ -74,6 +75,10 @@ def prepare_pi(home: Path) -> None:
     }
     provider = {"api": "openai-responses", "baseUrl": os.environ["PPAP_MODEL_CODING_BASE_URL"], "apiKey": "$PPAP_MODEL_CODING_API_KEY", "models": [model]}
     (home / "models.json").write_text(json.dumps({"providers": {"local": provider}}), encoding="utf-8")
+    # A missing response may have been billed. Rendered views are already bounded;
+    # Pi's second resize can convert fine print from PNG to JPEG.
+    settings = {"retry": {"enabled": False, "provider": {"maxRetries": 0}}, "images": {"autoResize": False}}
+    (home / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
 
 
 def standing_instructions() -> Path:
@@ -99,6 +104,7 @@ def pi(
     session: str | None = None,
     answers_for: tuple[str, ...] = (),
     on_answer: Callable[[], None] | None = None,
+    reread: bool = False,
 ) -> dict[str, Any]:
     """One auditor at work until it finishes or its time is up (``seconds``; 0 is no limit). Returns what the step cost.
 
@@ -123,6 +129,7 @@ def pi(
         **({"AUDIT_SNAPSHOT": str(snapshot)} if snapshot.is_file() else {}),
         "AUDIT_WORK": str(work),
         "AUDIT_PHASE": phase,
+        "AUDIT_REREAD": "1" if reread else "0",
         "AUDIT_ANSWERS_FOR": ",".join(answers_for or (phase,)),
         "AUDIT_CACHE": str(batch / "cache"),
         "AUDIT_DOSSIER": str(batch / "dossier.jsonl"),
@@ -134,9 +141,15 @@ def pi(
     }
     timed_out = False
     output = logs / f"{step}.jsonl"
+    look_log = work / ".audit" / "looks.jsonl"
+    prior_looks = len(_jsonl(look_log))
     # The prompt goes in on standard input: a batch's shared beginning can be longer than one argument may be.
-    (logs / f"{step}.prompt.md").write_text(prompt, encoding="utf-8")
-    with (logs / f"{step}.prompt.md").open("rb") as stdin, output.open("wb") as stdout, (logs / f"{step}.err").open("wb") as stderr:
+    instructions = logs / (f"{step}-continue.prompt.md" if carry_on else f"{step}.prompt.md")
+    instructions.write_text(prompt, encoding="utf-8")
+    # A follow-up can span several turns. Keep every image receipt and charge only this turn.
+    mode = "ab" if carry_on else "wb"
+    with instructions.open("rb") as stdin, output.open(mode) as stdout, (logs / f"{step}.err").open(mode) as stderr:
+        start = stdout.tell()
         process = subprocess.Popen(command, cwd=batch, env=environment, stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True)
         try:
             if on_answer is None:
@@ -152,35 +165,56 @@ def pi(
                 pass
             process.wait()
     cost: dict[str, Any] = {"phase": step, "thinking": options.thinking, "seconds": round(time.monotonic() - started), "timed_out": timed_out, "exit": process.returncode}
+    return _receipt(output, cost, start=start, prior_looks=prior_looks, desk=getattr(options, "desk", None))
+
+
+def _receipt(output: Path, cost: dict[str, Any], *, start: int = 0, prior_looks: int = 0, desk: Desk | None = None) -> dict[str, Any]:
+    """Count only completed responses as known usage, even when the process died mid-stream."""
     # A long-context rate applies to one request, even when a step makes many requests.
     asked: list[dict[str, int]] = []
     tools = 0
+    unfinished = 0
     strained: list[float] = []
-    for line in output.read_text(encoding="utf-8", errors="replace").splitlines():
-        message, kind = _event(line)
-        if kind == "answer":
-            spent = message.get("usage") or {}
-            asked.append(
-                {
-                    "input_tokens": int(spent.get("input") or 0),
-                    "cached_input_tokens": int(spent.get("cacheRead") or 0),
-                    "cache_write_tokens": int(spent.get("cacheWrite") or 0),
-                    "output_tokens": int(spent.get("output") or 0),
-                }
-            )
-            if message.get("errorMessage"):
-                cost["error"] = str(message["errorMessage"])[:200]
-                if STRAINED.search(str(message["errorMessage"])):
-                    # Pi reports epoch milliseconds. A long session can end well after a transient outage.
-                    stamp = message.get("timestamp")
-                    strained.append(stamp / 1000 if isinstance(stamp, (float, int)) else time.time())
-        elif kind == "tool":
-            tools += 1
+    # Image results can occupy hundreds of MB on a long scan.
+    with output.open(encoding="utf-8", errors="replace") as events:
+        events.seek(start)
+        for line in events:
+            message, kind = _event(line)
+            if kind == "started":
+                unfinished += 1
+            elif kind in ("answer", "compaction"):
+                spent = message.get("usage") or {}
+                asked.append(
+                    {
+                        "input_tokens": int(spent.get("input") or 0),
+                        "cached_input_tokens": int(spent.get("cacheRead") or 0),
+                        "cache_write_tokens": int(spent.get("cacheWrite") or 0),
+                        "output_tokens": int(spent.get("output") or 0),
+                        **({"reasoning_tokens": int(spent["reasoning"])} if spent.get("reasoning") is not None else {}),
+                    }
+                )
+                if kind == "compaction":
+                    continue  # Summarising a long context costs tokens, but cannot resolve a failed turn.
+                unfinished = max(0, unfinished - 1)
+                if message.get("errorMessage"):
+                    cost["error"] = str(message["errorMessage"])[:200]
+                    if STRAINED.search(str(message["errorMessage"])):
+                        # Pi reports epoch milliseconds. A long session can end well after a transient outage.
+                        stamp = message.get("timestamp")
+                        strained.append(stamp / 1000 if isinstance(stamp, (float, int)) else time.time())
+                elif "error" in cost:
+                    # Pi can recover in the same sitting. Keep the incident without blocking follow-up.
+                    cost["recovered_error"] = cost.pop("error")
+            elif kind == "tool":
+                tools += 1
     if strained:
         cost["strained"] = len(strained)
-    if (desk := getattr(options, "desk", None)) is not None:
-        desk.completed(strained, ok=bool(asked) and "error" not in cost and not timed_out and process.returncode == 0)
-    looks = [entry for entry in _jsonl(work / ".audit" / "looks.jsonl") if entry.get("phase") == phase]
+    if unfinished:
+        cost["unconfirmed_requests"] = unfinished
+    if desk is not None:
+        desk.completed(strained, ok=bool(asked) and not unfinished and "error" not in cost and not cost["timed_out"] and cost["exit"] == 0)
+    look_log = output.parent.parent / ".audit" / "looks.jsonl"
+    looks = [entry for entry in _jsonl(look_log)[prior_looks:] if entry.get("phase") == output.stem]
     cost["looks"] = len(looks)
     cost["look_seconds"] = round(sum(float(entry.get("seconds") or 0) for entry in looks))
     inputs = [(u["input_tokens"] + u["cache_write_tokens"], u["cached_input_tokens"]) for u in asked]
@@ -191,11 +225,13 @@ def pi(
         cost["later_missed"] = {"requests": len(missed), "of": len(inputs) - 1, "input": sum(missed)}
     for key in ("input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens"):
         cost[key] = sum(request[key] for request in asked)
-    return {**cost, "requests": len(asked), "tool_calls": tools, "request_tokens": asked}
+    if asked and all("reasoning_tokens" in request for request in asked):
+        cost["reasoning_tokens"] = sum(request["reasoning_tokens"] for request in asked)
+    return {**cost, "requests": len(asked) + unfinished, "tool_calls": tools, "request_tokens": asked}
 
 
 def _event(line: str) -> tuple[dict[str, Any], str]:
-    """A line of Pi's event stream: the message it carries and whether it is a finished answer, a tool run, or neither."""
+    """Keep model usage on context compaction separate from answers and tool calls."""
     try:
         event = json.loads(line)
     except ValueError:
@@ -203,8 +239,12 @@ def _event(line: str) -> tuple[dict[str, Any], str]:
     if not isinstance(event, dict):
         return {}, ""
     message: dict[str, Any] = event["message"] if isinstance(event.get("message"), dict) else {}
+    if event.get("type") == "message_start" and message.get("role") == "assistant":
+        return message, "started"
     if event.get("type") == "message_end" and message.get("role") == "assistant":
         return message, "answer"
+    if event.get("type") == "compaction_end" and isinstance(result := event.get("result"), dict) and isinstance(result.get("usage"), dict):
+        return result, "compaction"
     if event.get("type") == "tool_execution_end":
         return message, "tool"
     return message, ""
@@ -270,7 +310,8 @@ def _workdir(batch: Path, relative: str, files: list[dict[str, Any]], clause: st
     work.mkdir(parents=True, exist_ok=True)
     if not (work / "files").exists():
         (work / "files").symlink_to(os.path.relpath(batch / "files", work), target_is_directory=True)
-    (work / "files.json").write_text(json.dumps(files, ensure_ascii=False, indent=1), encoding="utf-8")
+    listed = [{"name": item["name"], "path": item["path"]} for item in files]
+    (work / "files.json").write_text(json.dumps(listed, ensure_ascii=False, indent=1), encoding="utf-8")
     (work / "clause.txt").write_text(clause, encoding="utf-8")
     return work
 
@@ -313,18 +354,46 @@ def _failed_before_reading(step: dict[str, Any]) -> bool:
     return not step.get("tool_calls") and bool(step.get("error") or step.get("timed_out") or step.get("exit"))
 
 
+def _keep_receipt(kept: Path) -> None:
+    """Continue in the same session. Its logs and look records are append-only."""
+    archive = kept.parent / f"attempt-{time.time_ns()}"
+    archive.mkdir()
+    (archive / kept.name).write_bytes(kept.read_bytes())
+
+
+def _wait_for_service(batch: Path, step: dict[str, Any]) -> bool:
+    if held(batch) or step.get("exit") or step.get("timed_out") or not STRAINED.search(step.get("error", "")):
+        return False
+    time.sleep(30)
+    return not held(batch)
+
+
 def read_file(batch: Path, number: int, item: dict[str, Any], files: list[dict[str, Any]], desk: str, options: argparse.Namespace, on_answer: Callable[[], None] | None = None) -> dict[str, Any]:
     """One reader goes through one file and notes what the clause auditors will all need."""
-    listed = [{"name": other["name"], "path": other["path"], "role": "target" if other["name"] == item["name"] else "other"} for other in files]
-    work = _workdir(batch, f"read/{number:02d}", listed)
+    work = _workdir(batch, f"read/{number:02d}", files)
     kept = work / "step.json"
     if held(batch):
         return {"held": True, "file": item["name"]}
-    _archive_attempt(work, kept)
-    prompt = desk + "\n\n" + _prompt("read", file=item["name"], seconds=_told(options.read_seconds))
-    step = pi(batch, work, "read", prompt, options=options, seconds=options.read_seconds, on_answer=on_answer)
-    kept.write_text(json.dumps({**step, "file": item["name"]}, ensure_ascii=False), encoding="utf-8")
-    return {"held": True, "file": item["name"]} if _failed_before_reading(step) else {**step, "file": item["name"]}
+
+    def sit(prompt: str, *, follow: bool = False) -> dict[str, Any]:
+        step = pi(batch, work, "read", prompt, options=options, seconds=options.read_seconds, carry_on=follow, on_answer=on_answer)
+        step["file"] = item["name"]
+        kept.write_text(json.dumps(step, ensure_ascii=False), encoding="utf-8")
+        return step
+
+    def can_continue() -> bool:
+        return not options.read_seconds and any((work / "logs/session-read").glob("*.jsonl"))
+
+    follow = kept.is_file() and can_continue()
+    if not follow:
+        _archive_attempt(work, kept)
+        step = sit(desk + "\n\n" + _prompt("read", file=item["name"], seconds=_told(options.read_seconds)))
+        follow = can_continue() and _wait_for_service(batch, step)
+        on_answer = None
+    if follow:
+        _keep_receipt(kept)
+        step = sit(f"继续阅卷 {item['name']}。按已有记录查完其余范围，只补记仍未登记的事实及出处。", follow=True)
+    return {"held": True, "file": item["name"]} if _failed_before_reading(step) else step
 
 
 def _freeze(batch: Path) -> None:
@@ -353,7 +422,8 @@ _VISUAL_DESC_RE = re.compile(
 
 def _format_note(note: dict[str, Any]) -> str:
     sec = f"〔{note['section']}〕" if note.get("section") else ""
-    return f"- [{note['file']} {note['where']}]{sec} {note['topic']}：{note['fact']}"
+    clip = f" {note['clip']}" if note.get("clip") else ""
+    return f"- [{note['file']} {note['where']}{clip}]{sec} {note['topic']}：{note['fact']}"
 
 
 def _compact_outline(text: str, max_lines: int = 4) -> str:
@@ -364,26 +434,26 @@ def _compact_outline(text: str, max_lines: int = 4) -> str:
     return "；".join(body[:max_lines]) + f"（其余 {len(body) - max_lines} 项见 look outline）"
 
 
-def _desk_context(batch: Path, files: list[dict[str, Any]]) -> tuple[dict[str, str], dict[str, list[dict[str, Any]]]]:
-    task = Task(_workdir(batch, "desk", [{"name": item["name"], "path": item["path"], "role": "other"} for item in files]))
+def _desk_outlines(work: Path, files: list[dict[str, Any]], cache: Path) -> dict[str, str]:
+    task = Task(work)
+    task.cache = cache
+    return {item["name"]: _outline(task, item["name"]) for item in files}
+
+
+def _reading_notes(work: Path, batch: Path) -> dict[str, list[dict[str, Any]]]:
+    task = Task(work)
     task.cache, task.snapshot = batch / "cache", batch / SNAPSHOT
-    outlines = {item["name"]: _outline(task, item["name"]) for item in files}
-    notes_by_file: dict[str, list[dict[str, Any]]] = {item["name"]: [] for item in files}
+    notes: dict[str, list[dict[str, Any]]] = {}
     for note in task.notes():
-        notes_by_file.setdefault(note["file"], []).append(note)
-    return outlines, notes_by_file
+        notes.setdefault(note["file"], []).append(note)
+    return notes
 
 
-def _desk(batch: Path, files: list[dict[str, Any]], dossier: bool) -> str:
-    """What every reader prompt of the batch begins with: its files and their outlines."""
-    outlines, notes_by_file = _desk_context(batch, files)
-    listed = "\n".join(f"  - `{item['name']}`" for item in files)
-    shown_outlines = "\n\n".join(f"#### `{item['name']}`\n\n```text\n{outlines[item['name']]}\n```" for item in files)
-    parts = [f"本批文件（跨文件条款才用得到别的文件）：\n{listed}", f"各文件的概况（就是 `look outline 文件名` 的结果，不必再跑）：\n\n{shown_outlines}"]
-    if dossier:
-        all_notes = [note for item in files for note in notes_by_file.get(item["name"], ())]
-        parts.append("案卷是空的。" if not all_notes else "案卷（阅卷时记下的事实，出处都重新核对过；用到关键事实时仍要自己到出处看一眼）：\n" + "\n".join(_format_note(n) for n in all_notes))
-    return "\n\n".join(parts)
+def _reader_opening(outlines: dict[str, str]) -> str:
+    """Readers share the original file index. Only auditors receive the frozen reading notes."""
+    listed = "\n".join(f"  - `{name}`" for name in outlines)
+    shown = "\n\n".join(f"#### `{name}`\n\n```text\n{outline}\n```" for name, outline in outlines.items())
+    return f"本批文件（跨文件条款才用得到别的文件）：\n{listed}\n\n各文件的概况（就是 `look outline 文件名` 的结果，不必再跑）：\n\n{shown}"
 
 
 def _target_opening(files: list[dict[str, Any]], outlines: dict[str, str], notes_by_file: dict[str, list[dict[str, Any]]], target_name: str) -> str:
@@ -437,50 +507,83 @@ def _bigram_overlap(needle: str, haystack: str) -> float:
     return sum(1 for pair in pairs if pair in haystack) / len(pairs)
 
 
-def _confirm_seen(task: Task, verdict: dict[str, Any], limit: int = 40) -> list[str]:
-    """Have the vision model transcribe what a 'seen' citation points at, and note whether it reads the same.
-
-    Returns human-readable conflict descriptions whenever both the auditor's quote and the independent
-    transcription contain substantive text that disagrees, so selective challenge can re-verify the image.
-    """
-    done: dict[tuple[str, str, str], str] = {}
-    conflicts: list[str] = []
-    seen_conflicts: set[tuple[str, str, str, str]] = set()
+def _visual_claims(verdict: dict[str, Any]) -> Iterator[dict[str, Any]]:
     for point in verdict["points"]:
-        for item in point["evidence"]:
-            if item.get("verified") != "seen":
-                continue
-            key = (item["file"], item["where"], item.get("clip", ""))
-            if key not in done:
-                if len(done) >= limit:
-                    continue
-                try:
-                    original = task.original(item["file"])
-                    if item["where"].startswith("page:"):
-                        done[key] = squeeze(transcribe(original.render(int(item["where"][5:]), 200, parse_clip(item.get("clip")))))
-                    else:
-                        done[key] = squeeze(transcribe(original.picture(item["where"].removeprefix("image:"))))
-                except (Unreadable, ValueError):
-                    continue
-            quote = squeeze(item["quote"])
-            agrees = _bigram_overlap(quote, done[key]) >= 0.6
-            item["transcription_agrees"] = agrees
-            if not agrees:
-                q_text = "".join(_TEXT_CHARS_RE.findall(quote)).casefold()
-                t_text = "".join(_TEXT_CHARS_RE.findall(done[key].replace("□", ""))).casefold()
-                if len(q_text) >= 2 and len(t_text) >= 2:
-                    codes = [code.casefold() for code in re.findall(r"[0-9A-Za-z]{2,}", quote)]
-                    q_core = _VISUAL_DESC_RE.sub("", q_text)
-                    code_conflict = bool(codes) and any(code not in t_text for code in codes)
-                    cjk_conflict = len(q_core) >= 2 and _bigram_overlap(q_core, t_text) < 0.6 and _bigram_overlap(t_text, q_core) < 0.8
-                    if code_conflict or cjk_conflict:
-                        item["transcription_conflict"] = True
-                        ckey = (*key, q_text)
-                        if ckey not in seen_conflicts:
-                            seen_conflicts.add(ckey)
-                            clip_label = f" ({item['clip']})" if item.get("clip") else ""
-                            conflicts.append(f"{item['file']} {item['where']}{clip_label} 所见引文 {item['quote']!r} 与独立视觉转写不一致")
-    return conflicts
+        yield from (item for item in point["evidence"] if item.get("verified") == "seen")
+    for block in verdict.get("scope", ()):
+        if not block.get("clip") and not block["where"].startswith("image:"):
+            continue
+        for obj, *cells in block["rows"]:
+            for key, (result, value) in zip(block["checks"], cells, strict=True):
+                if result in ("met", "unmet"):
+                    yield {"file": block["file"], "where": block["where"], "clip": block.get("clip", ""), "quote": value, "section": block["section"], "object": obj, "check": key}
+
+
+def _confirm_seen(task: Task, verdict: dict[str, Any], vision: ThreadPoolExecutor | None = None) -> list[str]:
+    """OCR can flag a discrepancy, never establish a value's position within a crop."""
+    claims = [((item["file"], item["where"], item.get("clip", "")), item) for item in _visual_claims(verdict)]
+    crops: dict[tuple[str, str, str], Path | None] = {}
+    for key, _ in claims:
+        if key in crops:
+            continue
+        name, where, clip = key
+        try:
+            original = task.original(name)
+            crops[key] = original.render(int(where[5:]), 200, parse_clip(clip)) if where.startswith("page:") else original.picture(where.removeprefix("image:"))
+        except (Unreadable, ValueError, OSError):
+            crops[key] = None
+
+    def read(path: Path | None) -> str:
+        if path is not None:
+            try:
+                with vision_phase("confirm"):
+                    return transcribe(path)
+            except (Unreadable, ValueError, OSError):
+                pass
+        return ""
+
+    paths = dict.fromkeys(crops.values())
+    readings = dict(zip(paths, vision.map(read, paths) if vision else map(read, paths), strict=True))
+    risks: list[str] = []
+    disputed: dict[str, dict[str, list[str]]] = {}
+
+    def flag(location: str, item: dict[str, Any], why: str) -> None:
+        if "object" in item:
+            # The verdict already has every quote. Pass only its address in the ledger.
+            disputed.setdefault(f"{location} {item['section']} {why}", {}).setdefault(item["object"], []).append(item["check"])
+        else:
+            risks.append(f"{location} 所见引文 {item['quote']!r} {why}")
+
+    for key, item in claims:
+        location = " ".join(key).strip()
+        text = readings[crops[key]]
+        if not text:
+            item["transcription_agrees"] = None
+            flag(location, item, "未取得转写，须重新查看原图")
+            continue
+        quote = item["quote"]
+        numbers = tuple(map(squeeze, NUMBER.findall(quote)))
+        # A neighbour's digit cannot complete a reading. Keep order, signs and repeated values.
+        missing = numbers and not any(
+            row[start : start + len(numbers)] == numbers for line in text.splitlines() if (row := tuple(map(squeeze, NUMBER.findall(line)))) for start in range(len(row) - len(numbers) + 1)
+        )
+        q_text = "".join(_TEXT_CHARS_RE.findall(quote)).casefold()
+        t_text = "".join(_TEXT_CHARS_RE.findall(text)).casefold()
+        core = _VISUAL_DESC_RE.sub("", q_text)
+        differs = len(core) >= 2 and len(t_text) >= 2 and _bigram_overlap(core, t_text) < 0.6 and _bigram_overlap(t_text, core) < 0.8
+        codes = re.findall(r"[0-9A-Za-z]{2,}", quote)
+        conflict = missing or differs or any(code.casefold() not in t_text for code in codes)
+        item["transcription_agrees"] = not conflict and _bigram_overlap(squeeze(quote), squeeze(text)) >= 0.6
+        if conflict:
+            item["transcription_conflict"] = True
+            flag(location, item, "转写未能核对，须看原图")
+        elif numbers and squeeze(quote) != squeeze(text):
+            item["transcription_agrees"] = None
+            if "object" not in item:
+                flag(location, item, "不能仅凭整片转写确认行列归属")
+    for issue, rows in disputed.items():
+        risks.append(f"{issue}，复查下列对象和核对项：" + json.dumps(rows, ensure_ascii=False, separators=(",", ":")))
+    return list(dict.fromkeys(risks))
 
 
 def _challenge_mode(options: argparse.Namespace) -> str:
@@ -497,13 +600,23 @@ def _clause_intrinsic_risks(verdict: dict[str, Any] | None, target_notes: list[d
         return []
     risks: list[str] = []
     if visual_conflicts:
-        risks.append("视觉所见引文与独立转写存在文字差异：" + "；".join(visual_conflicts[:3]))
+        risks.extend(visual_conflicts)
+    if verdict.get("remaining"):
+        risks.append("范围未查全，回查遗漏的对象或区域并核实缺口。")
+    elif any(block.get("clip") or block.get("where", "").startswith("image:") for block in verdict.get("scope", ())):
+        risks.append("逐项视觉核对须独立复查行列归属，即使相同读数也可能来自相邻对象。")
+    for key, results in Task.scope_outcomes(verdict.get("scope", [])).items():
+        if "na" in results and len(results) > 1:
+            risks.append(f"核对项「{key}」只排除了部分对象。逐一核实排除前提及其原件依据，不能仅凭相似或相邻排除。")
     for point in verdict.get("points", ()):
         if point.get("result") == "unmet" and point.get("basis") == "absence":
-            searched_files = {s["file"] for s in point.get("searched", ())}
+            searched = point.get("searched", ())
+            searched_files = {s["file"] for s in searched}
+            visual = {s["file"] for s in searched if s.get("kind") == "visual"}
+            if any(s.get("drawing") and s["file"] not in visual for s in searched):
+                risks.append(f"要点「{point['need'][:24]}」检索范围含图形。回查原图，确认内容是否位于图形内，不能仅凭空单元格判缺失。")
             if point.get("scope") == "batch" or len(searched_files) > 1:
                 risks.append(f"要点「{point['need'][:24]}」基于跨文件或全批缺失（absence）判不通过，需独立复核候选原件身份与覆盖")
-                break
     if verdict["status"] in ("PASS", "NA") and target_notes:
         by_topic: dict[str, set[str]] = {}
         for note in target_notes:
@@ -529,7 +642,7 @@ def _detect_target_risks(target_notes: list[dict[str, Any]], states: dict[str, d
 
     # Reconcile premises and concrete cell/location observations across sibling clauses of the same target.
     premise_by_topic: dict[str, dict[str, set[str]]] = {}
-    coord_outcomes: dict[tuple[str, str], dict[str, set[str]]] = {}
+    coord_outcomes: dict[tuple[str, str, str], dict[str, set[str]]] = {}
     identity_unknown_clauses: list[str] = []
     for clause, state in states.items():
         first = state.get("first")
@@ -543,22 +656,27 @@ def _detect_target_risks(target_notes: list[dict[str, Any]], states: dict[str, d
             res = point.get("result", "")
             if res == "unknown" and _CONFLICT_ID_TOPIC_RE.search(f"{point.get('need', '')} {point.get('why', '')}"):
                 identity_unknown_clauses.append(clause)
+            # The same label can identify an object for several unrelated requirements.
+            if res == "na" or not (need := point.get("need")):
+                continue
             for item in point.get("evidence", ()):
                 where = item.get("where", "")
                 if ("!" in where and ":" not in where) or where.startswith(("paragraph:", "table:", "image:")):
-                    coord_outcomes.setdefault((item["file"], where), {}).setdefault(res, set()).add(clause)
+                    coord_outcomes.setdefault((item["file"], where, squeeze(need)), {}).setdefault(res, set()).add(clause)
 
     for topic, values in premise_by_topic.items():
         if len(values) >= 2:
             involved = sorted({c for cs in values.values() for c in cs})
             for clause in involved:
-                risks.setdefault(clause, []).append(f"同文件兄弟条款（{'、'.join(involved[:4])}）在前提「{topic}」上取值不一致")
+                risks.setdefault(clause, []).append(f"同文件条款（{'、'.join(involved[:4])}）在前提「{topic}」上取值不一致")
 
-    for (fname, where), by_res in coord_outcomes.items():
+    for (fname, where, need), by_res in coord_outcomes.items():
         if "met" in by_res and ("unmet" in by_res or "unknown" in by_res):
             involved = sorted({c for cs in by_res.values() for c in cs})
+            if len(involved) < 2:
+                continue
             for clause in involved:
-                risks.setdefault(clause, []).append(f"同文件兄弟条款在原件同一位置 {fname} {where} 上给出了相反核对结果")
+                risks.setdefault(clause, []).append(f"同文件兄弟条款在 {fname} {where} 对「{need}」的核对结果不同，请核实对象与适用条件")
 
     if identity_unknown_clauses:
         flagged_by = "、".join(identity_unknown_clauses[:3])
@@ -570,6 +688,105 @@ def _detect_target_risks(target_notes: list[dict[str, Any]], states: dict[str, d
     return risks
 
 
+def _continue_scope(
+    batch: Path, work: Path, clause: str, session: str, steps: list[dict[str, Any]], options: argparse.Namespace, verdict: dict[str, Any] | None, *, reread: bool = False
+) -> dict[str, Any] | None:
+    """Continue an unfinished sitting while its own verified coverage grows."""
+    if options.seconds or options.no_focus or (verdict and not verdict.get("remaining")) or not any((work / "logs" / f"session-{session}").glob("*.jsonl")):
+        return verdict
+    task = Task(work)
+    task.cache = batch / "cache"
+    phase = "focus" if session == "audit" else session
+    answers = ("audit", phase) if session == "audit" else (phase,)
+    task.phase, task.answers_for = phase, set(answers)
+    task.reread = reread
+    covered, fragments = task.progress(verdict)
+    prompt = _prompt("focus", clause=clause, seconds=None, early=None)
+    # Inventory comes first. A long table can still need cross-row checks after every page is read.
+    limit = 1 + len(task.unlisted_pages([])) + len(covered)
+    extended = False
+    waited = False
+    while limit > 0:
+        last = steps[-1] if steps else {}
+        if held(batch) or last.get("exit") or last.get("timed_out") or (session == "challenge" and clause in task.upheld()):
+            break
+        if last.get("error"):
+            if waited or not _wait_for_service(batch, last):
+                break
+            waited = True
+        steps.append(pi(batch, work, phase, prompt, options=options, seconds=0, carry_on=True, session=session, answers_for=answers, reread=reread))
+        verdict = task.recorded(None if session == "audit" else session).get(clause)
+        if verdict and not verdict.get("remaining"):
+            break
+        updated, parts = task.progress(verdict)
+        # A partial crop can advance only a previously pending check at the same
+        # location. Renaming a group or rewriting an answer earns no extra turn.
+        completed = any(done and not fragments.get(key, True) for key, done in parts.items())
+        for key, done in parts.items():
+            fragments[key] = done or fragments.get(key, False)
+        # A dropped reply can leave useful observations even before a new verdict.
+        if not steps[-1].get("error"):
+            if updated <= covered and not completed:
+                break
+            limit -= 1
+            if not limit and not extended and verdict:
+                # Freeze once, using only physical locations verified before this turn and still present.
+                limit = task.unfinished_locations(verdict, covered & updated)
+                extended = True
+        covered |= updated
+    return verdict
+
+
+def _pending_review(phase: str, first: dict[str, Any] | None = None) -> dict[str, Any]:
+    reason = {"audit": "初审未完成。", "challenge": "质证未完成。", "arbitrate": "裁决未完成。"}[phase]
+    return {"status": "UNABLE", "reason": reason, "points": [], "unaudited": True, "pending_review": phase, "first": first}
+
+
+def recover_interrupted(work: Path, thinking: str) -> dict[str, Any]:
+    """Checkpoint an interrupted role from Pi's logs. Only the auditor can validate a verdict."""
+    kept = work / "result.json"
+    logs = work / "logs"
+    previous = dict(json.loads(kept.read_text(encoding="utf-8"))) if kept.is_file() else {}
+    position = previous.get("position", {})
+    if previous and not previous.get("row", {}).get("unaudited"):
+        return previous
+    if not position:
+        # A frozen runner can leave a receipt without offsets. Only rebuild
+        # if logs advanced. Archives with logs are separate attempts; a copy
+        # of result.json alone belongs to the session still in this folder.
+        if previous and not any(p.stat().st_mtime_ns > kept.stat().st_mtime_ns for p in logs.glob("*.jsonl")):
+            return previous
+        archived = max((p for p in work.glob("attempt-*/result.json") if (p.parent / "logs").is_dir()), default=None)
+        previous = dict(json.loads(archived.read_text(encoding="utf-8"))) if archived else {}
+    steps = []
+    for phase in ("audit", "audit-close", "focus", "focus-close", "challenge", "arbitrate"):
+        output = logs / f"{phase}.jsonl"
+        start = position.get("logs", {}).get(phase, 0)
+        if not output.is_file() or output.stat().st_size <= start:
+            continue
+        prompt = logs / f"{phase}.prompt.md"
+        if start or not prompt.exists():
+            prompt = logs / f"{phase}-continue.prompt.md"
+        seconds = max(0, round(output.stat().st_mtime - prompt.stat().st_mtime)) if prompt.exists() else 0
+        cost = {"phase": phase, "thinking": thinking, "seconds": seconds, "timed_out": False}
+        steps.append(_receipt(output, cost, start=start, prior_looks=position.get("looks", 0)))
+    if not steps:
+        return previous
+    steps[-1].setdefault("error", "审核进程中断")
+    phase = steps[-1]["phase"].removesuffix("-close")
+    task = Task(work)
+    # _save_clause counts the whole current observation log once.
+    if position:
+        previous["looks"] -= position["seen"]
+        previous["refused"] -= position["refused"]
+    row = {
+        "clause": task.clauses[0],
+        **_pending_review("audit" if phase == "focus" else phase),
+        "seconds": previous.get("row", {}).get("seconds", 0) + sum(step["seconds"] for step in steps),
+    }
+    return _save_clause(task, row, previous, steps)
+
+
 def _first_pass_clause(
     batch: Path,
     number: int,
@@ -579,24 +796,61 @@ def _first_pass_clause(
     opening: str,
     options: argparse.Namespace,
     on_answer: Callable[[], None] | None = None,
+    *,
+    vision: ThreadPoolExecutor | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     clause = rule["id"]
-    listed = [{"name": item["name"], "path": item["path"], "role": "target" if item["name"] == target["name"] else "other"} for item in files]
-    work = _workdir(batch, f"audits/{number:02d}/{re.sub(r'[^0-9A-Za-z]+', '-', clause)}", listed, clause)
+    work = _workdir(batch, f"audits/{number:02d}/{re.sub(r'[^0-9A-Za-z]+', '-', clause)}", files, clause)
     kept = work / "result.json"
-    latest = kept if kept.is_file() else max(work.glob("attempt-*/result.json"), default=None)
-    previous = dict(json.loads(latest.read_text(encoding="utf-8"))) if latest else {}
+    previous = recover_interrupted(work, getattr(options, "thinking", ""))
     if previous and not previous["row"].get("unaudited"):
         return {"settled": previous}
     if held(batch):
         return {"held": True}
-    _archive_attempt(work, kept)
+    context = target["rules"].get("context", target["rules"]["rules"])
+    clauses = [{key: item.get(key, "") for key in ("id", "category", "rule_to_check")} for item in context]
+    spec = json.dumps({"file": target["name"], "rules": clauses}, ensure_ascii=False, indent=1)
+    manifest = work / "clauses.json"
+    same_task = manifest.is_file() and manifest.read_text(encoding="utf-8") == spec
+    manifest.write_text(spec, encoding="utf-8")
     task = Task(work)
     task.cache = batch / "cache"
-    (work / "clauses.json").write_text(json.dumps(target["rules"], ensure_ascii=False, indent=1), encoding="utf-8")
     brief = {"clause": clause, "category": rule.get("category") or "", "rule": rule["rule_to_check"]}
     steps: list[dict[str, Any]] = []
+    prior = previous.get("row", {})
+    pending = prior.get("pending_review")
+    if pending == "scope":
+        pending = "arbitrate" if prior.get("disputed") else "challenge" if prior.get("challenged") else "audit"
+    last = previous["steps"][-1] if previous.get("steps") else {}
+    # A user-requested resume can use an interrupted session even when the
+    # service gave no basis for an automatic continuation.
+    if not pending and last.get("phase") in ("audit", "focus") and last.get("error"):
+        pending = "audit"
+    # A pause can leave a completed role and no session yet for the next one.
+    waiting = (last.get("phase"), pending) in (("audit", "challenge"), ("focus", "challenge"), ("challenge", "arbitrate"))
+    resume = None
+    first = None
+    if (
+        same_task
+        and kept.is_file()
+        and (pending == "audit" or (pending in ("challenge", "arbitrate") and _challenge_mode(options) != "off"))
+        and (waiting or (not options.seconds and not options.no_focus and any((work / "logs" / f"session-{pending}").glob("*.jsonl"))))
+    ):
+        first = task.recorded("focus").get(clause) or task.recorded("audit").get(clause)
+        if first or pending == "audit":
+            resume = pending
+    if resume:
+        # Receipts stay in place. Only earlier archived attempts should add to their counts.
+        _keep_receipt(kept)
+        previous["refused"] -= task.refused()
+        previous["looks"] -= len(_jsonl(work / ".audit" / "seen.jsonl"))
+    elif last.get("unconfirmed_requests"):
+        # Without the original session the only option would be to resend
+        # the opening request. Keep the incomplete role for reconciliation.
+        return {"settled": previous}
+    else:
+        _archive_attempt(work, kept)
 
     def sit(phase: str, prompt: str, *, carry_on: bool = False) -> None:
         nonlocal on_answer
@@ -608,23 +862,26 @@ def _first_pass_clause(
             steps.append(pi(batch, work, phase, _prompt("close", clause=clause), options=options, seconds=CLOSE, closing=True, session=session, answers_for=answers))
 
     failed = False
-    first = None
     visual_conflicts: list[str] = []
     try:
-        sit("audit", opening + _prompt("audit", **brief, seconds=_told(options.seconds)))
-        if clause not in task.recorded() and not options.no_focus:
+        if not resume:
+            sit("audit", opening + _prompt("audit", **brief, seconds=_told(options.seconds)))
+            first = task.recorded().get(clause)
+        if resume in (None, "audit") and (not first or first.get("remaining")) and not options.no_focus:
             seconds = _told(options.seconds)
             early = seconds // 2 if seconds else None
+            prompt = _prompt("focus", clause=clause, seconds=seconds, early=early)
             if any((work / "logs" / "session-audit").glob("*.jsonl")):
-                sit("focus", _prompt("focus", clause=clause, seconds=seconds, early=early), carry_on=True)
+                if options.seconds:
+                    sit("focus", prompt, carry_on=True)
+                    first = task.recorded().get(clause)
+                else:
+                    first = _continue_scope(batch, work, clause, "audit", steps, options, first)
             else:
-                sit("focus", opening + _prompt("audit", **brief, seconds=seconds) + "\n\n" + _prompt("focus", clause=clause, seconds=seconds, early=early))
-        first = task.recorded().get(clause)
-        if first:
-            try:
-                visual_conflicts = _confirm_seen(task, first)
-            except Exception:
-                visual_conflicts = []
+                sit("focus", opening + _prompt("audit", **brief, seconds=seconds) + "\n\n" + prompt)
+                first = task.recorded().get(clause)
+        if first and resume in (None, "audit"):
+            visual_conflicts = _confirm_seen(task, first, vision)
     except KeyboardInterrupt:
         raise
     except Exception as error:
@@ -646,17 +903,108 @@ def _first_pass_clause(
         "batch": batch,
         "clause": clause,
         "work": work,
-        "kept": kept,
         "previous": previous,
         "task": task,
         "brief": brief,
         "steps": steps,
         "first": first,
+        "resume": resume if resume != "audit" else None,
+        "waiting": waiting,
         "visual_conflicts": visual_conflicts,
         "failed": failed,
         "disputed": False,
         "started": started,
     }
+
+
+def _substance(verdict: dict[str, Any]) -> tuple[Any, ...]:
+    """Compare claims by their grounded facts, not by explanation, order or OCR annotations."""
+
+    def fields(items: list[dict[str, Any]], *keys: str) -> list[tuple[str, ...]]:
+        return sorted(tuple(item.get(key, "") for key in keys) for item in items)
+
+    points = sorted(
+        (
+            point["result"],
+            point.get("basis", ""),
+            point.get("scope", ""),
+            fields(point.get("evidence", []), "file", "where", "clip", "quote", "verified"),
+            fields(point.get("searched", []), "file", "where", "kind"),
+        )
+        for point in verdict["points"]
+    )
+    objects = sorted(
+        (block["file"], block["where"], block.get("clip", ""), block["section"], obj, key, result, value if result in ("met", "unmet") else "")
+        for block in verdict.get("scope", ())
+        for obj, *cells in block["rows"]
+        for key, (result, value) in zip(block["checks"], cells, strict=True)
+    )
+    no_rows = sorted((b["file"], b["where"], b.get("clip", ""), b["section"], bool(b.get("empty"))) for b in verdict.get("scope", ()) if not b["rows"])
+    return verdict["status"], points, fields(verdict.get("premises", []), "topic", "value", "where"), objects, no_rows, visual_readings(verdict.get("scope", [])), bool(verdict.get("remaining"))
+
+
+def _uses_cross_file_evidence(verdict: dict[str, Any], target_file: str | None) -> bool:
+    if not target_file:
+        return False
+    for point in verdict.get("points", ()):
+        if point.get("scope") == "batch":
+            return True
+        for key in ("evidence", "searched"):
+            if any(isinstance(item, dict) and item.get("file") and item.get("file") != target_file for item in point.get(key, ())):
+                return True
+    return any(block.get("file") != target_file for block in verdict.get("scope", ()))
+
+
+def _reread_confirms(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    """Whether a blind independent image reading corroborates ``first`` across status, points and every visual block."""
+    if (
+        not second.get("reread")
+        or second.get("change")
+        or first["status"] != second["status"]
+        or bool(first.get("remaining"))
+        or bool(second.get("remaining"))
+        or bool(first.get("single")) != bool(second.get("single"))
+    ):
+        return False
+    first_scope = first.get("scope") or []
+    second_scope = second.get("scope") or []
+    if not first_scope or not second_scope:
+        return False
+    if any(b.get("unreadable") for b in (*first_scope, *second_scope)):
+        return False
+    if {(b["file"], b["where"]) for b in first_scope} != {(b["file"], b["where"]) for b in second_scope}:
+        return False
+    first_rows = [b for b in first_scope if b.get("rows")]
+    second_rows = [b for b in second_scope if b.get("rows")]
+    if {(b["file"], b["where"]) for b in first_rows} != {(b["file"], b["where"]) for b in second_rows}:
+        return False
+    first_points = Counter((p["result"], p.get("basis", ""), p.get("scope", "")) for p in first["points"])
+    second_points = Counter((p["result"], p.get("basis", ""), p.get("scope", "")) for p in second["points"])
+    if first_points != second_points:
+        return False
+    first_prem = sorted((p.get("topic", ""), p.get("value", ""), p.get("where", "")) for p in first.get("premises", ()))
+    second_prem = sorted((p.get("topic", ""), p.get("value", ""), p.get("where", "")) for p in second.get("premises", ()))
+    if first_prem != second_prem:
+        return False
+    return all(visual_block_supported(b, second_rows, require_all_checks=True) for b in first_rows) and all(visual_block_supported(b, first_rows, require_all_checks=True) for b in second_rows)
+
+
+def _review_text(row: dict[str, Any], first: dict[str, Any] | None = None, *, index: bool = False) -> str:
+    if first and row.get("scope"):
+        prior = first.get("scope", [])
+        row = {**row, "scope": [{"same_as_first": prior.index(b) + 1} if b in prior else b for b in row["scope"]]}
+    if index and row.get("scope"):
+        # Two independent readings can fill the context before the first image.
+        # Preserve every object and decision here. look scope returns the original rows.
+        groups = []
+        for b in row["scope"]:
+            group = b.copy()
+            if group.get("rows"):
+                results = {obj: [cell[0] for cell in cells] for obj, *cells in group.pop("rows")}
+                group["results"] = [results[obj] for obj in group["objects"]]
+            groups.append(group)
+        row = {**row, "scope": groups}
+    return json.dumps(row, ensure_ascii=False, separators=(",", ":"))
 
 
 def _run_challenge_clause(
@@ -666,30 +1014,54 @@ def _run_challenge_clause(
     triggers: list[str],
     on_answer: Callable[[], None] | None = None,
 ) -> None:
-    if state.get("failed") or not state.get("first") or held(state["batch"]):
+    if state.get("failed") or not state.get("first"):
         return
     batch, work, task, brief, clause, first = state["batch"], state["work"], state["task"], state["brief"], state["clause"], state["first"]
     steps: list[dict[str, Any]] = state["steps"]
+
+    last = steps[-1] if steps else {}
+    if first.get("remaining") and steps and (held(batch) or last.get("error") or last.get("exit") or last.get("timed_out")):
+        state["pending_review"] = "audit"
+        return
+
+    def review(phase: str, seconds: int, **fields: str) -> dict[str, Any] | None:
+        reread = phase == "challenge" and bool(visual_readings(first.get("scope", []))) and not _uses_cross_file_evidence(first, task.target)
+        if state["resume"] == "arbitrate" and phase == "challenge":
+            record = task.recorded(phase).get(clause)
+        else:
+            if held(batch):
+                state["pending_review"] = phase
+                return None
+            if state["resume"] != phase or state["waiting"]:
+                if reread:
+                    # The ordinary opening contains reader observations, sometimes the same OCR.
+                    prompt = f"本批文件：{'、'.join(task.files)}。要审的文件：{task.target}。\n" + _prompt("audit", **brief, seconds=_told(seconds))
+                    prompt += "\n本次独立读图。案卷、转写和其他审核记录不可用。逐处打开原图，先登记可辨的原值和未辨处，再核算。原图无法确认的读数保持未知。"
+                else:
+                    prompt = opening + _prompt(phase, **brief, **fields, seconds=_told(seconds))
+                steps.append(pi(batch, work, phase, prompt, options=options, seconds=seconds, on_answer=on_answer if phase == "challenge" else None, reread=reread))
+                has_session = any((work / "logs" / f"session-{phase}").glob("*.jsonl"))
+                settled = clause in task.recorded(phase) or (phase == "challenge" and clause in task.upheld())
+                if steps[-1].get("timed_out") and not settled and has_session:
+                    steps.append(pi(batch, work, phase, _prompt("close", clause=clause), options=options, seconds=CLOSE, closing=True, session=phase, answers_for=(phase,), reread=reread))
+            record = _continue_scope(batch, work, clause, phase, steps, options, task.recorded(phase).get(clause), reread=reread)
+        if record and record.get("unreviewed_scope"):
+            groups = (record["scope"][i - 1] for i in record["unreviewed_scope"])
+            state.setdefault("unreviewed_scope", {})[phase] = [{k: group[k] for k in ("file", "where", "section")} for group in groups]
+        return record
+
     try:
-        budget = max(180, options.seconds * 2 // 3) if options.seconds else 0
-        verdict = json.dumps(first, ensure_ascii=False, indent=1)
+        budget = options.seconds if options.seconds else 0
+        verdict = _review_text(first)
         risk_note = ("\n<触发质证的风险信号>\n" + "\n".join(f"- {item}" for item in triggers) + "\n</触发质证的风险信号>\n") if triggers else ""
-        steps.append(
-            pi(batch, work, "challenge", opening + _prompt("challenge", **brief, verdict=verdict, risk_note=risk_note, seconds=_told(budget)), options=options, seconds=budget, on_answer=on_answer)
-        )
-        second = task.recorded().get(clause)
-        if second and second.get("phase") == "challenge" and second["status"] != first["status"]:
+        second = review("challenge", budget, verdict=verdict, risk_note=risk_note)
+        # A partial challenge is a checkpoint, not a second opinion to arbitrate.
+        if second and second.get("remaining"):
+            state["pending_review"] = "challenge"
+        elif second and ((_substance(second) != _substance(first) and not _reread_confirms(first, second)) or second.get("change")):
             state["disputed"] = True
-            steps.append(
-                pi(
-                    batch,
-                    work,
-                    "arbitrate",
-                    opening + _prompt("arbitrate", **brief, first=verdict, second=json.dumps(second, ensure_ascii=False, indent=1), seconds=_told(options.seconds)),
-                    options=options,
-                    seconds=options.seconds,
-                )
-            )
+            independent = bool(second.get("reread"))
+            review("arbitrate", options.seconds, first=_review_text(first, index=True) if independent else verdict, second=_review_text(second, first, index=independent))
     except KeyboardInterrupt:
         raise
     except Exception as error:
@@ -709,35 +1081,51 @@ def _run_challenge_clause(
         )
 
 
-def _finalize_clause(state: dict[str, Any], *, should_challenge: bool, triggers: list[str]) -> dict[str, Any]:
+def _finalize_clause(state: dict[str, Any], *, should_challenge: bool, triggers: list[str], vision: ThreadPoolExecutor | None = None) -> dict[str, Any]:
     if "settled" in state:
         return state["settled"]
     if state.get("held"):
         return {"held": True}
-    clause, work, kept, previous, task = state["clause"], state["work"], state["kept"], state["previous"], state["task"]
-    first = None if state["failed"] else state["first"]
-    final = None if state["failed"] else task.recorded().get(clause)
-    disputed = False if state["failed"] else state["disputed"]
-    if final and final is not first:
-        try:
-            _confirm_seen(task, final)
-        except Exception:
-            pass
-    elif final and first and final["status"] == first["status"] and final.get("phase") == first.get("phase"):
-        # Preserve transcription_agrees already computed on first.
-        final = first
+    clause, previous, task = state["clause"], state["previous"], state["task"]
+    first = state["first"]
+    disputed = state["disputed"]
     upheld = task.upheld()
+    final = first
+    visual_conflicts = state.get("visual_conflicts", [])
+    pending = state.get("pending_review", "")
+    if should_challenge and not pending:
+        if disputed:
+            final = task.recorded("arbitrate").get(clause)
+            if final:
+                visual_conflicts = _confirm_seen(task, final, vision)
+            else:
+                pending = "arbitrate"
+        elif clause not in upheld and clause not in task.recorded("challenge"):
+            pending = "challenge"
     row: dict[str, Any] = {"clause": clause}
-    if final is None:
+    if should_challenge and task.recorded("challenge").get(clause, {}).get("reread"):
+        row["reread"] = True
+    if state.get("unreviewed_scope"):
+        row["unreviewed_scope"] = state["unreviewed_scope"]
+    if pending:
+        row.update(_pending_review(pending, first))
+    elif final is None or state["failed"]:
         row.update(status="UNABLE", reason="审核代理没有提交有效结论。", points=[], unaudited=True)
     else:
         row.update(status=final["status"], reason=final["reason"], points=[task.exchange_point(point) for point in final["points"]], settled_by=final.get("phase"))
-        if final.get("premises"):
-            row["premises"] = final["premises"]
+        row.update({key: final[key] for key in ("premises", "scope", "regions", "single", "remaining", "unseen_pages", "unassessed_pages", "unassessed_regions") if final.get(key)})
+        if final.get("remaining"):
+            row.update(unaudited=True, pending_review="scope")
+            if final is not first:
+                row["first"] = first
+        if visual_conflicts:
+            row["visual_conflicts"] = visual_conflicts
     if first:
         row["first_status"] = first["status"]
         if should_challenge:
-            row["challenged"] = clause in upheld or final is not None and final.get("phase") in ("challenge", "arbitrate")
+            row["challenged"] = pending not in ("audit", "challenge")
+            if state.get("resume"):
+                triggers = previous["row"].get("challenge_triggers", triggers)
             if triggers:
                 row["challenge_triggers"] = triggers
     if clause in upheld:
@@ -745,13 +1133,26 @@ def _finalize_clause(state: dict[str, Any], *, should_challenge: bool, triggers:
     if disputed:
         row["disputed"] = True
     row["seconds"] = previous.get("row", {}).get("seconds", 0) + round(time.monotonic() - state["started"])
-    seen = work / ".audit" / "seen.jsonl"
+    return _save_clause(task, row, previous, state["steps"])
+
+
+def _save_clause(task: Task, row: dict[str, Any], previous: dict[str, Any], steps: list[dict[str, Any]]) -> dict[str, Any]:
+    kept = task.work / "result.json"
+    seen = len(_jsonl(task.state / "seen.jsonl"))
+    refused = task.refused()
     result = {
         "row": row,
-        "steps": [*previous.get("steps", []), *({**step, "clause": clause} for step in state["steps"])],
-        "refused": previous.get("refused", 0) + task.refused(),
-        "looks": previous.get("looks", 0) + len(_jsonl(seen)),
+        "steps": [*previous.get("steps", []), *({**step, "clause": row["clause"]} for step in steps)],
+        "refused": previous.get("refused", 0) + refused,
+        "looks": previous.get("looks", 0) + seen,
     }
+    if row.get("unaudited"):
+        result["position"] = {
+            "logs": {p.stem: p.stat().st_size for p in (task.work / "logs").glob("*.jsonl")},
+            "looks": len(_jsonl(task.state / "looks.jsonl")),
+            "seen": seen,
+            "refused": refused,
+        }
     part = kept.with_suffix(".part")
     part.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
     part.replace(kept)
@@ -767,7 +1168,7 @@ def audit_clause(
         return state.get("settled", state)
     mode = _challenge_mode(options)
     triggers = _clause_intrinsic_risks(state.get("first"), [], state.get("visual_conflicts", [])) if mode == "auto" else []
-    should_challenge = bool(state.get("first")) and (mode == "all" or (mode == "auto" and bool(triggers)))
+    should_challenge = bool(state.get("first")) and (mode == "all" or (mode == "auto" and bool(triggers or state.get("resume"))))
     if should_challenge:
         _run_challenge_clause(state, opening, options, triggers)
     return _finalize_clause(state, should_challenge=should_challenge, triggers=triggers)
@@ -892,20 +1293,40 @@ class Desk:
                     self._changed.notify_all()
 
 
+def target_result(name: str, parts: list[dict[str, Any]], readers: list[dict[str, Any]]) -> dict[str, Any]:
+    """Assemble a file from its latest clause receipts and one set of reading costs."""
+    return {
+        "name": name,
+        "rows": [part["row"] for part in parts],
+        "steps": [step for part in parts for step in part["steps"]] + [step for step in readers if step.get("file") == name],
+        "refused": sum(part["refused"] for part in parts),
+        "looks": sum(part["looks"] for part in parts),
+    }
+
+
 def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk, conversions: ThreadPoolExecutor, vision: ThreadPoolExecutor | None) -> dict[str, Any]:
     """One batch at the shared desk: its files are read first, then its clauses are audited a file at a time."""
     started = time.monotonic()
     spec = json.loads((batch / "batch.json").read_text(encoding="utf-8"))
     files, targets = spec["files"], spec["targets"]
-    prepared = prepare(batch, files, conversions, vision)
+    # A resume need not repeat prefetches, especially ones whose response never arrived.
+    results_file = batch / "results.json"
+    prepared_file = batch / "prepared.json"
+    if results_file.is_file():
+        prepared = json.loads(results_file.read_text(encoding="utf-8"))["prepare"]
+    elif prepared_file.is_file():
+        prepared = json.loads(prepared_file.read_text(encoding="utf-8"))
+    else:
+        prepared = prepare(batch, files, conversions, vision)
+        prepared_file.write_text(json.dumps(prepared), encoding="utf-8")
     reading_started = time.monotonic()
     readers: list[dict[str, Any]] = []
+    work = _workdir(batch, "desk", files)
+    outlines = _desk_outlines(work, files, batch / "cache")
     if not options.no_read:
-        before = _desk(batch, files, dossier=False)
         ordered_reads: dict[int, Future[Any] | dict[str, Any]] = {}
         pending_numbers: list[int] = []
-        pending_calls: list[Callable[[Callable[[], None]], Any]] = []
-        for number, item in enumerate(files, 1):
+        for number in range(1, len(files) + 1):
             kept = batch / f"read/{number:02d}/step.json"
             step = json.loads(kept.read_text(encoding="utf-8")) if kept.is_file() else None
             if step and not _failed_before_reading(step):
@@ -913,8 +1334,9 @@ def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk, conversion
                 ordered_reads[number] = step
             else:
                 pending_numbers.append(number)
-                pending_calls.append(partial(read_file, batch, number, item, files, before, options))
-        if pending_calls:
+        if pending_numbers:
+            before = _reader_opening(outlines)
+            pending_calls = [partial(read_file, batch, n, files[n - 1], files, before, options) for n in pending_numbers]
             for number, future in zip(pending_numbers, desk.submit(pending_calls), strict=True):
                 ordered_reads[number] = future
         readers = [entry.result() if isinstance(entry, Future) else entry for number in range(1, len(files) + 1) for entry in (ordered_reads[number],)]
@@ -923,21 +1345,22 @@ def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk, conversion
     done: dict[tuple[int, str], dict[str, Any]] = {}
     if not any(part.get("held") for part in readers):
         _freeze(batch)
-        outlines, notes_by_file = _desk_context(batch, files)
+        notes_by_file = _reading_notes(work, batch)
         mode = _challenge_mode(options)
         target_batches: list[tuple[int, dict[str, Any], str, list[dict[str, Any]], dict[str, Future[Any]]]] = []
         for number, target in enumerate(targets, 1):
             opening = _target_opening(files, outlines, notes_by_file, target["name"])
             # The hardest-looking clause leads, so the long ones are not all left for the end.
             rules = sorted(target["rules"]["rules"], key=lambda rule: -len(rule["rule_to_check"]))
-            calls = [partial(_first_pass_clause, batch, number, target, rule, files, opening, options) for rule in rules]
+            calls = [partial(_first_pass_clause, batch, number, target, rule, files, opening, options, vision=vision) for rule in rules]
             first_futures = {rule["id"]: future for rule, future in zip(rules, desk.submit(calls), strict=True)}
             target_batches.append((number, target, opening, rules, first_futures))
         for number, target, opening, rules, first_futures in target_batches:
             states = {clause: future.result() for clause, future in first_futures.items()}
             active_states = {clause: st for clause, st in states.items() if "settled" not in st and not st.get("held")}
-            risks = _detect_target_risks(notes_by_file.get(target["name"], []), active_states) if mode == "auto" else {}
-            to_challenge = [clause for clause, st in active_states.items() if st.get("first") and (mode == "all" or (mode == "auto" and bool(risks.get(clause))))]
+            context = {cid: {"first": st["settled"]["row"]} if "settled" in st else st for cid, st in states.items()}
+            risks = _detect_target_risks(notes_by_file.get(target["name"], []), context) if mode != "off" else {}
+            to_challenge = [clause for clause, st in active_states.items() if st.get("first") and (mode == "all" or (mode == "auto" and bool(risks.get(clause) or st.get("resume"))))]
             if to_challenge:
                 challenge_calls = [partial(_run_challenge_clause, active_states[clause], opening, options, risks.get(clause, [])) for clause in to_challenge]
                 for future in desk.submit(challenge_calls):
@@ -945,7 +1368,7 @@ def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk, conversion
             challenged_set = set(to_challenge)
             for rule in rules:
                 cid = rule["id"]
-                done[(number, cid)] = _finalize_clause(states[cid], should_challenge=cid in challenged_set, triggers=risks.get(cid, []))
+                done[(number, cid)] = _finalize_clause(states[cid], should_challenge=cid in challenged_set, triggers=risks.get(cid, []), vision=vision)
     auditing = round(time.monotonic() - auditing_started)
     waiting = sum(1 for part in [*readers, *done.values()] if part.get("held"))
     if waiting or len(done) < sum(len(target["rules"]["rules"]) for target in targets):
@@ -956,15 +1379,7 @@ def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk, conversion
     results = []
     for number, target in enumerate(targets, 1):
         parts = [done[(number, rule["id"])] for rule in target["rules"]["rules"]]
-        results.append(
-            {
-                "name": target["name"],
-                "rows": [part["row"] for part in parts],
-                "steps": [step for part in parts for step in part["steps"]] + [step for step in readers if step["file"] == target["name"]],
-                "refused": sum(part["refused"] for part in parts),
-                "looks": sum(part["looks"] for part in parts),
-            }
-        )
+        results.append(target_result(target["name"], parts, readers))
     audited = {target["name"] for target in targets}
     outcome = {
         "model": options.model,
@@ -977,7 +1392,7 @@ def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk, conversion
         "other_steps": [step for step in readers if step["file"] not in audited],
         "targets": results,
     }
-    (batch / "results.json").write_text(json.dumps(outcome, ensure_ascii=False, indent=1), encoding="utf-8")
+    results_file.write_text(json.dumps(outcome, ensure_ascii=False, indent=1), encoding="utf-8")
     return outcome
 
 
@@ -1006,7 +1421,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m auditor.run", description="审核一个或几个批次")
     parser.add_argument("batch", type=Path, nargs="+", help="含 batch.json 和 files/ 的目录；给几个就共用同一组审核代理")
     # Quality before time: by default nobody is stopped; a limit is for when time matters more.
-    parser.add_argument("--seconds", type=int, default=0, help="审一条条款的时限，0 为不限；专审、裁决同此，质证为三分之二（至少 180）")
+    parser.add_argument("--seconds", type=int, default=0, help="审一条条款的时限，0 为不限；专审、质证、裁决同此")
     parser.add_argument("--read-seconds", type=int, default=0, help="阅卷一份文件的时限，0 为不限")
     parser.add_argument("--concurrency", type=int, default=12, help="同时工作的审核代理数，所有批次合计")
     parser.add_argument("--batch-concurrency", type=int, default=0, help="同时排上调度台的最大批次数（0 为自动按 1–2 个批次内聚预热缓存）")
