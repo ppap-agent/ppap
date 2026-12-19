@@ -476,7 +476,6 @@ def test_score_bound_action_retains_the_visible_source_of_its_limit():
 
 
 def test_v2_root_cause_grouping_folds_repetitive_rows_while_keeping_distinct_causes_and_all_coordinates():
-    from audit.proofs import ReadFailure
     from documents.diagnostic_actions import diagnostic_is_complete
 
     cells = [src("a", f"B{row}", val) for row, val in ((2, ""), (3, "/"), (4, ""), (5, "1#垂直度"), (6, "3#螺栓孔"), (7, "29#距离尺寸"), (8, "5#气道孔"))]
@@ -528,10 +527,6 @@ def test_v2_root_cause_grouping_folds_repetitive_rows_while_keeping_distinct_cau
     partial_check["diagnostic_actions"] = project_v2(partial_check)
     assert partial_check["diagnostic_actions"][0]["point_ids"] == ["r2", "r3"]
     assert diagnostic_is_complete(partial_check) is False
-
-    # ReadFailure reasons expose zero internal protocol jargon.
-    for failure in ReadFailure:
-        assert not any(jargon in failure.reason for jargon in ("未满足约定", "模型输出", "token", "Token", "Exception", "Timeout"))
 
     # Trailing "字段" and double modals ("请确保...应/须...") are normalized into natural SQE Chinese.
     field_suffix = target_point(cells[0], {"kind": "non_empty"}, point_id="f-code", field="项目车型字段", actual="")

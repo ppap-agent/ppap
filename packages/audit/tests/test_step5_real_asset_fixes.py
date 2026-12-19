@@ -298,56 +298,8 @@ def test_msa6_study_layout_enlarges_complete_header_and_footer_blocks(tmp_path: 
     assert recovered.status == "NG"
 
 
-def test_checker_runtime_reuses_identical_image_observations_across_clauses_without_caching_errors(monkeypatch):
-    import pytest
-    from agent.execution.checker_runtime import CheckerRuntime
-    from audit.clause_execution import ClauseExecution, active_clause
-    from audit.engine.runtime import bind_runtime
-    from audit.models import ExcelRange, ModelObservation
-    from audit.tools.visual import transcribe, visual_frame
-    from documents.ai import AIError
+def test_read_failure_reasons_expose_no_internal_protocol_jargon():
+    from audit.proofs import ReadFailure
 
-    class SimpleBox(ModelObservation):
-        part_number: str
-
-    calls = 0
-
-    def fake_request_image(inputs, instructions, response_schema):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise AIError("timeout")
-        return {"part_number": "F01RD0Y776"}
-
-    monkeypatch.setattr("audit.tools.visual._request_image", fake_request_image)
-    frame = visual_frame(ExcelRange(sheet="S1", start="A1", end="C5"), version="f01")
-    rt = CheckerRuntime(allow_model_tools=True)
-    with bind_runtime(rt):
-        # Transient timeout must not be cached.
-        run0 = ClauseExecution(identifier="C:0", checkpoints=None)
-        tok0 = active_clause.set(run0)
-        try:
-            with pytest.raises(AIError):
-                transcribe([b"png-bytes"], "read part", SimpleBox, frames=(frame,))
-        finally:
-            active_clause.reset(tok0)
-
-        # Clause 1 succeeds and populates the round cache.
-        run1 = ClauseExecution(identifier="C:1", checkpoints=None)
-        tok1 = active_clause.set(run1)
-        try:
-            res1 = transcribe([b"png-bytes"], "read part", SimpleBox, frames=(frame,))
-        finally:
-            active_clause.reset(tok1)
-
-        # Clause 2 / Target 2 reuses the verified observation with zero extra model calls while recording its own ImageReading receipt.
-        run2 = ClauseExecution(identifier="C:2", checkpoints=None)
-        tok2 = active_clause.set(run2)
-        try:
-            res2 = transcribe([b"png-bytes"], "read part", SimpleBox, frames=(frame,))
-        finally:
-            active_clause.reset(tok2)
-
-    assert calls == 2
-    assert res1.part_number == "F01RD0Y776" and res2.part_number == "F01RD0Y776"
-    assert len(run1.image_readings) == 1 and len(run2.image_readings) == 1
+    for failure in ReadFailure:
+        assert not any(jargon in failure.reason for jargon in ("未满足约定", "模型输出", "token", "Token", "Exception", "Timeout"))

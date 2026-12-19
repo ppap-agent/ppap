@@ -61,8 +61,8 @@ def test_annual_check_uses_the_formal_slash_rule_and_proven_remediation(tmp_path
         assert check.status == "NG" and item["result"] == "不满足"
         (warning,) = [row for row in result["warnings"] if row["code"] == code]
         assert warning["location"] == "工作表「年度试验」C5"
-        assert warning["problem"] == "“试验要求”没有填写"
-        assert warning["action"] == "需要：“试验要求”填写实际内容。"
+        assert warning["problem"] == "「试验要求」未填写"
+        assert warning["action"] == "请补充填写有效的「试验要求」。"
         assert warning["action_kind"] == "complete_field"
         assert "mismatch_file_version_id" not in warning
         assert {row["code"] for row in result["warnings"]} == {code}
